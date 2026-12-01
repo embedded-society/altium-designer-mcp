@@ -3068,6 +3068,35 @@ fn samples_manual_layer_kinds_reports_the_library_stack() {
     assert!(PcbLib::new().mechanical_layers().is_empty());
 }
 
+/// `manual/layer_kinds.PcbLib` declares four component layer pairs in the same
+/// `/Library/Data` block as its mechanical layers. Each pair names its two
+/// layers, and its display name drops the side the top layer carries.
+#[test]
+fn samples_manual_layer_kinds_reports_the_component_layer_pairs() {
+    let lib = PcbLib::open(sample("manual/layer_kinds.PcbLib"))
+        .expect("failed to open manual/layer_kinds.PcbLib");
+    let pairs: Vec<(String, u8, u8, String)> = lib
+        .layer_pairs()
+        .into_iter()
+        .map(|p| (p.name, p.top_layer, p.bottom_layer, p.kind))
+        .collect();
+    let want = |name: &str, top: u8, bottom: u8, kind: &str| {
+        (name.to_string(), top, bottom, kind.to_string())
+    };
+    assert_eq!(
+        pairs,
+        vec![
+            want("3D Body", 4, 3, "3DBodyTop"),
+            want("Component Center", 6, 7, "ComponentCenterTop"),
+            want("Assembly", 13, 14, "AssemblyTop"),
+            want("Courtyard", 15, 16, "CourtyardTop"),
+        ]
+    );
+
+    // A library built in memory declares no pairs.
+    assert!(PcbLib::new().layer_pairs().is_empty());
+}
+
 /// `/Library/ComponentParamsTOC` replays Altium's table while the footprints
 /// still match it, and is rebuilt — in the library's own code page — once one
 /// changes. `manual/i18n4.PcbLib` lists `ČĐŽ_SL_0402` as Windows-1250 bytes

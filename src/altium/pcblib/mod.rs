@@ -914,6 +914,26 @@ pub struct MechanicalLayer {
     pub enabled: bool,
 }
 
+/// A component layer pair as the library declares it.
+///
+/// A pair binds a top and a bottom mechanical layer to one purpose — Assembly,
+/// Courtyard, 3D Body — so that flipping a component mirrors the top layer's
+/// primitives onto the bottom. Altium stores it as `MECHPAIR{n}L1` / `L2` in
+/// `/Library/Data`; the name and Layer Type are the top layer's, without the
+/// side (`Top Courtyard` → `Courtyard`, kind `CourtyardTop`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LayerPair {
+    /// The pair's display name, without a side.
+    pub name: String,
+    /// The top mechanical layer's number, 1 to 32.
+    pub top_layer: u8,
+    /// The bottom mechanical layer's number, 1 to 32.
+    pub bottom_layer: u8,
+    /// The Layer Type the top layer declares (`CourtyardTop`, …), or empty
+    /// when neither layer carries one.
+    pub kind: String,
+}
+
 /// A `PcbLib` footprint library.
 ///
 /// # Example
@@ -1309,6 +1329,97 @@ impl PcbLib {
             .collect();
         layers.sort_by_key(|layer| layer.number);
         layers
+    }
+
+    /// The Component Layer Pairs the library declares, by pair slot.
+    ///
+    /// A pair pairs a top and a bottom mechanical layer for one purpose —
+    /// Assembly, Courtyard, 3D Body — so that flipping a component to the
+    /// bottom side mirrors the top layer's primitives onto the bottom one.
+    /// Altium stores a pair as `MECHPAIR{n}L1` / `MECHPAIR{n}L2` in
+    /// `/Library/Data`, in the same block as the mechanical layers; the display
+    /// name and Layer Type come from the two layers it names (`V9_CACHE_LAYER`
+    /// `NAME` and `MECHKIND`). Empty for a library built in memory.
+    #[must_use]
+    pub fn layer_pairs(&self) -> Vec<LayerPair> {
+        let Some(block) = self.metadata.library_params.as_deref() else {
+            return Vec::new();
+        };
+        let params = crate::altium::parse_pipe_params_raw(&crate::altium::decode_ansi(
+            block,
+            self.ansi_encoding(),
+        ));
+        let declared = self.mechanical_layers();
+        let mut pairs: Vec<LayerPair> = params
+            .iter()
+            .filter_map(|(key, top)| {
+                let slot = key
+                    .strip_prefix("MECHPAIR")?
+                    .strip_suffix("L1")?
+                    .parse::<u32>()
+                    .ok()?;
+                let bottom = params.get(&format!("MECHPAIR{slot}L2"))?;
+                let top_layer = mechpair_layer_number(top)?;
+                let bottom_layer = mechpair_layer_number(bottom)?;
+                let top_declared = declared.iter().find(|l| l.number == top_layer);
+                let bottom_declared = declared.iter().find(|l| l.number == bottom_layer);
+                Some(LayerPair {
+                    name: pair_name(top_declared, bottom_declared),
+                    top_layer,
+                    bottom_layer,
+                    kind: top_declared
+                        .and_then(|l| l.kind.clone())
+                        .or_else(|| bottom_declared.and_then(|l| l.kind.clone()))
+                        .unwrap_or_default(),
+                })
+            })
+            .collect();
+        pairs.sort_by_key(|pair| pair.top_layer);
+        pairs
+    }
+}
+
+/// The mechanical layer number a `MECHPAIR{n}L1/L2` value names.
+///
+/// Altium writes the value either as the crate's own name (`MECHANICAL4`) or as
+/// the layer id Altium assigns it (`0x0102_0004`); both resolve to 4.
+fn mechpair_layer_number(value: &str) -> Option<u8> {
+    let trimmed = value.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("MECHANICAL")
+        .or_else(|| trimmed.strip_prefix("Mechanical"))
+    {
+        return rest
+            .trim()
+            .parse::<u8>()
+            .ok()
+            .filter(|n| (1..=32).contains(n));
+    }
+    let id = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .and_then(|hex| u32::from_str_radix(hex, 16).ok())?;
+    u8::try_from(id & 0xFFFF)
+        .ok()
+        .filter(|n| (1..=32).contains(n))
+        .filter(|_| id >> 16 == 0x0102)
+}
+
+/// A pair's display name: the layer name without its side (`Top Courtyard` →
+/// `Courtyard`), falling back to the other side and then to `Mechanical N`.
+fn pair_name(top: Option<&MechanicalLayer>, bottom: Option<&MechanicalLayer>) -> String {
+    let strip = |name: &str| -> String {
+        name.strip_prefix("Top ")
+            .or_else(|| name.strip_prefix("Bottom "))
+            .unwrap_or(name)
+            .to_string()
+    };
+    match (top, bottom) {
+        (Some(t), _) if !t.name.is_empty() => strip(&t.name),
+        (_, Some(b)) if !b.name.is_empty() => strip(&b.name),
+        (Some(t), _) => format!("Mechanical {}", t.number),
+        (None, Some(b)) => format!("Mechanical {}", b.number),
+        (None, None) => String::new(),
     }
 }
 
