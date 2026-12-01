@@ -11,7 +11,7 @@ Every tool the **altium-designer-mcp** server exposes, rendered from the tool
 definitions served over `tools/list`. Coordinates are millimetres for `.PcbLib`
 footprints and schematic units (10 units = 1 grid square) for `.SchLib` symbols.
 
-_34 tools._
+_35 tools._
 
 ## `read_pcblib`
 
@@ -137,6 +137,31 @@ from existing libraries and create consistent new components.
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
 | `filepath` | string | yes | Path to the .PcbLib or .SchLib file |
+
+## `get_layer_pairs`
+
+**Read layer pairs** — read-only
+
+Read a .PcbLib's Component Layer Pairs: the mechanical-layer pairs Altium bundles by purpose (Assembly, Courtyard, 3D Body), so that flipping a component mirrors the top
+layer's primitives onto the bottom. Each pair is its display name, the two mechanical layer numbers, and the Layer Type the top layer declares. The library's mechanical
+layers come with it. Use it to see a library's layer conventions before writing a footprint into it; write_pcblib takes layer_pairs to author them.
+
+**Example**
+
+```json
+{
+    "arguments": {
+        "filepath": "./MyLibrary.PcbLib"
+    },
+    "name": "get_layer_pairs"
+}
+```
+
+**Parameters**
+
+| Name | Type | Required | Description |
+| --- | --- | --- | --- |
+| `filepath` | string | yes | Path to the .PcbLib file |
 
 ## `write_pcblib`
 

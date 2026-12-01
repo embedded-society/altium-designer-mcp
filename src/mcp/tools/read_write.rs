@@ -1147,6 +1147,55 @@ impl McpServer {
     }
 
     /// Extracts style information from a library file.
+    /// Reads a `.PcbLib`'s component layer pairs and mechanical layers.
+    ///
+    /// A pair is what makes a flipped component mirror its top-side primitives
+    /// onto the bottom; the mechanical layers are the stack the library
+    /// declares. Both come from `/Library/Data`, so they are what Altium shows
+    /// in its Layers panel, not this crate's fixed names for those layers.
+    pub(crate) fn call_get_layer_pairs(&self, arguments: &Value) -> ToolCallResult {
+        use crate::altium::PcbLib;
+
+        let Some(filepath) = arguments.get("filepath").and_then(Value::as_str) else {
+            return ToolCallResult::error("Missing required parameter: filepath");
+        };
+        if let Err(e) = self.validate_path(filepath) {
+            return ToolCallResult::error(e);
+        }
+        let is_pcblib = std::path::Path::new(filepath)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("pcblib"));
+        if !is_pcblib {
+            let result = json!({
+                "status": "error",
+                "filepath": filepath,
+                "error": super::unsupported_file_type(filepath),
+            });
+            return ToolCallResult::error(serde_json::to_string_pretty(&result).unwrap());
+        }
+
+        match PcbLib::open(filepath) {
+            Ok(library) => {
+                let result = json!({
+                    "status": "success",
+                    "filepath": filepath,
+                    "pairs": library.layer_pairs(),
+                    "mechanical_layers": library.mechanical_layers(),
+                });
+                ToolCallResult::text(serde_json::to_string_pretty(&result).unwrap())
+            }
+            Err(e) => {
+                let result = json!({
+                    "status": "error",
+                    "filepath": filepath,
+                    "error": e.to_string(),
+                });
+                ToolCallResult::error(serde_json::to_string_pretty(&result).unwrap())
+            }
+        }
+    }
+
     pub(crate) fn call_extract_style(&self, arguments: &Value) -> ToolCallResult {
         let Some(filepath) = arguments.get("filepath").and_then(Value::as_str) else {
             return ToolCallResult::error("Missing required parameter: filepath");

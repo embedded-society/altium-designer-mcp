@@ -188,7 +188,7 @@ async fn a_session_initialises_lists_tools_and_ends() {
     assert_eq!(tools.status, 200);
     assert_eq!(
         tools.json()["result"]["tools"].as_array().map(Vec::len),
-        Some(34)
+        Some(35)
     );
 
     let end = send(addr, "DELETE", "/mcp", &[("Mcp-Session-Id", &id)], "").await;

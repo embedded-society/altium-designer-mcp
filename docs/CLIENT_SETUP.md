@@ -104,7 +104,7 @@ standard block as `.mcp.json` at the project root — Claude Code asks each pers
 approve it on first use.
 
 Check: `claude mcp list` shows `altium` with `✔ Connected`; inside a session, `/mcp` lists
-its 34 tools. See [`USAGE.md`](USAGE.md) for worked examples.
+its 35 tools. See [`USAGE.md`](USAGE.md) for worked examples.
 
 ## Claude Desktop
 

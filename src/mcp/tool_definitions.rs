@@ -24,6 +24,7 @@ fn tool_title(name: &str) -> &'static str {
         "render_footprint" => "Preview a footprint",
         "render_symbol" => "Preview a symbol",
         "extract_style" => "Extract a library's style",
+        "get_layer_pairs" => "Read layer pairs",
         "diff_libraries" => "Compare two libraries",
         "compare_components" => "Compare two components",
         "update_component" => "Update a component in place",
@@ -82,6 +83,7 @@ impl McpServer {
     pub(crate) fn get_tool_definitions() -> Vec<ToolDefinition> {
         let mut tools = Self::reading_tool_definitions();
         tools.extend(Self::style_tool_definitions());
+        tools.extend(Self::layer_stack_tool_definitions());
         tools.extend(Self::writing_tool_definitions());
         tools.extend(Self::management_tool_definitions());
         annotate(tools)
@@ -1238,6 +1240,36 @@ impl McpServer {
     fn described(mut schema: serde_json::Value, description: &str) -> serde_json::Value {
         schema["description"] = json!(description);
         schema
+    }
+
+    /// Tool schemas for the layer-stack family.
+    fn layer_stack_tool_definitions() -> Vec<ToolDefinition> {
+        vec![ToolDefinition {
+            name: "get_layer_pairs".to_string(),
+            title: None,
+            annotations: None,
+            example: Some(serde_json::json!({"name": "get_layer_pairs", "arguments": {"filepath": "./MyLibrary.PcbLib"}})),
+            description: Some(
+                "Read a .PcbLib's Component Layer Pairs: the mechanical-layer pairs Altium bundles \
+                 by purpose (Assembly, Courtyard, 3D Body), so that flipping a component mirrors \
+                 the top layer's primitives onto the bottom. Each pair is its display name, the \
+                 two mechanical layer numbers, and the Layer Type the top layer declares. The \
+                 library's mechanical layers come with it. Use it to see a library's layer \
+                 conventions before writing a footprint into it; write_pcblib takes layer_pairs \
+                 to author them."
+                    .to_string(),
+            ),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "filepath": {
+                        "type": "string",
+                        "description": "Path to the .PcbLib file"
+                    }
+                },
+                "required": ["filepath"]
+            }),
+        }]
     }
 
     /// Tool schemas for the library-writing family.
