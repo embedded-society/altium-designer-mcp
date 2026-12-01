@@ -173,13 +173,16 @@ otherwise.
 **Authoring a stack.** `write_pcblib`'s `mechanical_layers` / `layer_pairs` rewrite only
 the entries they name — a layer's `NAME`, `MECHENABLED` and `MECHKIND`, the pair's
 `MECHPAIR{n}L1/L2` records, and the `LayerKindMapping` entries the Layer Type resolves from
-— leaving every other entry of the block as it was read. Altium registers a pair only when
-its `MECHPAIR` records sit inside the `&Mechanical Layers` set record, between
-`LAYERSET5FLIPBOARD` and the next `RECORD=Board`; elsewhere the library loads with the
-layers as plain `Mechanical N`. The `LayerKindMapping` entry matters as much: without it
-Altium falls back to the default names and leaves the pair out of the layer-type groups.
-Its `LAYERID` is `56 + NN` for mechanical 1-16 and `0x0400_0000 + (NN - 1)` above, and the
-stream's signature is a `MurmurHash2`-32 (seed `0xDEADBEEF`) over the packed entries.
+— leaving every other entry of the block as it was read. A pair the declaration does not
+replace keeps its `MECHPAIR` records, and a layer a primitive merely uses keeps its name and
+enabled flag: only the two layers of a pair that was replaced lose their Layer Type, since
+nothing backs it any more. Altium registers a pair only when its `MECHPAIR` records sit inside
+the `&Mechanical Layers` set record, between `LAYERSET5FLIPBOARD` and the next `RECORD=Board`;
+elsewhere the library loads with the layers as plain `Mechanical N`. The
+`LayerKindMapping` entry matters as much: without it Altium falls back to the default names
+and leaves the pair out of the layer-type groups. Its `LAYERID` is `56 + NN` for mechanical
+1-16 and `0x0400_0000 + (NN - 1)` above, and the stream's signature is a `MurmurHash2`-32
+(seed `0xDEADBEEF`) over the packed entries.
 
 ## Per-Component Streams
 

@@ -110,6 +110,10 @@ impl PcbLib {
         Self::read_library_data(&mut cfb, &mut library.metadata);
         library.metadata.ansi_code_page = code_page;
 
+        // Remember the pairs the file carries, so a later save that declares
+        // only some of them keeps the rest instead of dropping the stack.
+        library.existing_layer_pairs = library.layer_pairs();
+
         // Read Storage stream for UniqueIdPrimitiveInformation (if present)
         // Note: This is currently a stub - the format is not fully documented
         Self::read_storage_stream(&mut cfb);

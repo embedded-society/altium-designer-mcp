@@ -20,11 +20,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   entry is written — without it Altium shows the layers as plain `Mechanical N` and leaves
   them out of the layer-type groups. Primitives on the matching alias layer (`Top Courtyard`,
   `Top Assembly`, `Top 3D Body`) move onto the declared pair instead of Altium's default
-  M2-M7. Every entry not named keeps the bytes it was read with, so a library Altium wrote
-  still comes back byte for byte.
+  M2-M7.
+- **A declaration touches only what it names.** The rest of the stack survives a save: naming
+  one standalone layer keeps every pair the library carries, naming one pair leaves the others
+  intact, and a mechanical layer a footprint merely uses is not renamed or enabled. Only the
+  replaced pair's own two layers lose the Layer Type nothing backs any more, so a library never
+  shows two layers claiming one type. Every entry not named keeps the bytes it was read with,
+  so a library Altium wrote still comes back byte for byte.
 - **`get_layer_pairs`.** Reads a library's pairs and mechanical layers as the library
   declares them, rather than under this crate's fixed names, so a layer's conventions can be
-  seen before a footprint is written into it.
+  seen before a footprint is written into it. `write_pcblib`'s result reports the same: the
+  stack the file ends up with, including in append mode the pairs it did not touch.
 
 ## [1.4.0] - 2026-11-02
 

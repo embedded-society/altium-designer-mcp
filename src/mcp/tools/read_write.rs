@@ -648,7 +648,6 @@ impl McpServer {
             Ok(layers) => layers,
             Err(e) => return ToolCallResult::error(e),
         };
-        let has_stack = !layer_pairs.is_empty() || !mechanical_layers.is_empty();
         if !layer_pairs.is_empty() {
             library.set_layer_pairs(layer_pairs);
         }
@@ -663,22 +662,12 @@ impl McpServer {
 
         match library.save(filepath) {
             Ok(()) => {
-                let declared_stack = has_stack.then(|| {
-                    (
-                        json!(library.pending_layer_pairs()),
-                        json!(library.pending_mechanical_layers()),
-                    )
-                });
                 let mut result = json!({
                     "status": "success",
                     "filepath": filepath,
                     "footprint_count": library.len(),
-                    "layer_pairs": declared_stack
-                        .as_ref()
-                        .map_or_else(|| json!([]), |(pairs, _)| pairs.clone()),
-                    "mechanical_layers": declared_stack
-                        .as_ref()
-                        .map_or_else(|| json!([]), |(_, layers)| layers.clone()),
+                    "layer_pairs": library.resulting_layer_pairs(),
+                    "mechanical_layers": library.pending_mechanical_layers(),
                     "footprint_names": library.names(),
                 });
 
@@ -1176,7 +1165,6 @@ impl McpServer {
         }
     }
 
-    /// Extracts style information from a library file.
     /// Reads a `.PcbLib`'s component layer pairs and mechanical layers.
     ///
     /// A pair is what makes a flipped component mirror its top-side primitives
@@ -1226,6 +1214,7 @@ impl McpServer {
         }
     }
 
+    /// Extracts style information from a library file.
     pub(crate) fn call_extract_style(&self, arguments: &Value) -> ToolCallResult {
         let Some(filepath) = arguments.get("filepath").and_then(Value::as_str) else {
             return ToolCallResult::error("Missing required parameter: filepath");
@@ -3494,6 +3483,52 @@ mod tests {
                     .find(|l| l.number == 21)
                     .map(|l| l.name.as_str()),
                 Some("Board Outline")
+            );
+        }
+
+        /// `write_pcblib` in append mode reports the stack the file actually
+        /// ends up with, not only what this call declared: a library whose pairs
+        /// it did not touch still lists them, so the caller is not told its
+        /// stack was emptied.
+        #[test]
+        fn write_pcblib_append_reports_the_carried_layer_pairs() {
+            use crate::altium::pcblib::PcbLib;
+
+            let dir = test_temp_dir();
+            let server = create_test_server(dir.path());
+            let path = dir.path().join("Carried.PcbLib");
+            server.call_write_pcblib(&json!({
+                "filepath": path.to_string_lossy(),
+                "layer_pairs": [{
+                    "name": "Courtyard",
+                    "top_layer": 15,
+                    "bottom_layer": 16,
+                }],
+                "footprints": [{
+                    "name": "A",
+                    "pads": [{ "designator": "1", "x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0 }],
+                }],
+            }));
+
+            let r = server.call_write_pcblib(&json!({
+                "filepath": path.to_string_lossy(),
+                "append": true,
+                "footprints": [{
+                    "name": "B",
+                    "pads": [{ "designator": "1", "x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0 }],
+                }],
+            }));
+            assert!(!r.is_error, "{}", get_result_text(&r));
+            let p = parse_result_json(&r);
+            assert_eq!(
+                p["layer_pairs"],
+                json!([{ "name": "Courtyard", "top_layer": 15, "bottom_layer": 16, "kind": "CourtyardTop" }]),
+                "the report must show the pair the file carries"
+            );
+            assert_eq!(
+                PcbLib::open(&path).expect("reopen").layer_pairs().len(),
+                1,
+                "and the pair must still be in the file"
             );
         }
 

@@ -3881,7 +3881,6 @@ fn default_kind_from_name(name: &str) -> String {
 }
 
 /// The Component Layer Pairs a `write_pcblib` call declares.
-#[allow(dead_code)]
 pub fn parse_layer_pairs(
     json: Option<&Value>,
 ) -> Result<Vec<crate::altium::pcblib::LayerPair>, String> {
@@ -3893,6 +3892,8 @@ pub fn parse_layer_pairs(
     let mut out = Vec::with_capacity(pairs.len());
     for (i, entry) in pairs.iter().enumerate() {
         let context = format!("layer_pairs[{i}]");
+        McpServer::check_unknown_fields(entry, &["name", "top_layer", "bottom_layer", "kind"])
+            .map_err(|err| format!("{context}: {err}"))?;
         let Some(name) = entry.get("name").and_then(Value::as_str) else {
             return Err(format!("{context}: missing required field 'name'"));
         };
@@ -3921,6 +3922,29 @@ pub fn parse_layer_pairs(
         } else {
             kind
         };
+        // Two pairs on one mechanical layer would leave Altium showing whichever
+        // it read last; a pair named twice is the same mistake spelled differently.
+        if let Some(earlier) = out.iter().position(|seen: &LayerPair| {
+            seen.top_layer == top_layer
+                || seen.bottom_layer == bottom_layer
+                || seen.top_layer == bottom_layer
+                || seen.bottom_layer == top_layer
+        }) {
+            return Err(format!(
+                "{context}: mechanical layer {top_layer}/{bottom_layer} is already paired by \
+                 layer_pairs[{earlier}] ('{}')",
+                out[earlier].name
+            ));
+        }
+        if let Some(earlier) = out
+            .iter()
+            .position(|seen: &LayerPair| seen.name.eq_ignore_ascii_case(&name))
+        {
+            return Err(format!(
+                "{context}: a pair named '{}' is already declared by layer_pairs[{earlier}]",
+                out[earlier].name
+            ));
+        }
         out.push(LayerPair {
             name,
             top_layer,
@@ -3932,7 +3956,6 @@ pub fn parse_layer_pairs(
 }
 
 /// The standalone mechanical layers a `write_pcblib` call declares.
-#[allow(dead_code)]
 pub fn parse_mechanical_layers(
     json: Option<&Value>,
 ) -> Result<Vec<crate::altium::pcblib::MechanicalLayer>, String> {
@@ -3944,6 +3967,8 @@ pub fn parse_mechanical_layers(
     let mut out = Vec::with_capacity(layers.len());
     for (i, entry) in layers.iter().enumerate() {
         let context = format!("mechanical_layers[{i}]");
+        McpServer::check_unknown_fields(entry, &["name", "layer_number", "enabled", "kind"])
+            .map_err(|err| format!("{context}: {err}"))?;
         let Some(name) = entry.get("name").and_then(Value::as_str) else {
             return Err(format!("{context}: missing required field 'name'"));
         };
@@ -3961,6 +3986,18 @@ pub fn parse_mechanical_layers(
             .and_then(Value::as_bool)
             .unwrap_or(true);
         let kind = layer_kind_token(entry.get("kind").and_then(Value::as_str), &name, &context)?;
+        // Two declarations for one mechanical layer would fight over its name
+        // and Layer Type, with the last one silently winning.
+        if let Some(earlier) = out
+            .iter()
+            .position(|seen: &MechanicalLayer| seen.number == number)
+        {
+            return Err(format!(
+                "{context}: mechanical layer {number} is already declared by \
+                 mechanical_layers[{earlier}] ('{}')",
+                out[earlier].name
+            ));
+        }
         out.push(MechanicalLayer {
             number,
             name,
@@ -5984,5 +6021,72 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("full_stack"), "{err}");
+    }
+
+    /// A pair is written top-first and its Layer Type derived from the name,
+    /// so the caller does not have to spell `CourtyardTop` out.
+    #[test]
+    fn parse_layer_pairs_derives_the_layer_type_from_the_name() {
+        let pairs = super::parse_layer_pairs(Some(&json!([{
+            "name": "Courtyard", "top_layer": 15, "bottom_layer": 16,
+        }])))
+        .expect("valid pair");
+        assert_eq!(pairs[0].kind, "CourtyardTop");
+        assert_eq!(pairs[0].top_layer, 15);
+        assert_eq!(pairs[0].bottom_layer, 16);
+    }
+
+    /// Two pairs on one mechanical layer, or two pairs with one name, would
+    /// leave Altium showing whichever it read last.
+    #[test]
+    fn parse_layer_pairs_refuses_layers_or_names_declared_twice() {
+        let same_layer = super::parse_layer_pairs(Some(&json!([
+            { "name": "Courtyard", "top_layer": 11, "bottom_layer": 12 },
+            { "name": "Assembly", "top_layer": 12, "bottom_layer": 13 },
+        ])))
+        .unwrap_err();
+        assert!(
+            same_layer.contains("already paired by layer_pairs[0]"),
+            "{same_layer}"
+        );
+
+        let same_name = super::parse_layer_pairs(Some(&json!([
+            { "name": "Courtyard", "top_layer": 11, "bottom_layer": 12 },
+            { "name": "courtyard", "top_layer": 13, "bottom_layer": 14 },
+        ])))
+        .unwrap_err();
+        assert!(same_name.contains("already declared"), "{same_name}");
+    }
+
+    /// One mechanical layer cannot carry two names, so a repeated
+    /// `layer_number` is refused rather than silently keeping the last.
+    #[test]
+    fn parse_mechanical_layers_refuses_a_layer_declared_twice() {
+        let err = super::parse_mechanical_layers(Some(&json!([
+            { "name": "Board Outline", "layer_number": 21 },
+            { "name": "Keepout", "layer_number": 21 },
+        ])))
+        .unwrap_err();
+        assert!(err.contains("mechanical_layers[0]"), "{err}");
+        assert!(err.contains("Board Outline"), "{err}");
+    }
+
+    /// A misspelled key is a typo to refuse, not to ignore: `bottom_layers`
+    /// would otherwise silently write a pair on the wrong layers.
+    #[test]
+    fn parse_layer_pairs_refuses_an_unknown_key() {
+        let err = super::parse_layer_pairs(Some(&json!([{
+            "name": "Courtyard", "top_layer": 15, "bottom_layers": 16,
+        }])))
+        .unwrap_err();
+        assert!(err.starts_with("layer_pairs[0]:"), "{err}");
+        assert!(err.contains("bottom_layers"), "{err}");
+
+        let err = super::parse_mechanical_layers(Some(&json!([{
+            "name": "Board Outline", "layer_number": 21, "enable": true,
+        }])))
+        .unwrap_err();
+        assert!(err.starts_with("mechanical_layers[0]:"), "{err}");
+        assert!(err.contains("enable"), "{err}");
     }
 }

@@ -5,7 +5,7 @@
     "display_name": "Altium Designer MCP",
     "version": "@VERSION@",
     "description": "MCP server for AI-assisted Altium Designer component library management",
-    "long_description": "File I/O and primitive placement for Altium Designer `.PcbLib`/`.SchLib` component libraries: the AI calculates footprint and symbol geometry, this server reads and writes the binary library files. 34 tools covering read, write, update, compare, diff, merge, validation and repair. Only the folders granted below are ever touched.",
+    "long_description": "File I/O and primitive placement for Altium Designer `.PcbLib`/`.SchLib` component libraries: the AI calculates footprint and symbol geometry, this server reads and writes the binary library files. 35 tools covering read, write, update, compare, diff, merge, validation and repair. Only the folders granted below are ever touched.",
     "author": {
         "name": "The Embedded Society",
         "url": "https://github.com/embedded-society"

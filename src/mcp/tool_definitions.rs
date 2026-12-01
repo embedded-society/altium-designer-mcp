@@ -1325,7 +1325,7 @@ impl McpServer {
                         },
                         "layer_pairs": {
                             "type": "array",
-                            "description": "Optional Component Layer Pairs for the library's layer stack: each pairs a top and a bottom mechanical layer for one purpose, so flipping a component mirrors the top layer's primitives onto the bottom. Writes the pair's MECHPAIR records and a LayerKindMapping entry for its Layer Type, which is what makes Altium show it as a Layer Type rather than a plain 'Mechanical N'. Primitives on the matching alias layer ('Top Courtyard', 'Top Assembly', 'Top 3D Body') move onto the declared pair. A library that already carries a stack keeps every entry not named here; omit the field to leave the stack as it is.",
+                            "description": "Optional Component Layer Pairs for the library's layer stack: each pairs a top and a bottom mechanical layer for one purpose, so flipping a component mirrors the top layer's primitives onto the bottom. Writes the pair's MECHPAIR records and a LayerKindMapping entry for its Layer Type, which is what makes Altium show it as a Layer Type rather than a plain 'Mechanical N'. Primitives on the matching alias layer ('Top Courtyard', 'Top Assembly', 'Top 3D Body') move onto the declared pair. A pair the library already carries under the same name, or on either of the same layers, is replaced and its old layers lose the Layer Type; every other pair it carries is kept. Omit the field to leave the pairs as they are.",
                             "items": {
                                 "type": "object",
                                 "properties": {
@@ -1339,7 +1339,7 @@ impl McpServer {
                         },
                         "mechanical_layers": {
                             "type": "array",
-                            "description": "Optional standalone mechanical layers to define on the library's stack (name, enabled flag, Layer Type). Use one for a layer a footprint needs that is not part of a component layer pair. A library that already carries a stack keeps every layer not named here; omit the field to leave the stack as it is.",
+                            "description": "Optional standalone mechanical layers to define on the library's stack (name, enabled flag, Layer Type). Use one for a layer a footprint needs that is not part of a component layer pair. A mechanical layer a footprint merely uses keeps its name, enabled flag and Layer Type unless a declaration here names it; every pair the library carries is kept. Omit the field to leave the layers as they are.",
                             "items": {
                                 "type": "object",
                                 "properties": {

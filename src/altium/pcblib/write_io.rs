@@ -580,27 +580,31 @@ impl PcbLib {
 
         // LayerKindMapping: the library's own, as read; else an empty mapping,
         // [u32 textLen][UTF-16LE "1.0\0"][u32 signature=0][u32 count=0].
-        // Declared mechanical layers and pairs contribute their Layer Type
-        // entries, merged into what was read so untouched layers keep theirs.
+        // Only what the caller declared contributes a Layer Type, merged into
+        // what was read so untouched layers keep theirs. A layer the library
+        // merely uses (a courtyard primitive on Mechanical 4) is not a
+        // declaration: giving it one here would rewrite a stream Altium wrote.
+        // A layer that left the pair that gave it a type has that type removed.
         // With nothing declared the stream is written exactly as read: a
         // library Altium wrote must come back byte for byte.
-        // Only what the caller declared contributes a Layer Type. A layer the
-        // library merely uses (a courtyard primitive on Mechanical 4) is not a
-        // declaration: giving it one here would rewrite a stream Altium wrote.
-        let lkm = match super::layer_stack::layer_kind_entries(&super::layer_stack::layer_stack(
+        let stack = super::layer_stack::layer_stack(
             &self.mechanical_layers,
             &self.layer_pairs,
-            [],
-        )) {
-            declared if declared.is_empty() => self
-                .metadata
+            &self.existing_layer_pairs,
+        );
+        let entries = super::layer_stack::layer_kind_entries(&stack);
+        let cleared = super::layer_stack::layer_kind_cleared(&stack);
+        let lkm = if entries.is_empty() && cleared.is_empty() {
+            self.metadata
                 .layer_kind_mapping
                 .clone()
-                .unwrap_or_else(Self::empty_layer_kind_mapping),
-            declared => super::layer_stack::merge_layer_kind_mapping(
+                .unwrap_or_else(Self::empty_layer_kind_mapping)
+        } else {
+            super::layer_stack::merge_layer_kind_mapping(
                 self.metadata.layer_kind_mapping.as_deref(),
-                &declared,
-            ),
+                &entries,
+                &cleared,
+            )
         };
         Self::write_meta_storage(cfb, "/Library/LayerKindMapping", 1, &lkm)?;
 
@@ -715,16 +719,17 @@ impl PcbLib {
         if self.mechanical_layers.is_empty() && self.layer_pairs.is_empty() {
             return stored;
         }
-        let referenced: Vec<u8> = self
-            .footprints
-            .iter()
-            .flat_map(Self::footprint_mechanical_layers)
-            .collect();
-        let stack =
-            super::layer_stack::layer_stack(&self.mechanical_layers, &self.layer_pairs, referenced);
+        let stack = super::layer_stack::layer_stack(
+            &self.mechanical_layers,
+            &self.layer_pairs,
+            &self.existing_layer_pairs,
+        );
         let text = crate::altium::decode_windows1252(&stored);
-        let rewritten =
-            super::layer_stack::write_stack_into_params(&text, &stack, &self.layer_pairs);
+        let rewritten = super::layer_stack::write_stack_into_params(
+            &text,
+            &stack,
+            &self.resulting_layer_pairs(),
+        );
         crate::altium::encode_windows1252(&rewritten)
     }
 

@@ -218,7 +218,7 @@ folder trust on first launch.
 
 Cascade panel → **MCPs** icon, or Settings → Cascade → **MCP Servers**; the file is
 `~/.codeium/windsurf/mcp_config.json` and takes the standard block. Cascade caps the
-total at 100 tools across all servers — this server's 34 fit comfortably.
+total at 100 tools across all servers — this server's 35 fit comfortably.
 
 ## Cline
 

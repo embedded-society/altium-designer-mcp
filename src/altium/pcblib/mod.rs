@@ -985,6 +985,10 @@ pub struct PcbLib {
     /// Component layer pairs to write when the library is saved, overriding
     /// the pairs it carries. Empty means "as read".
     layer_pairs: Vec<LayerPair>,
+
+    /// The pairs the library carried when it was read, so a save that declares
+    /// only some of them keeps the rest instead of dropping the stack.
+    existing_layer_pairs: Vec<LayerPair>,
 }
 
 impl PcbLib {
@@ -1011,6 +1015,8 @@ impl PcbLib {
     /// and enabled) plus its `LayerKindMapping` entries, so Altium shows it as
     /// a Layer Type rather than a plain `Mechanical N`. Primitives on an alias
     /// layer (`Top Courtyard`, …) are redirected onto the pair before writing.
+    /// A pair already carried under the same name, or on either of the same
+    /// layers, is replaced; every other carried pair survives untouched.
     pub fn set_layer_pairs(&mut self, pairs: Vec<LayerPair>) {
         self.layer_pairs = pairs;
     }
@@ -1021,62 +1027,25 @@ impl PcbLib {
         &self.layer_pairs
     }
 
+    /// Every pair the library will carry after the save: the ones it already
+    /// carries that the declaration does not replace, then the declared ones.
+    ///
+    /// This is what `write_pcblib` reports back, so the caller sees the stack
+    /// that was actually written rather than only what it asked for.
+    #[must_use]
+    pub fn resulting_layer_pairs(&self) -> Vec<LayerPair> {
+        layer_stack::resulting_pairs(
+            &self.layer_pairs,
+            &self.mechanical_layers,
+            &self.existing_layer_pairs,
+        )
+    }
+
     /// The mechanical layers this library will declare on save when set
     /// explicitly.
     #[must_use]
     pub fn pending_mechanical_layers(&self) -> &[MechanicalLayer] {
         &self.mechanical_layers
-    }
-
-    /// The mechanical layer number a [`Layer`] names, or `None` for a copper,
-    /// overlay or special layer. The pair aliases (`TopCourtyard`, …) are just
-    /// Altium's names for Mechanical 2-7.
-    #[must_use]
-    pub const fn mechanical_layer_number(layer: Layer) -> Option<u8> {
-        use Layer::{
-            Bottom3DBody, BottomAssembly, BottomCourtyard, Mechanical1, Mechanical10, Mechanical11,
-            Mechanical12, Mechanical13, Mechanical14, Mechanical15, Mechanical16, Mechanical17,
-            Mechanical18, Mechanical19, Mechanical2, Mechanical20, Mechanical21, Mechanical22,
-            Mechanical23, Mechanical24, Mechanical25, Mechanical26, Mechanical27, Mechanical28,
-            Mechanical29, Mechanical3, Mechanical30, Mechanical31, Mechanical32, Mechanical4,
-            Mechanical5, Mechanical6, Mechanical7, Mechanical8, Mechanical9, Top3DBody,
-            TopAssembly, TopCourtyard,
-        };
-        Some(match layer {
-            Mechanical1 => 1,
-            TopAssembly | Mechanical2 => 2,
-            BottomAssembly | Mechanical3 => 3,
-            TopCourtyard | Mechanical4 => 4,
-            BottomCourtyard | Mechanical5 => 5,
-            Top3DBody | Mechanical6 => 6,
-            Bottom3DBody | Mechanical7 => 7,
-            Mechanical8 => 8,
-            Mechanical9 => 9,
-            Mechanical10 => 10,
-            Mechanical11 => 11,
-            Mechanical12 => 12,
-            Mechanical13 => 13,
-            Mechanical14 => 14,
-            Mechanical15 => 15,
-            Mechanical16 => 16,
-            Mechanical17 => 17,
-            Mechanical18 => 18,
-            Mechanical19 => 19,
-            Mechanical20 => 20,
-            Mechanical21 => 21,
-            Mechanical22 => 22,
-            Mechanical23 => 23,
-            Mechanical24 => 24,
-            Mechanical25 => 25,
-            Mechanical26 => 26,
-            Mechanical27 => 27,
-            Mechanical28 => 28,
-            Mechanical29 => 29,
-            Mechanical30 => 30,
-            Mechanical31 => 31,
-            Mechanical32 => 32,
-            _ => return None,
-        })
     }
 
     /// A copy of `footprint` with every primitive on an alias layer moved to
@@ -1114,21 +1083,6 @@ impl PcbLib {
             body.layer = resolve(body.layer);
         }
         std::borrow::Cow::Owned(fp)
-    }
-
-    /// Distinct mechanical layer numbers a footprint's primitives reference.
-    fn footprint_mechanical_layers(footprint: &Footprint) -> impl Iterator<Item = u8> + '_ {
-        footprint
-            .pads
-            .iter()
-            .map(|p| p.layer)
-            .chain(footprint.tracks.iter().map(|t| t.layer))
-            .chain(footprint.arcs.iter().map(|a| a.layer))
-            .chain(footprint.fills.iter().map(|f| f.layer))
-            .chain(footprint.regions.iter().map(|r| r.layer))
-            .chain(footprint.text.iter().map(|t| t.layer))
-            .chain(footprint.component_bodies.iter().map(|b| b.layer))
-            .filter_map(Self::mechanical_layer_number)
     }
 
     /// Opens a `PcbLib` from a file path.

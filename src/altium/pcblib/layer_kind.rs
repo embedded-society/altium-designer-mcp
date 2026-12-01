@@ -392,7 +392,7 @@ mod tests {
 
     #[test]
     fn mechkind_strings_are_canonical() {
-        assert_eq!(LayerKind::Courtyard.mechkind_bottom(), "CourtyardBottom");
+        assert_eq!(LayerKind::Courtyard.mechkind_top(), "CourtyardTop");
         assert_eq!(LayerKind::Courtyard.mechkind_bottom(), "CourtyardBottom");
         assert_eq!(LayerKind::Assembly.numeric_kind_top(), Some(1));
         assert_eq!(LayerKind::Assembly.numeric_kind_bottom(), Some(2));
