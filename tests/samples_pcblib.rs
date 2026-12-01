@@ -3097,6 +3097,71 @@ fn samples_manual_layer_kinds_reports_the_component_layer_pairs() {
     assert!(PcbLib::new().layer_pairs().is_empty());
 }
 
+/// Authoring pairs into a library that had none: both sides land in the stack,
+/// the pair is registered, and everything else in the file is untouched.
+#[test]
+fn samples_writing_layer_pairs_registers_them_without_touching_the_rest() {
+    use altium_designer_mcp::altium::pcblib::{LayerPair, MechanicalLayer};
+
+    let mut lib = PcbLib::open(sample("footprints.PcbLib")).expect("open footprints.PcbLib");
+    assert!(lib.layer_pairs().is_empty(), "fixture starts without pairs");
+    let before: Vec<String> = lib.names();
+
+    lib.set_layer_pairs(vec![
+        LayerPair {
+            name: "Courtyard".to_string(),
+            top_layer: 15,
+            bottom_layer: 16,
+            kind: "CourtyardTop".to_string(),
+        },
+        LayerPair {
+            name: "Assembly".to_string(),
+            top_layer: 13,
+            bottom_layer: 14,
+            kind: "AssemblyTop".to_string(),
+        },
+    ]);
+    lib.set_mechanical_layers(vec![MechanicalLayer {
+        number: 21,
+        name: "Board Outline".to_string(),
+        kind: None,
+        enabled: true,
+    }]);
+
+    let out = std::env::temp_dir().join("pairs-authoring-test.PcbLib");
+    lib.save(&out).expect("save");
+    let back = PcbLib::open(&out).expect("reopen");
+
+    let pairs: Vec<(String, u8, u8, String)> = back
+        .layer_pairs()
+        .into_iter()
+        .map(|p| (p.name, p.top_layer, p.bottom_layer, p.kind))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("Assembly".to_string(), 13, 14, "AssemblyTop".to_string()),
+            ("Courtyard".to_string(), 15, 16, "CourtyardTop".to_string()),
+        ]
+    );
+
+    let layers = back.mechanical_layers();
+    let layer = |n: u8| layers.iter().find(|l| l.number == n).expect("layer");
+    assert_eq!(layer(15).name, "Top Courtyard");
+    assert_eq!(layer(15).kind.as_deref(), Some("CourtyardTop"));
+    assert!(layer(15).enabled);
+    assert_eq!(layer(16).name, "Bottom Courtyard");
+    assert_eq!(layer(16).kind.as_deref(), Some("CourtyardBottom"));
+    assert_eq!(layer(21).name, "Board Outline");
+    assert_eq!(layer(21).kind, None);
+
+    // The footprints themselves and their order are untouched.
+    let after: Vec<String> = back.names();
+    assert_eq!(before, after);
+
+    let _ = std::fs::remove_file(&out);
+}
+
 /// `/Library/ComponentParamsTOC` replays Altium's table while the footprints
 /// still match it, and is rebuilt — in the library's own code page — once one
 /// changes. `manual/i18n4.PcbLib` lists `ČĐŽ_SL_0402` as Windows-1250 bytes

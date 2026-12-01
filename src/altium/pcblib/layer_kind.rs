@@ -1,4 +1,4 @@
-//! Altium LayerKind mapping: the numeric layer-kind table stored in
+//! Altium `LayerKind` mapping: the numeric layer-kind table stored in
 //! `Library/LayerKindMapping/Data` and the friendly "Layer Type" names.
 //!
 //! # Storage format
@@ -12,9 +12,9 @@
 //! The `signature` is MurmurHash2-32 (seed `0xDEADBEEF`, multiplier
 //! `0x5BD1E995`) over a *packed* buffer of 5 bytes per entry (u32 LE layerId +
 //! u8 kind), consumed as `ceil(n/4)` little-endian words with the final partial
-//! word zero-filled (no MurmurHash2 tail step); an empty table has signature 0.
+//! word zero-filled (no `MurmurHash2` tail step); an empty table has signature 0.
 //!
-//! This format and the kind numbers below were confirmed against AltiumSharp
+//! This format and the kind numbers below were confirmed against `AltiumSharp`
 //! (`PcbLibReader.ParseLayerKindMapping` / `PcbLibWriter.WriteLayerKindMapping`)
 //! and a corpus of Altium-authored `.PcbLib` / `.PcbDoc` files.
 //!
@@ -58,7 +58,7 @@ use super::primitives::Layer;
 /// One Altium Layer Type, with its top/bottom numeric kind numbers and the
 /// `MECHKIND` strings the writer emits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LayerKind {
+pub enum LayerKind {
     /// No Layer Type (the mechanical layer keeps the plain `Mechanical N`
     /// name). No `MECHKIND` token and no `LayerKindMapping` entry.
     NoKind,
@@ -81,7 +81,7 @@ impl LayerKind {
     /// suffix) is accepted. `N/A`, `NA`, `None` and the empty string map to
     /// [`LayerKind::NoKind`]. Returns `None` for anything unknown.
     #[must_use]
-    pub(crate) fn parse(input: &str) -> Option<Self> {
+    pub fn parse(input: &str) -> Option<Self> {
         let compact = input
             .trim()
             .replace([' ', '-', '_'], "")
@@ -107,28 +107,9 @@ impl LayerKind {
         }
     }
 
-    /// The `MECHKIND` string for the top side (e.g. `CourtyardTop`).
-    #[must_use]
-    pub(crate) const fn mechkind_top(self) -> &'static str {
-        match self {
-            Self::NoKind => "",
-            Self::Assembly => "AssemblyTop",
-            Self::Coating => "CoatingTop",
-            Self::ComponentCenter => "ComponentCenterTop",
-            Self::ComponentOutline => "ComponentOutlineTop",
-            Self::Courtyard => "CourtyardTop",
-            Self::Designator => "DesignatorTop",
-            Self::Dimensions => "DimensionsTop",
-            Self::GluePoints => "GluePointsTop",
-            Self::GoldPlating => "GoldPlatingTop",
-            Self::Value => "ValueTop",
-            Self::Body3D => "3DBodyTop",
-        }
-    }
-
     /// The `MECHKIND` string for the bottom side (e.g. `CourtyardBottom`).
     #[must_use]
-    pub(crate) const fn mechkind_bottom(self) -> &'static str {
+    pub const fn mechkind_bottom(self) -> &'static str {
         match self {
             Self::NoKind => "",
             Self::Assembly => "AssemblyBottom",
@@ -148,7 +129,7 @@ impl LayerKind {
     /// Numeric kind of the top side for the `LayerKindMapping` table, or `None`
     /// for [`LayerKind::NoKind`].
     #[must_use]
-    pub(crate) const fn numeric_kind_top(self) -> Option<u8> {
+    pub const fn numeric_kind_top(self) -> Option<u8> {
         match self {
             Self::NoKind => None,
             Self::Assembly => Some(1),
@@ -168,7 +149,7 @@ impl LayerKind {
     /// Numeric kind of the bottom side for the `LayerKindMapping` table, or
     /// `None` for [`LayerKind::NoKind`].
     #[must_use]
-    pub(crate) const fn numeric_kind_bottom(self) -> Option<u8> {
+    pub const fn numeric_kind_bottom(self) -> Option<u8> {
         match self {
             Self::NoKind => None,
             Self::Assembly => Some(2),
@@ -190,7 +171,7 @@ impl LayerKind {
 /// `LayerKind` plus whether it is the bottom side. Friendly bare names default
 /// to the top side.
 #[must_use]
-pub(crate) fn parse_mechkind_parts(mechkind: &str) -> Option<(LayerKind, bool)> {
+pub fn parse_mechkind_parts(mechkind: &str) -> Option<(LayerKind, bool)> {
     let compact = mechkind
         .trim()
         .replace([' ', '-', '_'], "")
@@ -206,7 +187,7 @@ pub(crate) fn parse_mechkind_parts(mechkind: &str) -> Option<(LayerKind, bool)> 
 /// Numeric kind number for a mechanical-layer `MECHKIND` string (e.g.
 /// `CourtyardTop` → 11), or `None` when the string carries no layer type.
 #[must_use]
-pub(crate) fn numeric_kind_from_mechkind(mechkind: &str) -> Option<u8> {
+pub fn numeric_kind_from_mechkind(mechkind: &str) -> Option<u8> {
     let (kind, bottom) = parse_mechkind_parts(mechkind)?;
     if bottom {
         kind.numeric_kind_bottom()
@@ -218,7 +199,7 @@ pub(crate) fn numeric_kind_from_mechkind(mechkind: &str) -> Option<u8> {
 /// Altium physical layer id for a mechanical layer number in the
 /// `LayerKindMapping` table: `56 + N` for 1-16, `0x0400_0000 + (N - 1)` for 17+.
 #[must_use]
-pub(crate) const fn layer_kind_id(number: u8) -> u32 {
+pub const fn layer_kind_id(number: u8) -> u32 {
     if number <= 16 {
         56 + number as u32
     } else {
@@ -231,7 +212,7 @@ pub(crate) const fn layer_kind_id(number: u8) -> u32 {
 /// kinds (Assembly, Courtyard, 3D Body). These are the only pair types whose
 /// primitives use a dedicated `Layer` variant instead of a `Mechanical N`.
 #[must_use]
-pub(crate) fn pair_alias_layers(name: &str) -> Option<(Layer, Layer)> {
+pub fn pair_alias_layers(name: &str) -> Option<(Layer, Layer)> {
     match name
         .trim()
         .replace([' ', '-', '_'], "")
@@ -246,10 +227,10 @@ pub(crate) fn pair_alias_layers(name: &str) -> Option<(Layer, Layer)> {
 }
 
 /// MurmurHash2-32 (seed `0xDEADBEEF`) over the packed `LayerKindMapping` entry
-/// buffer, matching AltiumSharp's `PcbLayerKindMapping.ComputeSignature`.
+/// buffer, matching `AltiumSharp`'s `PcbLayerKindMapping.ComputeSignature`.
 /// Returns 0 for an empty table.
 #[must_use]
-pub(crate) fn layer_kind_mapping_signature(entries: &[(u32, u8)]) -> u32 {
+pub fn layer_kind_mapping_signature(entries: &[(u32, u8)]) -> u32 {
     const M: u32 = 0x5bd1_e995;
     if entries.is_empty() {
         return 0;
@@ -261,7 +242,7 @@ pub(crate) fn layer_kind_mapping_signature(entries: &[(u32, u8)]) -> u32 {
     }
     let n = buf.len();
     let mut h = 0xdead_beefu32;
-    let words = (n + 3) / 4;
+    let words = n.div_ceil(4);
     for i in 0..words {
         let mut k = 0u32;
         for b in 0..4 {
@@ -285,7 +266,7 @@ pub(crate) fn layer_kind_mapping_signature(entries: &[(u32, u8)]) -> u32 {
 /// `[u32 textLen][UTF-16LE "1.0\0"][u32 signature][u32 count][entries...]`.
 /// Entries are sorted by layer id to match Altium-authored tables.
 #[must_use]
-pub(crate) fn encode_layer_kind_mapping(entries: &[(u32, u8)]) -> Vec<u8> {
+pub fn encode_layer_kind_mapping(entries: &[(u32, u8)]) -> Vec<u8> {
     let mut sorted: Vec<(u32, u8)> = entries.to_vec();
     sorted.sort_unstable_by_key(|&(id, _)| id);
 
@@ -311,7 +292,7 @@ pub(crate) fn encode_layer_kind_mapping(entries: &[(u32, u8)]) -> Vec<u8> {
 /// primitives of a type live on the declared pair instead of the Altium
 /// defaults (M2-M7). Non-alias and unmatched layers pass through unchanged.
 #[must_use]
-pub(crate) fn resolve_pair_layer(layer: Layer, pairs: &[(Layer, Layer, u8, u8)]) -> Layer {
+pub fn resolve_pair_layer(layer: Layer, pairs: &[(Layer, Layer, u8, u8)]) -> Layer {
     for &(alias_top, alias_bottom, top_number, bottom_number) in pairs {
         if layer == alias_top {
             return layer_number_to_layer(top_number);
@@ -390,9 +371,8 @@ mod tests {
 
     #[test]
     fn mechkind_strings_are_canonical() {
-        assert_eq!(LayerKind::Courtyard.mechkind_top(), "CourtyardTop");
         assert_eq!(LayerKind::Courtyard.mechkind_bottom(), "CourtyardBottom");
-        assert_eq!(LayerKind::Body3D.mechkind_top(), "3DBodyTop");
+        assert_eq!(LayerKind::Courtyard.mechkind_bottom(), "CourtyardBottom");
         assert_eq!(LayerKind::Assembly.numeric_kind_top(), Some(1));
         assert_eq!(LayerKind::Assembly.numeric_kind_bottom(), Some(2));
         assert_eq!(LayerKind::Courtyard.numeric_kind_top(), Some(11));

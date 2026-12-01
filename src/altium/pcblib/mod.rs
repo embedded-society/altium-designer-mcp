@@ -37,6 +37,7 @@
 
 mod flags;
 pub(crate) mod layer_kind;
+pub(crate) mod layer_stack;
 mod polygon_connect;
 pub mod primitives;
 mod read_io;
@@ -974,6 +975,14 @@ pub struct PcbLib {
 
     /// Library metadata from the `FileHeader` stream.
     metadata: LibraryMetadata,
+
+    /// Mechanical layers to write when the library is saved, overriding the
+    /// stack it carries. Empty means "as read".
+    mechanical_layers: Vec<MechanicalLayer>,
+
+    /// Component layer pairs to write when the library is saved, overriding
+    /// the pairs it carries. Empty means "as read".
+    layer_pairs: Vec<LayerPair>,
 }
 
 impl PcbLib {
@@ -981,6 +990,136 @@ impl PcbLib {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the mechanical layers the library should declare, overriding the
+    /// stack it carries; an empty slice keeps whatever it carries.
+    ///
+    /// Writing a layer only changes that layer's `NAME`, `MECHENABLED` and
+    /// `MECHKIND` entries — every other entry of `/Library/Data`, and every
+    /// layer not named here, keeps the bytes it was read with.
+    pub fn set_mechanical_layers(&mut self, layers: Vec<MechanicalLayer>) {
+        self.mechanical_layers = layers;
+    }
+
+    /// Sets the component layer pairs the library should declare, overriding
+    /// the pairs it carries; an empty slice keeps the ones it carries.
+    ///
+    /// A pair writes both sides' layers (named `Top <pair>` / `Bottom <pair>`
+    /// and enabled) plus its `LayerKindMapping` entries, so Altium shows it as
+    /// a Layer Type rather than a plain `Mechanical N`. Primitives on an alias
+    /// layer (`Top Courtyard`, …) are redirected onto the pair before writing.
+    pub fn set_layer_pairs(&mut self, pairs: Vec<LayerPair>) {
+        self.layer_pairs = pairs;
+    }
+
+    /// The pairs this library will declare on save when set explicitly.
+    #[must_use]
+    pub fn pending_layer_pairs(&self) -> &[LayerPair] {
+        &self.layer_pairs
+    }
+
+    /// The mechanical layer number a [`Layer`] names, or `None` for a copper,
+    /// overlay or special layer. The pair aliases (`TopCourtyard`, …) are just
+    /// Altium's names for Mechanical 2-7.
+    #[must_use]
+    pub const fn mechanical_layer_number(layer: Layer) -> Option<u8> {
+        use Layer::{
+            Bottom3DBody, BottomAssembly, BottomCourtyard, Mechanical1, Mechanical10, Mechanical11,
+            Mechanical12, Mechanical13, Mechanical14, Mechanical15, Mechanical16, Mechanical17,
+            Mechanical18, Mechanical19, Mechanical2, Mechanical20, Mechanical21, Mechanical22,
+            Mechanical23, Mechanical24, Mechanical25, Mechanical26, Mechanical27, Mechanical28,
+            Mechanical29, Mechanical3, Mechanical30, Mechanical31, Mechanical32, Mechanical4,
+            Mechanical5, Mechanical6, Mechanical7, Mechanical8, Mechanical9, Top3DBody,
+            TopAssembly, TopCourtyard,
+        };
+        Some(match layer {
+            Mechanical1 => 1,
+            TopAssembly | Mechanical2 => 2,
+            BottomAssembly | Mechanical3 => 3,
+            TopCourtyard | Mechanical4 => 4,
+            BottomCourtyard | Mechanical5 => 5,
+            Top3DBody | Mechanical6 => 6,
+            Bottom3DBody | Mechanical7 => 7,
+            Mechanical8 => 8,
+            Mechanical9 => 9,
+            Mechanical10 => 10,
+            Mechanical11 => 11,
+            Mechanical12 => 12,
+            Mechanical13 => 13,
+            Mechanical14 => 14,
+            Mechanical15 => 15,
+            Mechanical16 => 16,
+            Mechanical17 => 17,
+            Mechanical18 => 18,
+            Mechanical19 => 19,
+            Mechanical20 => 20,
+            Mechanical21 => 21,
+            Mechanical22 => 22,
+            Mechanical23 => 23,
+            Mechanical24 => 24,
+            Mechanical25 => 25,
+            Mechanical26 => 26,
+            Mechanical27 => 27,
+            Mechanical28 => 28,
+            Mechanical29 => 29,
+            Mechanical30 => 30,
+            Mechanical31 => 31,
+            Mechanical32 => 32,
+            _ => return None,
+        })
+    }
+
+    /// A copy of `footprint` with every primitive on an alias layer moved to
+    /// the declared pair's layer; a footprint with no resolutions is returned
+    /// as its own `Cow::Borrowed`, so an untouched library writes exactly what
+    /// it read.
+    fn resolve_footprint_layers<'a>(
+        footprint: &'a Footprint,
+        resolutions: &[(Layer, Layer, u8, u8)],
+    ) -> std::borrow::Cow<'a, Footprint> {
+        if resolutions.is_empty() {
+            return std::borrow::Cow::Borrowed(footprint);
+        }
+        let resolve = |layer: Layer| layer_stack::resolve_layer(layer, resolutions);
+        let mut fp = footprint.clone();
+        for pad in &mut fp.pads {
+            pad.layer = resolve(pad.layer);
+        }
+        for track in &mut fp.tracks {
+            track.layer = resolve(track.layer);
+        }
+        for arc in &mut fp.arcs {
+            arc.layer = resolve(arc.layer);
+        }
+        for fill in &mut fp.fills {
+            fill.layer = resolve(fill.layer);
+        }
+        for region in &mut fp.regions {
+            region.layer = resolve(region.layer);
+        }
+        for text in &mut fp.text {
+            text.layer = resolve(text.layer);
+        }
+        for body in &mut fp.component_bodies {
+            body.layer = resolve(body.layer);
+        }
+        std::borrow::Cow::Owned(fp)
+    }
+
+    /// Distinct mechanical layer numbers a footprint's primitives reference.
+    fn footprint_mechanical_layers(footprint: &Footprint) -> impl Iterator<Item = u8> + '_ {
+        footprint
+            .pads
+            .iter()
+            .map(|p| p.layer)
+            .chain(footprint.tracks.iter().map(|t| t.layer))
+            .chain(footprint.arcs.iter().map(|a| a.layer))
+            .chain(footprint.fills.iter().map(|f| f.layer))
+            .chain(footprint.regions.iter().map(|r| r.layer))
+            .chain(footprint.text.iter().map(|t| t.layer))
+            .chain(footprint.component_bodies.iter().map(|b| b.layer))
+            .filter_map(Self::mechanical_layer_number)
     }
 
     /// Opens a `PcbLib` from a file path.
