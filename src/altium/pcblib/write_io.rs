@@ -683,8 +683,8 @@ impl PcbLib {
     /// Mechanical layers and component layer pairs set through
     /// [`PcbLib::set_mechanical_layers`] / [`PcbLib::set_layer_pairs`] are the
     /// exception: those entries are rewritten into the block (see
-    /// [`layer_stack::write_stack_into_params`]), and every other entry is
-    /// still replayed as it was.
+    /// [`super::layer_stack::write_stack_into_params`]), and every other entry
+    /// is still replayed as it was.
     fn library_params(&self) -> Vec<u8> {
         // A library path is as free to leave Windows-1252 as any other string
         // Altium stores, so it goes on the wire the same way.
