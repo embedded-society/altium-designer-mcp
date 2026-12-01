@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Component layer pairs can be authored.** A `.PcbLib`'s layer stack records which two
+  mechanical layers form a pair — Assembly, Courtyard, 3D Body — so that flipping a component
+  mirrors the top layer's primitives onto the bottom. `write_pcblib` now takes `layer_pairs`
+  and `mechanical_layers`: each declared layer's `NAME`, `MECHENABLED` and `MECHKIND` is
+  rewritten in `/Library/Data`, the pair's `MECHPAIR` records are placed inside the
+  `&Mechanical Layers` set where Altium looks for them, and the pair's `LayerKindMapping`
+  entry is written — without it Altium shows the layers as plain `Mechanical N` and leaves
+  them out of the layer-type groups. Primitives on the matching alias layer (`Top Courtyard`,
+  `Top Assembly`, `Top 3D Body`) move onto the declared pair instead of Altium's default
+  M2-M7. Every entry not named keeps the bytes it was read with, so a library Altium wrote
+  still comes back byte for byte.
+- **`get_layer_pairs`.** Reads a library's pairs and mechanical layers as the library
+  declares them, rather than under this crate's fixed names, so a layer's conventions can be
+  seen before a footprint is written into it.
+
 ## [1.4.0] - 2026-11-02
 
 A feature release: pin functions. A schematic symbol's pins can now carry Altium's Functions

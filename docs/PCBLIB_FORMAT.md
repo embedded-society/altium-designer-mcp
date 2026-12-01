@@ -164,9 +164,22 @@ the reader reports primitives under — while `manual/layer_kinds.PcbLib` (#555)
 3D-body pair, 6/7 component centre, 13/14 assembly and 15/16 courtyard. A name alone can
 mislead: there Mechanical 2 is still called `Top Component Center` but is disabled and has
 no kind. `read_pcblib` reports the enabled layers and any with a kind as
-`mechanical_layers`. The legacy `LAYER{id}MECHKIND` / `LAYER_V8_{n}MECHKIND` keys and the
-binary `/Library/LayerKindMapping` stream (a count, then legacy layer number and numeric
-kind code pairs) carry the same table; they are replayed, not read.
+`mechanical_layers`, and the pairs as `pairs` on `get_layer_pairs`. The legacy
+`LAYER{id}MECHKIND` / `LAYER_V8_{n}MECHKIND` keys and the binary
+`/Library/LayerKindMapping` stream (a count, then legacy layer number and numeric kind code
+pairs) carry the same table; the binary stream is decoded for the pairs and replayed
+otherwise.
+
+**Authoring a stack.** `write_pcblib`'s `mechanical_layers` / `layer_pairs` rewrite only
+the entries they name — a layer's `NAME`, `MECHENABLED` and `MECHKIND`, the pair's
+`MECHPAIR{n}L1/L2` records, and the `LayerKindMapping` entries the Layer Type resolves from
+— leaving every other entry of the block as it was read. Altium registers a pair only when
+its `MECHPAIR` records sit inside the `&Mechanical Layers` set record, between
+`LAYERSET5FLIPBOARD` and the next `RECORD=Board`; elsewhere the library loads with the
+layers as plain `Mechanical N`. The `LayerKindMapping` entry matters as much: without it
+Altium falls back to the default names and leaves the pair out of the layer-type groups.
+Its `LAYERID` is `56 + NN` for mechanical 1-16 and `0x0400_0000 + (NN - 1)` above, and the
+stream's signature is a `MurmurHash2`-32 (seed `0xDEADBEEF`) over the packed entries.
 
 ## Per-Component Streams
 
