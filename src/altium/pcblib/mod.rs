@@ -36,6 +36,7 @@
 //! Record types: Arc(1), Pad(2), Via(3), Track(4), Text(5), Fill(6), Region(11), ComponentBody(12)
 
 mod flags;
+pub(crate) mod layer_kind;
 mod polygon_connect;
 pub mod primitives;
 mod read_io;
