@@ -3816,6 +3816,161 @@ impl McpServer {
     }
 }
 
+/// A mechanical layer number 1-32 from `field`, or `None`.
+fn parse_mech_number(json: &Value, field: &str) -> Option<u8> {
+    json.get(field)
+        .and_then(Value::as_i64)
+        .and_then(|v| u8::try_from(v).ok())
+        .filter(|n| (1..=32).contains(n))
+}
+
+/// The Layer Type a pair or layer declares, as a `MECHKIND` string.
+///
+/// A friendly name (`Courtyard`, `Assembly`) becomes the `{Type}Top` form; a
+/// raw `MECHKIND` string is kept as given, on the side it names; `N/A` and an
+/// empty value mean no Layer Type. `None` from `input` falls back to the name.
+fn layer_kind_token(input: Option<&str>, name: &str, context: &str) -> Result<String, String> {
+    use crate::altium::pcblib::{parse_mechkind_parts, LayerKind};
+
+    let Some(raw) = input.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(default_kind_from_name(name));
+    };
+    match LayerKind::parse(raw) {
+        Some(LayerKind::NoKind) => Ok(String::new()),
+        Some(kind) => {
+            if kind == LayerKind::NoKind {
+                return Ok(String::new());
+            }
+            let bottom = parse_mechkind_parts(raw).is_some_and(|(_, bottom)| bottom);
+            Ok(if bottom {
+                kind.mechkind_bottom()
+            } else {
+                kind.mechkind_top()
+            }
+            .to_string())
+        }
+        None => Err(format!(
+            "{context}: unknown Layer Type '{raw}' (expected N/A, Assembly, Coating, \
+             Component Center, Component Outline, Courtyard, Designator, Dimensions, \
+             Glue Points, Gold Plating, Value or 3D Body)"
+        )),
+    }
+}
+
+/// The Layer Type a bare pair name implies: `Courtyard` → `CourtyardTop`,
+/// `3D Body` → `3DBodyTop`; `None` when the name is not a Layer Type.
+fn implied_pair_kind(name: &str) -> Option<String> {
+    use crate::altium::pcblib::LayerKind;
+
+    let raw = name.replace(' ', "");
+    LayerKind::parse(&raw)
+        .filter(|kind| *kind != LayerKind::NoKind)
+        .map(|kind| kind.mechkind_top().to_string())
+}
+
+/// The Layer Type a side-prefixed display name implies: `Top Courtyard` → `CourtyardTop`,
+/// `Bottom Courtyard` → `CourtyardBottom`, anything else → none.
+fn default_kind_from_name(name: &str) -> String {
+    name.strip_prefix("Top ")
+        .map(|rest| format!("{}Top", rest.replace(' ', "")))
+        .or_else(|| {
+            name.strip_prefix("Bottom ")
+                .map(|rest| format!("{}Bottom", rest.replace(' ', "")))
+        })
+        .unwrap_or_default()
+}
+
+/// The Component Layer Pairs a `write_pcblib` call declares.
+#[allow(dead_code)]
+pub fn parse_layer_pairs(
+    json: Option<&Value>,
+) -> Result<Vec<crate::altium::pcblib::LayerPair>, String> {
+    use crate::altium::pcblib::LayerPair;
+
+    let Some(pairs) = json.and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(pairs.len());
+    for (i, entry) in pairs.iter().enumerate() {
+        let context = format!("layer_pairs[{i}]");
+        let Some(name) = entry.get("name").and_then(Value::as_str) else {
+            return Err(format!("{context}: missing required field 'name'"));
+        };
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return Err(format!("{context}: 'name' cannot be empty"));
+        }
+        let Some(top_layer) = parse_mech_number(entry, "top_layer") else {
+            return Err(format!(
+                "{context}: 'top_layer' must be a mechanical layer number 1-32"
+            ));
+        };
+        let Some(bottom_layer) = parse_mech_number(entry, "bottom_layer") else {
+            return Err(format!(
+                "{context}: 'bottom_layer' must be a mechanical layer number 1-32"
+            ));
+        };
+        if top_layer == bottom_layer {
+            return Err(format!(
+                "{context}: 'top_layer' and 'bottom_layer' must differ"
+            ));
+        }
+        let kind = layer_kind_token(entry.get("kind").and_then(Value::as_str), &name, &context)?;
+        let kind = if kind.is_empty() {
+            implied_pair_kind(&name).unwrap_or_default()
+        } else {
+            kind
+        };
+        out.push(LayerPair {
+            name,
+            top_layer,
+            bottom_layer,
+            kind,
+        });
+    }
+    Ok(out)
+}
+
+/// The standalone mechanical layers a `write_pcblib` call declares.
+#[allow(dead_code)]
+pub fn parse_mechanical_layers(
+    json: Option<&Value>,
+) -> Result<Vec<crate::altium::pcblib::MechanicalLayer>, String> {
+    use crate::altium::pcblib::MechanicalLayer;
+
+    let Some(layers) = json.and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(layers.len());
+    for (i, entry) in layers.iter().enumerate() {
+        let context = format!("mechanical_layers[{i}]");
+        let Some(name) = entry.get("name").and_then(Value::as_str) else {
+            return Err(format!("{context}: missing required field 'name'"));
+        };
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return Err(format!("{context}: 'name' cannot be empty"));
+        }
+        let Some(number) = parse_mech_number(entry, "layer_number") else {
+            return Err(format!(
+                "{context}: 'layer_number' must be a mechanical layer number 1-32"
+            ));
+        };
+        let enabled = entry
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let kind = layer_kind_token(entry.get("kind").and_then(Value::as_str), &name, &context)?;
+        out.push(MechanicalLayer {
+            number,
+            name,
+            kind: (!kind.is_empty()).then_some(kind),
+            enabled,
+        });
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{json_f64, json_i32};

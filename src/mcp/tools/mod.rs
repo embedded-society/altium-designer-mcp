@@ -14,7 +14,7 @@ mod library_ops;
 mod maintenance;
 #[cfg(test)]
 mod mutation_fidelity;
-mod parsing;
+pub mod parsing;
 /// The primitive kinds `update_primitive` addresses, shared by its handler,
 /// its schema and the guard test.
 pub(super) use maintenance::UPDATE_PRIMITIVE_KINDS;

@@ -1323,6 +1323,34 @@ impl McpServer {
                             "type": "boolean",
                             "description": "If true, footprints with pads but no STEP model and no component body get a placeholder extruded 3D body (1.0 mm tall, flagged assumed_height). Default false: nothing is added unless you ask, since many footprints (fiducials, test points, mounting holes) legitimately have no body. Prefer supplying real heights via component_bodies."
                         },
+                        "layer_pairs": {
+                            "type": "array",
+                            "description": "Optional Component Layer Pairs for the library's layer stack: each pairs a top and a bottom mechanical layer for one purpose, so flipping a component mirrors the top layer's primitives onto the bottom. Writes the pair's MECHPAIR records and a LayerKindMapping entry for its Layer Type, which is what makes Altium show it as a Layer Type rather than a plain 'Mechanical N'. Primitives on the matching alias layer ('Top Courtyard', 'Top Assembly', 'Top 3D Body') move onto the declared pair. A library that already carries a stack keeps every entry not named here; omit the field to leave the stack as it is.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": { "type": "string", "description": "Pair display name, e.g. 'Assembly', 'Courtyard', '3D Body'" },
+                                    "top_layer": { "type": "integer", "minimum": 1, "maximum": 32, "description": "Top mechanical layer number, 1-32" },
+                                    "bottom_layer": { "type": "integer", "minimum": 1, "maximum": 32, "description": "Bottom mechanical layer number, 1-32; must differ from top_layer" },
+                                    "kind": { "type": "string", "description": "Layer Type: a friendly name (N/A, Assembly, Coating, Component Center, Component Outline, Courtyard, Designator, Dimensions, Glue Points, Gold Plating, Value, 3D Body) or the raw MECHKIND string ('CourtyardTop'). Default: derived from the name ('Courtyard' -> CourtyardTop). 'N/A' omits the Layer Type." }
+                                },
+                                "required": ["name", "top_layer", "bottom_layer"]
+                            }
+                        },
+                        "mechanical_layers": {
+                            "type": "array",
+                            "description": "Optional standalone mechanical layers to define on the library's stack (name, enabled flag, Layer Type). Use one for a layer a footprint needs that is not part of a component layer pair. A library that already carries a stack keeps every layer not named here; omit the field to leave the stack as it is.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": { "type": "string", "description": "Layer display name, e.g. 'Board Outline'" },
+                                    "layer_number": { "type": "integer", "minimum": 1, "maximum": 32, "description": "Mechanical layer number, 1-32" },
+                                    "enabled": { "type": "boolean", "description": "Whether the layer is enabled. Default: true" },
+                                    "kind": { "type": "string", "description": "Layer Type, as for layer_pairs. Default: derived from the name only when it starts with 'Top '/'Bottom '; a layer named otherwise gets none." }
+                                },
+                                "required": ["name", "layer_number"]
+                            }
+                        },
                         "auto_designator": {
                             "type": "boolean",
                             "description": "If true (default), a footprint authored without a '.Designator' text gets one on the Top Overlay just above its topmost pad, so the placed part shows its reference designator. Never applied to a footprint echoed back from read_pcblib/get_component (one carrying primitive_order): Altium's own library footprints carry no designator text, and a read-modify-write must not add primitives. Set false to author a footprint without one."

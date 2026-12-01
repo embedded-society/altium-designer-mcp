@@ -36,7 +36,7 @@
 //! Record types: Arc(1), Pad(2), Via(3), Track(4), Text(5), Fill(6), Region(11), ComponentBody(12)
 
 mod flags;
-pub(crate) mod layer_kind;
+pub mod layer_kind;
 pub(crate) mod layer_stack;
 mod polygon_connect;
 pub mod primitives;
@@ -56,6 +56,8 @@ pub use primitives::{
 };
 
 use crate::altium::error::{AltiumError, AltiumResult};
+
+pub use layer_kind::{parse_mechkind_parts, LayerKind};
 
 /// Internal OLE storage entries that should be filtered out when reading `PcbLib` files.
 /// These are not actual footprints, but internal Altium data structures.
@@ -1017,6 +1019,13 @@ impl PcbLib {
     #[must_use]
     pub fn pending_layer_pairs(&self) -> &[LayerPair] {
         &self.layer_pairs
+    }
+
+    /// The mechanical layers this library will declare on save when set
+    /// explicitly.
+    #[must_use]
+    pub fn pending_mechanical_layers(&self) -> &[MechanicalLayer] {
+        &self.mechanical_layers
     }
 
     /// The mechanical layer number a [`Layer`] names, or `None` for a copper,

@@ -181,7 +181,23 @@ pub fn write_stack_into_params(
         }
     }
 
-    let pair_tokens = pair_tokens(pairs);
+    let resolved: Vec<LayerPair> = pairs
+        .iter()
+        .map(|pair| {
+            let top_declared = stack.get(&pair.top_layer);
+            LayerPair {
+                name: pair.name.clone(),
+                top_layer: pair.top_layer,
+                bottom_layer: pair.bottom_layer,
+                kind: if pair.kind.is_empty() {
+                    top_declared.map_or_else(String::new, |spec| spec.kind.clone())
+                } else {
+                    pair.kind.clone()
+                },
+            }
+        })
+        .collect();
+    let pair_tokens = pair_tokens(&resolved);
     if pair_tokens.is_empty() {
         return out;
     }

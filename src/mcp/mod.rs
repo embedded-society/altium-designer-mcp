@@ -33,7 +33,7 @@ pub mod server;
 mod tool_definitions;
 #[cfg(test)]
 mod tool_docs;
-mod tools;
+pub(crate) mod tools;
 pub mod transport;
 
 pub use protocol::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, MCP_PROTOCOL_VERSION};

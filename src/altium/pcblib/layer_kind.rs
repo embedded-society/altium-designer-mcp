@@ -107,6 +107,25 @@ impl LayerKind {
         }
     }
 
+    /// The `MECHKIND` string for the top side (e.g. `CourtyardTop`).
+    #[must_use]
+    pub const fn mechkind_top(self) -> &'static str {
+        match self {
+            Self::NoKind => "",
+            Self::Assembly => "AssemblyTop",
+            Self::Coating => "CoatingTop",
+            Self::ComponentCenter => "ComponentCenterTop",
+            Self::ComponentOutline => "ComponentOutlineTop",
+            Self::Courtyard => "CourtyardTop",
+            Self::Designator => "DesignatorTop",
+            Self::Dimensions => "DimensionsTop",
+            Self::GluePoints => "GluePointsTop",
+            Self::GoldPlating => "GoldPlatingTop",
+            Self::Value => "ValueTop",
+            Self::Body3D => "3DBodyTop",
+        }
+    }
+
     /// The `MECHKIND` string for the bottom side (e.g. `CourtyardBottom`).
     #[must_use]
     pub const fn mechkind_bottom(self) -> &'static str {
@@ -207,10 +226,11 @@ pub const fn layer_kind_id(number: u8) -> u32 {
     }
 }
 
-/// The component-pair alias `Layer` variants (top, bottom) a pair name maps
-/// onto, or `None` when the pair type is not one of the Altium-aliased pair
-/// kinds (Assembly, Courtyard, 3D Body). These are the only pair types whose
-/// primitives use a dedicated `Layer` variant instead of a `Mechanical N`.
+/// The alias `Layer` variants a pair name maps onto.
+///
+/// `None` when the pair type is not one of the Altium-aliased kinds (Assembly,
+/// Courtyard, 3D Body) — the only pair types whose primitives use a dedicated
+/// `Layer` variant instead of a `Mechanical N`.
 #[must_use]
 pub fn pair_alias_layers(name: &str) -> Option<(Layer, Layer)> {
     match name
@@ -285,12 +305,13 @@ pub fn encode_layer_kind_mapping(entries: &[(u32, u8)]) -> Vec<u8> {
     out
 }
 
-/// Resolves a primitive's layer to the concrete mechanical layer of a declared
-/// component layer pair. Alias layers (`TopCourtyard`, `BottomAssembly`,
-/// `Top3DBody`, ...) whose Altium name matches the pair name ("Top Courtyard"
-/// → pair "Courtyard") are redirected to the pair's layer numbers so all
-/// primitives of a type live on the declared pair instead of the Altium
-/// defaults (M2-M7). Non-alias and unmatched layers pass through unchanged.
+/// Resolves a primitive's layer onto a declared component layer pair.
+///
+/// Alias layers (`TopCourtyard`, `BottomAssembly`, `Top3DBody`, …) whose
+/// Altium name matches the pair name ("Top Courtyard" → pair "Courtyard") are
+/// redirected to the pair's layer numbers, so the primitives of a type live on
+/// the declared pair instead of Altium's defaults (M2-M7). Non-alias and
+/// unmatched layers pass through unchanged.
 #[must_use]
 pub fn resolve_pair_layer(layer: Layer, pairs: &[(Layer, Layer, u8, u8)]) -> Layer {
     for &(alias_top, alias_bottom, top_number, bottom_number) in pairs {

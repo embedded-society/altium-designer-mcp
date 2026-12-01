@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 
 use crate::mcp::server::{ErrorContext, McpServer, ToolCallResult};
 use crate::mcp::tools::allowed_keys;
+use crate::mcp::tools::parsing::{parse_layer_pairs, parse_mechanical_layers};
 
 /// Computes a pin's connection-tip coordinate from its body-attach end `(x,y)`,
 /// `length`, and `orientation`, mirroring how the pin is drawn: the tip is
@@ -638,6 +639,23 @@ impl McpServer {
             library.add(footprint);
         }
 
+        // A declared layer stack rides with the library it is saved into.
+        let layer_pairs = match parse_layer_pairs(arguments.get("layer_pairs")) {
+            Ok(pairs) => pairs,
+            Err(e) => return ToolCallResult::error(e),
+        };
+        let mechanical_layers = match parse_mechanical_layers(arguments.get("mechanical_layers")) {
+            Ok(layers) => layers,
+            Err(e) => return ToolCallResult::error(e),
+        };
+        let has_stack = !layer_pairs.is_empty() || !mechanical_layers.is_empty();
+        if !layer_pairs.is_empty() {
+            library.set_layer_pairs(layer_pairs);
+        }
+        if !mechanical_layers.is_empty() {
+            library.set_mechanical_layers(mechanical_layers);
+        }
+
         // Create backup before destructive operation (if file exists)
         if let Err(e) = Self::create_backup(filepath) {
             return ToolCallResult::error(e);
@@ -645,10 +663,22 @@ impl McpServer {
 
         match library.save(filepath) {
             Ok(()) => {
+                let declared_stack = has_stack.then(|| {
+                    (
+                        json!(library.pending_layer_pairs()),
+                        json!(library.pending_mechanical_layers()),
+                    )
+                });
                 let mut result = json!({
                     "status": "success",
                     "filepath": filepath,
                     "footprint_count": library.len(),
+                    "layer_pairs": declared_stack
+                        .as_ref()
+                        .map_or_else(|| json!([]), |(pairs, _)| pairs.clone()),
+                    "mechanical_layers": declared_stack
+                        .as_ref()
+                        .map_or_else(|| json!([]), |(_, layers)| layers.clone()),
                     "footprint_names": library.names(),
                 });
 
@@ -3412,6 +3442,59 @@ mod tests {
             assert_eq!(p["bodies"][0]["source"], "auto-extruded");
             assert_eq!(p["bodies"][0]["assumed_height"], true);
             assert!(p["bodies"][0]["action_required"].is_string());
+        }
+
+        /// `write_pcblib` authors a stack and reports it back, and a courtyard
+        /// primitive on the alias layer lands on the declared pair's layer.
+        #[test]
+        fn write_pcblib_authors_layer_pairs_and_reports_them() {
+            use crate::altium::pcblib::{Layer, PcbLib};
+
+            let dir = test_temp_dir();
+            let server = create_test_server(dir.path());
+            let path = dir.path().join("Pairs.PcbLib");
+            let r = server.call_write_pcblib(&json!({
+                "filepath": path.to_string_lossy(),
+                "layer_pairs": [{
+                    "name": "Courtyard",
+                    "top_layer": 15,
+                    "bottom_layer": 16,
+                }],
+                "mechanical_layers": [{
+                    "name": "Board Outline",
+                    "layer_number": 21,
+                }],
+                "footprints": [{
+                    "name": "FP",
+                    "pads": [{ "designator": "1", "x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0 }],
+                    "regions": [{
+                        "layer": "Top Courtyard",
+                        "vertices": [
+                            { "x": -1.0, "y": -1.0 },
+                            { "x": 1.0, "y": -1.0 },
+                            { "x": 1.0, "y": 1.0 },
+                            { "x": -1.0, "y": 1.0 }
+                        ]
+                    }],
+                }],
+            }));
+            assert!(!r.is_error, "{}", get_result_text(&r));
+            let p = parse_result_json(&r);
+            assert_eq!(p["layer_pairs"][0]["name"], "Courtyard");
+            assert_eq!(p["layer_pairs"][0]["kind"], "CourtyardTop");
+
+            // The declared pair received the courtyard region, not Altium's M4.
+            let lib = PcbLib::open(&path).expect("reopen");
+            let footprint = lib.get("FP").expect("FP");
+            assert_eq!(footprint.regions[0].layer, Layer::Mechanical15);
+            let layers = lib.mechanical_layers();
+            assert_eq!(
+                layers
+                    .iter()
+                    .find(|l| l.number == 21)
+                    .map(|l| l.name.as_str()),
+                Some("Board Outline")
+            );
         }
 
         #[test]
