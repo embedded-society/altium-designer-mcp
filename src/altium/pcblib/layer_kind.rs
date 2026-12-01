@@ -420,7 +420,10 @@ mod tests {
         let mut entries = Vec::new();
         for _ in 0..count {
             let id = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
-            let kind = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as u8;
+            let kind = u8::try_from(u32::from_le_bytes(
+                bytes[pos + 4..pos + 8].try_into().unwrap(),
+            ))
+            .unwrap();
             entries.push((id, kind));
             pos += 8;
         }
