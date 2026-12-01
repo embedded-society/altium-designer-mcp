@@ -262,59 +262,54 @@ pub fn write_stack_into_params(
     block: &str,
     stack: &BTreeMap<u8, MechLayerSpec>,
     pairs: &[LayerPair],
+    existing_pairs: &[LayerPair],
 ) -> String {
     let slots = v9_slots(block);
-    let slot_of: BTreeMap<u32, u8> = slots
-        .iter()
-        .map(|(&number, &slot)| (slot, number))
-        .collect();
-    let mut out = strip_tokens(block, |key| {
-        mechanical_field(key).is_some_and(|(slot, field)| {
-            slot_of.get(&slot).is_some_and(|number| {
-                stack.get(number).is_some_and(|spec| {
-                    // Only the fields the caller named are rewritten; anything
-                    // else keeps the bytes the library was read with.
-                    match field {
-                        "NAME" => spec.name.is_some(),
-                        "MECHENABLED" => spec.enabled.is_some(),
-                        "USEDBYPRIMS" => spec.used_by_prims.is_some(),
-                        "MECHKIND" => !matches!(spec.kind, KindSpec::Keep),
-                        _ => false,
-                    }
-                })
-            })
-        })
-    });
+    // Rewrite each named field in place, so declaring a value a layer already
+    // carries leaves every token exactly where Altium wrote it. Removing and
+    // re-appending would move the field to the end of the block and, for a
+    // library re-declared with its own stack, rewrite a file that needed no
+    // change at all.
+    let mut out = block.to_string();
     for (number, spec) in stack {
         let Some(&slot) = slots.get(number) else {
             continue;
         };
+        let field = |name: &str| format!("V9_CACHE_LAYER{slot}_{name}");
         if let Some(name) = &spec.name {
-            set_token(&mut out, &format!("V9_CACHE_LAYER{slot}_NAME"), name);
+            set_token(&mut out, &field("NAME"), name);
         }
         if let Some(enabled) = spec.enabled {
             set_token(
                 &mut out,
-                &format!("V9_CACHE_LAYER{slot}_MECHENABLED"),
+                &field("MECHENABLED"),
                 if enabled { "TRUE" } else { "FALSE" },
             );
         }
         if let Some(used) = spec.used_by_prims {
             set_token(
                 &mut out,
-                &format!("V9_CACHE_LAYER{slot}_USEDBYPRIMS"),
+                &field("USEDBYPRIMS"),
                 if used { "TRUE" } else { "FALSE" },
             );
         }
         match &spec.kind {
             KindSpec::Keep => {}
-            KindSpec::Clear => remove_token(&mut out, &format!("V9_CACHE_LAYER{slot}_MECHKIND")),
-            KindSpec::Set(kind) => {
-                set_token(&mut out, &format!("V9_CACHE_LAYER{slot}_MECHKIND"), kind);
-            }
+            KindSpec::Clear => remove_token(&mut out, &field("MECHKIND")),
+            KindSpec::Set(kind) => set_token(&mut out, &field("MECHKIND"), kind),
         }
     }
 
+    // A pair set that already matches what the library carries keeps the
+    // `MECHPAIR` bytes Altium wrote, slot order included. Rewriting it would
+    // renumber the slots of a stack nothing asked to change.
+    let unchanged = pairs.len() == existing_pairs.len()
+        && pairs.iter().zip(existing_pairs).all(|(want, have)| {
+            want.top_layer == have.top_layer && want.bottom_layer == have.bottom_layer
+        });
+    if unchanged {
+        return out;
+    }
     let pair_tokens = pair_tokens(pairs);
     let out = strip_tokens(&out, |key| key.starts_with("MECHPAIR"));
     if pair_tokens.is_empty() {
@@ -381,17 +376,6 @@ fn v9_slots(block: &str) -> BTreeMap<u8, u32> {
         }
     }
     slots
-}
-
-/// The `V9_CACHE_LAYER` slot and field name a key names (`LAYER84_NAME` →
-/// `(84, "NAME")`).
-fn mechanical_field(key: &str) -> Option<(u32, &'static str)> {
-    const FIELDS: [&str; 4] = ["NAME", "MECHENABLED", "MECHKIND", "USEDBYPRIMS"];
-    let rest = key.strip_prefix("V9_CACHE_LAYER")?;
-    let (digits, field) = rest.split_once('_')?;
-    let slot = digits.parse::<u32>().ok()?;
-    let known = FIELDS.iter().find(|f| **f == field)?;
-    Some((slot, known))
 }
 
 /// Drops every token whose key satisfies `predicate`.
@@ -784,7 +768,7 @@ RECORD=Board|BIGVISIBLEGRIDSIZE=0.000";
         let existing = vec![pair("Courtyard", 15, 16, "CourtyardTop")];
         let stack = BTreeMap::from([(1, spec("Board", true, KindSpec::Clear))]);
         let pairs = resulting_pairs(&[], &[], &existing);
-        let out = write_stack_into_params(block, &stack, &pairs);
+        let out = write_stack_into_params(block, &stack, &pairs, &existing);
         assert!(out.contains("V9_CACHE_LAYER69_NAME=Board"));
         assert!(out.contains("V9_CACHE_LAYER69_MECHENABLED=TRUE"));
         // Nothing backs a Layer Type on Mechanical 1, so the stale one is gone.
@@ -796,13 +780,35 @@ RECORD=Board|BIGVISIBLEGRIDSIZE=0.000";
         assert!(out.contains("MECHPAIR0L2=MECHANICAL16"));
     }
 
+    /// Declaring what a layer already says must change nothing, byte for byte.
+    ///
+    /// Removing a field and re-appending it puts the same value back at the end
+    /// of the block, which is a silent reordering of Altium's own layout. A
+    /// library re-declared with its own stack is exactly this case, and must
+    /// come out identical rather than merely equal in content.
+    #[test]
+    fn redeclaring_the_same_stack_is_a_byte_for_byte_no_op() {
+        let block = "|FILENAME=x.PcbLib|V9_CACHE_LAYER83_ID={GUID}\
+|V9_CACHE_LAYER83_NAME=Top Courtyard|V9_CACHE_LAYER83_LAYERID=16908303\
+|V9_CACHE_LAYER83_USEDBYPRIMS=TRUE|V9_CACHE_LAYER83_MECHENABLED=TRUE\
+|V9_CACHE_LAYER83_MECHKIND=CourtyardTop|V9_CACHE_LAYER84_ID={GUID}\
+|V9_CACHE_LAYER84_NAME=Bottom Courtyard|V9_CACHE_LAYER84_LAYERID=16908304\
+|V9_CACHE_LAYER84_USEDBYPRIMS=FALSE|V9_CACHE_LAYER84_MECHENABLED=TRUE\
+|V9_CACHE_LAYER84_MECHKIND=CourtyardBottom|LAYERSET5FLIPBOARD=FALSE\
+|MECHPAIR0L1=MECHANICAL15|MECHPAIR0L2=MECHANICAL16|RECORD=Board";
+        let pairs = vec![pair("Courtyard", 15, 16, "CourtyardTop")];
+        let stack = layer_stack(&[], &pairs, &[]);
+        let out = write_stack_into_params(block, &stack, &pairs, &pairs);
+        assert_eq!(out, block, "an unchanged declaration must not move a token");
+    }
+
     #[test]
     fn a_declared_pair_is_registered_inside_the_mechanical_set() {
         let block = "|FILENAME=x.PcbLib|LAYERSET5NAME=&Mechanical Layers|\
 LAYERSET5FLIPBOARD=FALSE|RECORD=Board|BIGVISIBLEGRIDSIZE=0.000";
         let pairs = vec![pair("Courtyard", 15, 16, "CourtyardTop")];
         let stack = layer_stack(&[], &pairs, &[]);
-        let out = write_stack_into_params(block, &stack, &pairs);
+        let out = write_stack_into_params(block, &stack, &pairs, &[]);
         let pair_at = out.find("|MECHPAIR0L1=MECHANICAL15").expect("pair");
         let flip_at = out.find("LAYERSET5FLIPBOARD=FALSE").expect("flip");
         let board_at = out.find("|RECORD=Board").expect("board");

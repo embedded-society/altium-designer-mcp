@@ -729,6 +729,7 @@ impl PcbLib {
             &text,
             &stack,
             &self.resulting_layer_pairs(),
+            &self.existing_layer_pairs,
         );
         crate::altium::encode_windows1252(&rewritten)
     }
