@@ -181,8 +181,11 @@ the `&Mechanical Layers` set record, between `LAYERSET5FLIPBOARD` and the next `
 elsewhere the library loads with the layers as plain `Mechanical N`. The
 `LayerKindMapping` entry matters as much: without it Altium falls back to the default names
 and leaves the pair out of the layer-type groups. Its `LAYERID` is `56 + NN` for mechanical
-1-16 and `0x0400_0000 + (NN - 1)` above, and the stream's signature is a `MurmurHash2`-32
-(seed `0xDEADBEEF`) over the packed entries.
+1-16 and `0x0400_0000 + NN` above, and the stream's signature is a `MurmurHash2`-32
+(seed `0xDEADBEEF`) over the packed entries **in the order Altium stores them**. That order
+is a hash order, not sorted by id: re-sorting an otherwise correct table changes the
+signature, so a rewrite keeps the order it read. `Component Terminal` is the one Layer Type
+Altium shows without a `MECHKIND` token or a table entry — its layer name carries it.
 
 ## Per-Component Streams
 

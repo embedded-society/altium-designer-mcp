@@ -1332,7 +1332,7 @@ impl McpServer {
                                     "name": { "type": "string", "description": "Pair display name, e.g. 'Assembly', 'Courtyard', '3D Body'" },
                                     "top_layer": { "type": "integer", "minimum": 1, "maximum": 32, "description": "Top mechanical layer number, 1-32" },
                                     "bottom_layer": { "type": "integer", "minimum": 1, "maximum": 32, "description": "Bottom mechanical layer number, 1-32; must differ from top_layer" },
-                                    "kind": { "type": "string", "description": "Layer Type: a friendly name (N/A, Assembly, Coating, Component Center, Component Outline, Courtyard, Designator, Dimensions, Glue Points, Gold Plating, Value, 3D Body) or the raw MECHKIND string ('CourtyardTop'). Default: derived from the name ('Courtyard' -> CourtyardTop). 'N/A' omits the Layer Type." }
+                                    "kind": { "type": "string", "description": "Layer Type: a friendly name (N/A, Assembly, Coating, Component Center, Component Outline, Courtyard, Designator, Dimensions, Glue Points, Gold Plating, Value, 3D Body, Board, Assembly Notes, Fab Notes, V-Cut, Route Tool Path, Sheet, Component Terminal) or the raw MECHKIND string ('CourtyardTop'). Default: derived from the name ('Courtyard' -> CourtyardTop). 'N/A' omits the Layer Type." }
                                 },
                                 "required": ["name", "top_layer", "bottom_layer"]
                             }

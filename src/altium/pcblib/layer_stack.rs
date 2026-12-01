@@ -37,7 +37,7 @@
 
 use super::layer_kind::{
     encode_layer_kind_mapping, layer_kind_id, numeric_kind_from_mechkind, parse_mechkind_parts,
-    resolve_pair_layer,
+    resolve_pair_layer, LayerKind,
 };
 use super::primitives::Layer;
 use super::{LayerPair, MechanicalLayer};
@@ -67,6 +67,13 @@ pub struct MechLayerSpec {
     pub name: Option<String>,
     /// The `MECHENABLED` flag, or `None` to keep it.
     pub enabled: Option<bool>,
+    /// The `USEDBYPRIMS` flag, or `None` to keep it.
+    ///
+    /// It records whether the layer actually carries primitives, which only the
+    /// footprint write knows; a declaration must therefore leave it alone
+    /// rather than derive it from a pair side. Kept as a field so a future
+    /// writer that does know can set it.
+    pub used_by_prims: Option<bool>,
     /// What to do with the layer's Layer Type.
     pub kind: KindSpec,
 }
@@ -84,6 +91,13 @@ impl MechLayerSpec {
 
     /// The spec for a pair side: named `<side> <pair>`, enabled, and carrying
     /// the Layer Type the pair declares.
+    ///
+    /// `USEDBYPRIMS` is deliberately left alone. It reads "this layer actually
+    /// carries primitives", not "this is a pair's top side": in the reference
+    /// library M11 `Top Dimensions` is a pair's top yet reads `FALSE`, because
+    /// no primitive sits on it. Only a footprint write knows the truth, so
+    /// guessing here would either enable a flag Altium clears or clear one it
+    /// sets.
     fn pair_side(pair: &LayerPair, top: bool) -> Self {
         let top_kind = if pair.kind.is_empty() {
             default_mech_layer_kind(&format!("Top {}", pair.name))
@@ -97,6 +111,7 @@ impl MechLayerSpec {
                 format!("Bottom {}", pair.name)
             }),
             enabled: Some(true),
+            used_by_prims: None,
             kind: if top_kind.is_empty() {
                 KindSpec::Clear
             } else if top {
@@ -141,6 +156,7 @@ pub fn layer_stack(
                 MechLayerSpec {
                     name: None,
                     enabled: None,
+                    used_by_prims: None,
                     kind: KindSpec::Clear,
                 },
             );
@@ -163,6 +179,7 @@ pub fn layer_stack(
             MechLayerSpec {
                 name: Some(mech.name.clone()),
                 enabled: Some(mech.enabled),
+                used_by_prims: None,
                 kind: if kind.is_empty() {
                     KindSpec::Clear
                 } else {
@@ -260,6 +277,7 @@ pub fn write_stack_into_params(
                     match field {
                         "NAME" => spec.name.is_some(),
                         "MECHENABLED" => spec.enabled.is_some(),
+                        "USEDBYPRIMS" => spec.used_by_prims.is_some(),
                         "MECHKIND" => !matches!(spec.kind, KindSpec::Keep),
                         _ => false,
                     }
@@ -279,6 +297,13 @@ pub fn write_stack_into_params(
                 &mut out,
                 &format!("V9_CACHE_LAYER{slot}_MECHENABLED"),
                 if enabled { "TRUE" } else { "FALSE" },
+            );
+        }
+        if let Some(used) = spec.used_by_prims {
+            set_token(
+                &mut out,
+                &format!("V9_CACHE_LAYER{slot}_USEDBYPRIMS"),
+                if used { "TRUE" } else { "FALSE" },
             );
         }
         match &spec.kind {
@@ -438,28 +463,26 @@ pub fn layer_kind_cleared(stack: &BTreeMap<u8, MechLayerSpec>) -> Vec<u32> {
 /// Merges `entries` into a `LayerKindMapping` stream as read, keeping every
 /// entry already there and dropping `cleared`.
 ///
-/// The stream starts `[u32 len][UTF-16LE "1.0\0"][u32 signature][u32 count]`;
-/// the caller's entries replace the same layer's kind and are appended
-/// otherwise, the cleared ids are removed, and the signature is recomputed over
-/// the merged table.
+/// The stream starts `[u32 len][UTF-16LE "1.0\0"][u32 signature][u32 count]`.
+/// Altium writes the entries in a hash order of its own and computes the
+/// signature over that order, so the table is kept in the order it was read:
+/// an id the caller re-declares keeps its slot, and a new id is appended. Only
+/// with no stream to start from (a library built in memory) does the order fall
+/// back to layer id, which is what a fresh table reads as.
 pub fn merge_layer_kind_mapping(
     existing: Option<&[u8]>,
     entries: &[(u32, u8)],
     cleared: &[u32],
 ) -> Vec<u8> {
-    let mut table: BTreeMap<u32, u8> = BTreeMap::new();
-    if let Some(bytes) = existing {
-        for (id, kind) in decode_layer_kind_mapping(bytes) {
-            table.insert(id, kind);
+    let mut table: Vec<(u32, u8)> = existing.map(decode_layer_kind_mapping).unwrap_or_default();
+    table.retain(|(id, _)| !cleared.contains(id));
+    for &(id, kind) in entries {
+        match table.iter_mut().find(|(seen, _)| *seen == id) {
+            Some(slot) => slot.1 = kind,
+            None => table.push((id, kind)),
         }
     }
-    for id in cleared {
-        table.remove(id);
-    }
-    for &(id, kind) in entries {
-        table.insert(id, kind);
-    }
-    encode_layer_kind_mapping(&table.into_iter().collect::<Vec<_>>())
+    encode_layer_kind_mapping(&table)
 }
 
 /// The `(layer id, numeric kind)` entries of a `LayerKindMapping` stream.
@@ -514,13 +537,32 @@ pub fn resolve_layer(layer: Layer, resolutions: &[(Layer, Layer, u8, u8)]) -> La
 /// it is, and inventing a kind for `Board Outline` would put it in a Layer Type
 /// group Altium never gave it.
 pub fn default_mech_layer_kind(name: &str) -> String {
-    name.strip_prefix("Top ")
+    let derived = name
+        .strip_prefix("Top ")
         .map(|rest| format!("{}Top", rest.replace(' ', "")))
         .or_else(|| {
             name.strip_prefix("Bottom ")
                 .map(|rest| format!("{}Bottom", rest.replace(' ', "")))
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // A name can look like a Layer Type without the layer actually carrying one:
+    // `Top Component Terminal` is a real Layer Type, but Altium writes no
+    // `MECHKIND` for it and no `LayerKindMapping` entry, so deriving the token
+    // would invent a declaration Altium never made.
+    if kind_has_mechkind(&derived) {
+        derived
+    } else {
+        String::new()
+    }
+}
+
+/// Whether a `MECHKIND` string names a type Altium actually writes one for.
+///
+/// `Component Terminal` is the exception: it is a Layer Type Altium shows by
+/// name alone, with no `MECHKIND` token and no `LayerKindMapping` entry.
+fn kind_has_mechkind(mechkind: &str) -> bool {
+    LayerKind::parse(mechkind)
+        .is_some_and(|kind| !matches!(kind, LayerKind::NoKind | LayerKind::ComponentTerminal))
 }
 
 #[cfg(test)]
@@ -531,6 +573,7 @@ mod tests {
         MechLayerSpec {
             name: Some(name.to_string()),
             enabled: Some(enabled),
+            used_by_prims: None,
             kind,
         }
     }
@@ -550,15 +593,22 @@ mod tests {
         let stack = layer_stack(&[], &pairs, &[]);
         assert_eq!(
             stack[&15],
-            spec("Top Courtyard", true, KindSpec::Set("CourtyardTop".into()))
+            MechLayerSpec {
+                name: Some("Top Courtyard".to_string()),
+                enabled: Some(true),
+                // Altium reads a pair's top side as the one primitives live on.
+                used_by_prims: None,
+                kind: KindSpec::Set("CourtyardTop".into()),
+            }
         );
         assert_eq!(
             stack[&16],
-            spec(
-                "Bottom Courtyard",
-                true,
-                KindSpec::Set("CourtyardBottom".into())
-            )
+            MechLayerSpec {
+                name: Some("Bottom Courtyard".to_string()),
+                enabled: Some(true),
+                used_by_prims: None,
+                kind: KindSpec::Set("CourtyardBottom".into()),
+            }
         );
     }
 
@@ -612,6 +662,7 @@ mod tests {
             MechLayerSpec {
                 name: None,
                 enabled: None,
+                used_by_prims: None,
                 kind: KindSpec::Clear
             }
         );
@@ -620,12 +671,18 @@ mod tests {
             MechLayerSpec {
                 name: None,
                 enabled: None,
+                used_by_prims: None,
                 kind: KindSpec::Clear
             }
         );
         assert_eq!(
             stack[&11],
-            spec("Top Courtyard", true, KindSpec::Set("CourtyardTop".into()))
+            MechLayerSpec {
+                name: Some("Top Courtyard".to_string()),
+                enabled: Some(true),
+                used_by_prims: None,
+                kind: KindSpec::Set("CourtyardTop".into()),
+            }
         );
     }
 
@@ -645,6 +702,7 @@ mod tests {
             MechLayerSpec {
                 name: None,
                 enabled: None,
+                used_by_prims: None,
                 kind: KindSpec::Clear
             }
         );
@@ -691,6 +749,25 @@ mod tests {
         assert_eq!(decoded[&65], 25);
         assert_eq!(decoded[&64], 28);
         assert_eq!(decoded[&layer_kind_id(15)], 11);
+    }
+
+    /// Altium signs the table in the order it stores it, so a merge must keep
+    /// that order: re-sorting produces the right entry set under the wrong
+    /// signature. Only an id the caller adds is appended.
+    #[test]
+    fn merging_keeps_the_order_altium_stored() {
+        let existing = encode_layer_kind_mapping(&[(72, 12), (64, 28), (65, 25)]);
+        let merged = merge_layer_kind_mapping(Some(&existing), &[(64, 1)], &[]);
+        assert_eq!(
+            decode_layer_kind_mapping(&merged),
+            vec![(72, 12), (64, 1), (65, 25)]
+        );
+
+        let appended = merge_layer_kind_mapping(Some(&existing), &[(71, 11)], &[]);
+        assert_eq!(
+            decode_layer_kind_mapping(&appended),
+            vec![(72, 12), (64, 28), (65, 25), (71, 11)]
+        );
     }
 
     #[test]

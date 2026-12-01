@@ -1,4 +1,4 @@
-//! Altium `LayerKind` mapping: the numeric layer-kind table stored in
+//! `LayerKind` mapping: the numeric layer-kind table stored in
 //! `Library/LayerKindMapping/Data` and the friendly "Layer Type" names.
 //!
 //! # Storage format
@@ -8,15 +8,20 @@
 //! ```
 //!
 //! Each entry is 8 bytes (u32 LE layerId + u32 LE kind). `layerId` for a
-//! mechanical layer `N`: `56 + N` when `N <= 16`, else `0x0400_0000 + (N - 1)`.
+//! mechanical layer `N`: `56 + N` when `N <= 16`, else `0x0400_0000 + N`.
 //! The `signature` is MurmurHash2-32 (seed `0xDEADBEEF`, multiplier
 //! `0x5BD1E995`) over a *packed* buffer of 5 bytes per entry (u32 LE layerId +
 //! u8 kind), consumed as `ceil(n/4)` little-endian words with the final partial
 //! word zero-filled (no `MurmurHash2` tail step); an empty table has signature 0.
 //!
+//! The entries are **not sorted**: Altium writes them in a hash order of its
+//! own, and the signature is computed over that order, so re-sorting the same
+//! pairs produces a different signature from the file Altium would have written.
+//!
 //! This format and the kind numbers below were confirmed against `AltiumSharp`
-//! (`PcbLibReader.ParseLayerKindMapping` / `PcbLibWriter.WriteLayerKindMapping`)
-//! and a corpus of Altium-authored `.PcbLib` / `.PcbDoc` files.
+//! (`PcbLibReader.ParseLayerKindMapping` / `PcbLibWriter.WriteLayerKindMapping`),
+//! a corpus of Altium-authored `.PcbLib` / `.PcbDoc` files, and an
+//! Altium-authored library declaring eight pairs across M9-M26.
 //!
 //! # Layer Type ↔ numeric kind
 //!
@@ -38,13 +43,25 @@
 //! | Glue Points | 19 | 20 |
 //! | Gold Plating | 21 | 22 |
 //! | Value | 23 | 24 |
+//! | Component Terminal | 25 | — |
 //! | 3D Body | 26 | 27 |
 //!
-//! Kinds 5-8 and 19-22 (Coating, Component Center, Glue Points, Gold Plating)
-//! are inferred from the Altium Layer Type dropdown ordering; the rest were
-//! observed verbatim in Altium-authored files. Kinds 3/4 (Assembly Notes /
-//! Board), 15 (Dimensions, legacy), 18 (Fab Notes), 25 (V-Cut), 28/29 (Route
-//! Tool Path / Sheet) are single-layer kinds with no top/bottom pair.
+//! Single-layer Layer Types carry a number with no opposite side:
+//!
+//! | Layer Type | kind |
+//! |---|---|
+//! | Board | 4 |
+//! | Assembly Notes | 3 |
+//! | Fab Notes | 18 |
+//! | Dimensions (legacy) | 15 |
+//! | V-Cut | 25 |
+//! | Route Tool Path | 28 |
+//! | Sheet | 29 |
+//!
+//! Every number above was read out of the `LayerKindMapping` stream of an
+//! Altium-authored library declaring eight pairs across M1-M26. Kinds 5-8 and
+//! 19-22 are the only ones still inferred from the Altium Layer Type dropdown
+//! ordering rather than observed.
 //!
 //! # Authoring strings
 //!
@@ -73,6 +90,18 @@ pub enum LayerKind {
     GoldPlating,
     Value,
     Body3D,
+    /// Single-layer types: one layer, no opposite side. Their `MECHKIND` is
+    /// the bare name and their kind number has no `+1` twin.
+    Board,
+    AssemblyNotes,
+    FabNotes,
+    DimensionLegacy,
+    VCut,
+    Sheet,
+    RouteToolPath,
+    /// A pair type whose kind is carried by the `V9_CACHE_LAYER` `MECHKIND`
+    /// only — no `LayerKindMapping` entry in any Altium-authored file seen.
+    ComponentTerminal,
 }
 
 impl LayerKind {
@@ -103,6 +132,16 @@ impl LayerKind {
             "goldplating" | "goldplatingtop" | "goldplatingbottom" => Some(Self::GoldPlating),
             "value" | "value3d" | "valuetop" | "valuebottom" => Some(Self::Value),
             "body" | "3dbody" | "3d" | "3dbodytop" | "3dbodybottom" => Some(Self::Body3D),
+            "board" => Some(Self::Board),
+            "assemblynotes" | "assemblynote" => Some(Self::AssemblyNotes),
+            "fabnotes" | "fabnote" => Some(Self::FabNotes),
+            "dimensionslegacy" => Some(Self::DimensionLegacy),
+            "vcut" => Some(Self::VCut),
+            "sheet" => Some(Self::Sheet),
+            "routetoolpath" => Some(Self::RouteToolPath),
+            "componentterminal" | "componentterminaltop" | "componentterminalbottom" => {
+                Some(Self::ComponentTerminal)
+            }
             _ => None,
         }
     }
@@ -111,7 +150,6 @@ impl LayerKind {
     #[must_use]
     pub const fn mechkind_top(self) -> &'static str {
         match self {
-            Self::NoKind => "",
             Self::Assembly => "AssemblyTop",
             Self::Coating => "CoatingTop",
             Self::ComponentCenter => "ComponentCenterTop",
@@ -123,6 +161,17 @@ impl LayerKind {
             Self::GoldPlating => "GoldPlatingTop",
             Self::Value => "ValueTop",
             Self::Body3D => "3DBodyTop",
+            // Altium writes no `MECHKIND` for `Component Terminal`: the layer's
+            // NAME ("Top Component Terminal") is the whole declaration, and the
+            // stream carries no `LayerKindMapping` entry either.
+            Self::NoKind | Self::ComponentTerminal => "",
+            Self::Board => "Board",
+            Self::AssemblyNotes => "AssemblyNotes",
+            Self::FabNotes => "FabNotes",
+            Self::DimensionLegacy => "Dimensions",
+            Self::VCut => "VCut",
+            Self::Sheet => "Sheet",
+            Self::RouteToolPath => "RouteToolPath",
         }
     }
 
@@ -130,7 +179,6 @@ impl LayerKind {
     #[must_use]
     pub const fn mechkind_bottom(self) -> &'static str {
         match self {
-            Self::NoKind => "",
             Self::Assembly => "AssemblyBottom",
             Self::Coating => "CoatingBottom",
             Self::ComponentCenter => "ComponentCenterBottom",
@@ -142,6 +190,17 @@ impl LayerKind {
             Self::GoldPlating => "GoldPlatingBottom",
             Self::Value => "ValueBottom",
             Self::Body3D => "3DBodyBottom",
+            // `Component Terminal` carries no `MECHKIND` on either side, and the
+            // single-layer types have no second side.
+            Self::NoKind
+            | Self::ComponentTerminal
+            | Self::Board
+            | Self::AssemblyNotes
+            | Self::FabNotes
+            | Self::DimensionLegacy
+            | Self::VCut
+            | Self::Sheet
+            | Self::RouteToolPath => "",
         }
     }
 
@@ -150,7 +209,6 @@ impl LayerKind {
     #[must_use]
     pub const fn numeric_kind_top(self) -> Option<u8> {
         match self {
-            Self::NoKind => None,
             Self::Assembly => Some(1),
             Self::Coating => Some(5),
             Self::ComponentCenter => Some(7),
@@ -162,6 +220,14 @@ impl LayerKind {
             Self::GoldPlating => Some(21),
             Self::Value => Some(23),
             Self::Body3D => Some(26),
+            Self::Board => Some(4),
+            Self::AssemblyNotes => Some(3),
+            Self::FabNotes => Some(18),
+            Self::DimensionLegacy => Some(15),
+            Self::VCut => Some(25),
+            Self::Sheet => Some(29),
+            Self::RouteToolPath => Some(28),
+            Self::NoKind | Self::ComponentTerminal => None,
         }
     }
 
@@ -170,7 +236,6 @@ impl LayerKind {
     #[must_use]
     pub const fn numeric_kind_bottom(self) -> Option<u8> {
         match self {
-            Self::NoKind => None,
             Self::Assembly => Some(2),
             Self::Coating => Some(6),
             Self::ComponentCenter => Some(8),
@@ -182,6 +247,17 @@ impl LayerKind {
             Self::GoldPlating => Some(22),
             Self::Value => Some(24),
             Self::Body3D => Some(27),
+            // `Component Terminal` and the single-layer types have no second
+            // side, and a bare layer has no Layer Type at all.
+            Self::NoKind
+            | Self::ComponentTerminal
+            | Self::Board
+            | Self::AssemblyNotes
+            | Self::FabNotes
+            | Self::DimensionLegacy
+            | Self::VCut
+            | Self::Sheet
+            | Self::RouteToolPath => None,
         }
     }
 }
@@ -216,13 +292,16 @@ pub fn numeric_kind_from_mechkind(mechkind: &str) -> Option<u8> {
 }
 
 /// Altium physical layer id for a mechanical layer number in the
-/// `LayerKindMapping` table: `56 + N` for 1-16, `0x0400_0000 + (N - 1)` for 17+.
+/// `LayerKindMapping` table: `56 + N` for 1-16, `0x0400_0000 + N` for 17+.
+///
+/// Pinned by an Altium-authored library whose M23 reads kind 24 (Value bottom)
+/// at id `0x0400_0016`: the entry is the layer number itself, not `N - 1`.
 #[must_use]
 pub const fn layer_kind_id(number: u8) -> u32 {
     if number <= 16 {
         56 + number as u32
     } else {
-        0x0400_0000 + (number as u32 - 1)
+        0x0400_0000 + number as u32
     }
 }
 
@@ -284,21 +363,22 @@ pub fn layer_kind_mapping_signature(entries: &[(u32, u8)]) -> u32 {
 
 /// Encodes a populated `LayerKindMapping/Data` stream:
 /// `[u32 textLen][UTF-16LE "1.0\0"][u32 signature][u32 count][entries...]`.
-/// Entries are sorted by layer id to match Altium-authored tables.
+///
+/// The entries are written in the order given: Altium keeps its own hash order
+/// and computes the signature over it, so sorting would produce a signature
+/// that no longer matches the bytes Altium reads. A caller merging into a table
+/// it read must therefore preserve that order.
 #[must_use]
 pub fn encode_layer_kind_mapping(entries: &[(u32, u8)]) -> Vec<u8> {
-    let mut sorted: Vec<(u32, u8)> = entries.to_vec();
-    sorted.sort_unstable_by_key(|&(id, _)| id);
-
     let text16: Vec<u8> = "1.0\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
-    let mut out = Vec::with_capacity(text16.len() + 12 + sorted.len() * 8);
+    let mut out = Vec::with_capacity(text16.len() + 12 + entries.len() * 8);
     #[allow(clippy::cast_possible_truncation)]
     out.extend_from_slice(&(text16.len() as u32).to_le_bytes());
     out.extend_from_slice(&text16);
-    out.extend_from_slice(&layer_kind_mapping_signature(&sorted).to_le_bytes());
+    out.extend_from_slice(&layer_kind_mapping_signature(entries).to_le_bytes());
     #[allow(clippy::cast_possible_truncation)]
-    out.extend_from_slice(&(sorted.len() as u32).to_le_bytes());
-    for &(id, kind) in &sorted {
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for &(id, kind) in entries {
         out.extend_from_slice(&id.to_le_bytes());
         out.extend_from_slice(&u32::from(kind).to_le_bytes());
     }
@@ -414,8 +494,36 @@ mod tests {
         assert_eq!(layer_kind_id(1), 57);
         assert_eq!(layer_kind_id(13), 69);
         assert_eq!(layer_kind_id(16), 72);
-        assert_eq!(layer_kind_id(17), 0x0400_0000 + 16);
-        assert_eq!(layer_kind_id(24), 0x0400_0000 + 23);
+        // 17+ carries the layer number itself: an Altium-authored library puts
+        // Value bottom (kind 24) on M23 at id 0x0400_0017.
+        assert_eq!(layer_kind_id(17), 0x0400_0011);
+        assert_eq!(layer_kind_id(23), 0x0400_0017);
+        assert_eq!(layer_kind_id(24), 0x0400_0018);
+    }
+
+    /// The single-layer and less common Layer Types, every number read out of
+    /// an Altium-authored library's `LayerKindMapping` stream.
+    #[test]
+    fn kinds_match_the_reference_library_table() {
+        for (kind, number) in [
+            (LayerKind::Board, 4),
+            (LayerKind::AssemblyNotes, 3),
+            (LayerKind::FabNotes, 18),
+            (LayerKind::DimensionLegacy, 15),
+            (LayerKind::VCut, 25),
+            (LayerKind::RouteToolPath, 28),
+            (LayerKind::Sheet, 29),
+        ] {
+            assert_eq!(kind.numeric_kind_top(), Some(number), "{kind:?}");
+        }
+        // `Component Terminal` is a type Altium names but never gives a
+        // `MECHKIND` or a table entry.
+        assert_eq!(LayerKind::ComponentTerminal.mechkind_top(), "");
+        assert_eq!(LayerKind::ComponentTerminal.numeric_kind_top(), None);
+        assert_eq!(
+            LayerKind::parse("Component Terminal"),
+            Some(LayerKind::ComponentTerminal)
+        );
     }
 
     #[test]
@@ -430,7 +538,7 @@ mod tests {
     }
 
     #[test]
-    fn encoded_mapping_contains_entries_in_id_order() {
+    fn encoded_mapping_keeps_the_order_it_was_given() {
         let bytes = encode_layer_kind_mapping(&[(72, 12), (71, 11)]);
         let tl = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
         let count_pos = 4 + tl + 4;
@@ -448,7 +556,9 @@ mod tests {
             entries.push((id, kind));
             pos += 8;
         }
-        assert_eq!(entries, vec![(71, 11), (72, 12)]);
+        // Altium writes its entries in a hash order of its own and signs that
+        // order, so the encoder must not re-sort them.
+        assert_eq!(entries, vec![(72, 12), (71, 11)]);
     }
 
     #[test]

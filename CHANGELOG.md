@@ -31,6 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   declares them, rather than under this crate's fixed names, so a layer's conventions can be
   seen before a footprint is written into it. `write_pcblib`'s result reports the same: the
   stack the file ends up with, including in append mode the pairs it did not touch.
+- **Layer Types beyond the pairs.** `Board`, `Fab Notes`, `Assembly Notes`, `V-Cut`,
+  `Route Tool Path`, `Sheet`, legacy `Dimensions` and `Component Terminal` can be declared on
+  a standalone mechanical layer, each with the numeric kind Altium stores for it. `Component
+  Terminal` is the one type Altium names without a `MECHKIND` or a `LayerKindMapping` entry.
 
 ## [1.4.0] - 2026-11-02
 

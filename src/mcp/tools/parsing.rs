@@ -3852,7 +3852,8 @@ fn layer_kind_token(input: Option<&str>, name: &str, context: &str) -> Result<St
         None => Err(format!(
             "{context}: unknown Layer Type '{raw}' (expected N/A, Assembly, Coating, \
              Component Center, Component Outline, Courtyard, Designator, Dimensions, \
-             Glue Points, Gold Plating, Value or 3D Body)"
+             Glue Points, Gold Plating, Value, 3D Body, Board, Assembly Notes, Fab Notes, \
+             V-Cut, Route Tool Path, Sheet or Component Terminal)"
         )),
     }
 }
