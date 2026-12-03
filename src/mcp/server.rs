@@ -1254,6 +1254,7 @@ impl McpServer {
                 "write_libpkg" => self.call_write_libpkg(&params.arguments),
                 "list_components" => self.call_list_components(&params.arguments),
                 "extract_style" => self.call_extract_style(&params.arguments),
+                "get_layer_pairs" => self.call_get_layer_pairs(&params.arguments),
                 // Library management tools
                 "delete_component" => self.call_delete_component(&params.arguments),
                 "validate_library" => self.call_validate_library(&params.arguments),
@@ -3374,6 +3375,7 @@ mod tests {
             "write_libpkg",
             "list_components",
             "extract_style",
+            "get_layer_pairs",
             "delete_component",
             "validate_library",
             "export_library",

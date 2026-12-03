@@ -110,7 +110,7 @@ read and write the actual `.PcbLib` / `.SchLib` files.
 
 ## MCP Tools
 
-The server exposes **34 tools**, working on both `.PcbLib` (footprints) and
+The server exposes **35 tools**, working on both `.PcbLib` (footprints) and
 `.SchLib` (symbols). Every tool's full parameters and examples live in
 **[docs/TOOLS.md](docs/TOOLS.md)** — this is the categorised overview.
 
@@ -134,6 +134,7 @@ The server exposes **34 tools**, working on both `.PcbLib` (footprints) and
 | [`render_footprint`](docs/TOOLS.md#render_footprint) | ASCII-art preview of a footprint. |
 | [`render_symbol`](docs/TOOLS.md#render_symbol) | ASCII-art preview of a symbol. |
 | [`extract_style`](docs/TOOLS.md#extract_style) | Extract styling from an existing library. |
+| [`get_layer_pairs`](docs/TOOLS.md#get_layer_pairs) | Read a library's component layer pairs. |
 
 ### Compare
 

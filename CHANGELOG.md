@@ -9,6 +9,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Component layer pairs can be authored.** A `.PcbLib`'s layer stack records which two
+  mechanical layers form a pair — Assembly, Courtyard, 3D Body — so that flipping a component
+  mirrors the top layer's primitives onto the bottom. `write_pcblib` now takes `layer_pairs`
+  and `mechanical_layers`: each declared layer's `NAME`, `MECHENABLED` and `MECHKIND` is
+  rewritten in `/Library/Data`, the pair's `MECHPAIR` records are placed inside the
+  `&Mechanical Layers` set where Altium looks for them, and the pair's `LayerKindMapping`
+  entry is written — without it Altium shows the layers as plain `Mechanical N` and leaves
+  them out of the layer-type groups. Primitives the same call authors on the matching alias
+  layer (`Top Courtyard`, `Top Assembly`, `Top 3D Body`) move onto the declared pair instead of
+  Altium's default M2-M7; footprints the library already holds, and footprints passed back from
+  `read_pcblib`, keep the layers they are on.
+- **A declaration touches only what it names.** The rest of the stack survives a save: naming
+  one standalone layer keeps every pair the library carries, naming one pair leaves the others
+  intact, and a mechanical layer a footprint merely uses is not renamed or enabled. Only the
+  replaced pair's own two layers lose the Layer Type nothing backs any more, so a library never
+  shows two layers claiming one type. Every entry not named keeps the bytes it was read with,
+  so a library Altium wrote still comes back byte for byte.
+- **`get_layer_pairs`.** Reads a library's pairs and mechanical layers as the library
+  declares them, rather than under this crate's fixed names, so a layer's conventions can be
+  seen before a footprint is written into it. `write_pcblib`'s result reports the same: the
+  stack the file ends up with, including in append mode the pairs it did not touch.
+- **Layer Types beyond the pairs.** `Board`, `Fab Notes`, `Assembly Notes`, `V-Cut`,
+  `Route Tool Path`, `Sheet`, legacy `Dimensions` and `Component Terminal` can be declared on
+  a standalone mechanical layer, each with the numeric kind Altium stores for it. `Component
+  Terminal` is the one type Altium names without a `MECHKIND` or a `LayerKindMapping` entry.
+
 ### Fixed
 
 - **A STEP model's `x_offset` and `y_offset` place its 3D body (#614).** `write_pcblib` and

@@ -47,6 +47,28 @@ impl PcbLib {
                     message,
                 })?;
         }
+        // A declared layer or pair name lands between the separators of
+        // `/Library/Data`, where a `|` would start a key of its own.
+        let stack_names = self
+            .layer_pairs
+            .iter()
+            .map(|pair| pair.name.as_str())
+            .chain(
+                self.mechanical_layers
+                    .iter()
+                    .map(|layer| layer.name.as_str()),
+            );
+        for name in stack_names {
+            if name.contains('|') {
+                return Err(AltiumError::InvalidParameter {
+                    name: "name".to_string(),
+                    message: format!(
+                        "layer name '{name}' contains '|', the separator of Altium's \
+                         record format, which cannot hold it"
+                    ),
+                });
+            }
+        }
 
         // Convert model_3d references to ComponentBody + EmbeddedModel before writing
         self.prepare_3d_models_for_writing()?;
@@ -138,7 +160,7 @@ impl PcbLib {
 
         // Write each footprint using its OLE-safe name
         for (footprint, ole_name) in self.footprints.iter().zip(ole_names.iter()) {
-            self.write_footprint(&mut cfb, footprint, ole_name)?;
+            Self::write_footprint(&mut cfb, footprint, ole_name)?;
         }
 
         // Write the root FileVersionInfo metadata storage: as read, else
@@ -577,16 +599,32 @@ impl PcbLib {
 
         // LayerKindMapping: the library's own, as read; else an empty mapping,
         // [u32 textLen][UTF-16LE "1.0\0"][u32 signature=0][u32 count=0].
-        let lkm = self.metadata.layer_kind_mapping.clone().unwrap_or_else(|| {
-            let text16: Vec<u8> = "1.0\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
-            let mut lkm = Vec::with_capacity(text16.len() + 12);
-            #[allow(clippy::cast_possible_truncation)]
-            lkm.extend_from_slice(&(text16.len() as u32).to_le_bytes());
-            lkm.extend_from_slice(&text16);
-            lkm.extend_from_slice(&0u32.to_le_bytes()); // signature
-            lkm.extend_from_slice(&0u32.to_le_bytes()); // entry count
-            lkm
-        });
+        // Only what the caller declared contributes a Layer Type, merged into
+        // what was read so untouched layers keep theirs. A layer the library
+        // merely uses (a courtyard primitive on Mechanical 4) is not a
+        // declaration: giving it one here would rewrite a stream Altium wrote.
+        // A layer that left the pair that gave it a type has that type removed.
+        // With nothing declared the stream is written exactly as read: a
+        // library Altium wrote must come back byte for byte.
+        let stack = super::layer_stack::layer_stack(
+            &self.mechanical_layers,
+            &self.layer_pairs,
+            &self.existing_layer_pairs,
+        );
+        let entries = super::layer_stack::layer_kind_entries(&stack);
+        let cleared = super::layer_stack::layer_kind_cleared(&stack);
+        let lkm = if entries.is_empty() && cleared.is_empty() {
+            self.metadata
+                .layer_kind_mapping
+                .clone()
+                .unwrap_or_else(Self::empty_layer_kind_mapping)
+        } else {
+            super::layer_stack::merge_layer_kind_mapping(
+                self.metadata.layer_kind_mapping.as_deref(),
+                &entries,
+                &cleared,
+            )
+        };
         Self::write_meta_storage(cfb, "/Library/LayerKindMapping", 1, &lkm)?;
 
         // PadViaLibrary: the library's own templates, as read; else an empty
@@ -664,6 +702,12 @@ impl PcbLib {
     /// enabled, the layer sets, the view state — comes back out unchanged.
     /// Only the three keys that describe *this* save are rewritten. A library
     /// built in memory has no stack to preserve and gets the template one.
+    ///
+    /// Mechanical layers and component layer pairs set through
+    /// [`PcbLib::set_mechanical_layers`] / [`PcbLib::set_layer_pairs`] are the
+    /// exception: those entries are rewritten into the block (see
+    /// [`super::layer_stack::write_stack_into_params`]), and every other entry
+    /// is still replayed as it was.
     fn library_params(&self) -> Vec<u8> {
         // A library path is as free to leave Windows-1252 as any other string
         // Altium stores, so it goes on the wire the same way.
@@ -672,23 +716,61 @@ impl PcbLib {
         let fixed_date = now.format("%d. %m. %Y").to_string();
         let time = now.format("%H:%M:%S").to_string();
 
-        if let Some(stored) = self.metadata.library_params.as_deref() {
+        let stored = match self.metadata.library_params.as_deref() {
             // Altium writes the date in the machine's short-date format
             // (`20.10.2026`, `16. 03. 2025`, `2025-03-16`); a library read
             // from a file keeps the format its date was written in.
-            let date = Self::param_value(stored, "DATE")
-                .and_then(|read| date_in_format_of(&read, now.date_naive()))
-                .unwrap_or(fixed_date);
-            let block = Self::override_param(stored, "FILENAME", &filename);
-            let block = Self::override_param(&block, "DATE", &date);
-            return Self::override_param(&block, "TIME", &time);
-        }
+            Some(stored) => {
+                let date = Self::param_value(stored, "DATE")
+                    .and_then(|read| date_in_format_of(&read, now.date_naive()))
+                    .unwrap_or(fixed_date);
+                let block = Self::override_param(stored, "FILENAME", &filename);
+                let block = Self::override_param(&block, "DATE", &date);
+                Self::override_param(&block, "TIME", &time)
+            }
+            None => crate::altium::encode_windows1252(&Self::template_library_params(
+                &filename,
+                &fixed_date,
+                &time,
+            )),
+        };
 
-        crate::altium::encode_windows1252(&Self::template_library_params(
-            &filename,
-            &fixed_date,
-            &time,
-        ))
+        if self.mechanical_layers.is_empty() && self.layer_pairs.is_empty() {
+            return stored;
+        }
+        let mut stack = super::layer_stack::layer_stack(
+            &self.mechanical_layers,
+            &self.layer_pairs,
+            &self.existing_layer_pairs,
+        );
+        // The block is edited as wire text (one char per byte), so a declared
+        // name goes in as its bytes in the library's code page — the page
+        // `mechanical_layers()` reads it back through.
+        let encoding = self.ansi_encoding();
+        for name in stack.values_mut().filter_map(|spec| spec.name.as_mut()) {
+            *name = crate::altium::to_ansi_wire_text(name, encoding);
+        }
+        let text = crate::altium::decode_windows1252(&stored);
+        let rewritten = super::layer_stack::write_stack_into_params(
+            &text,
+            &stack,
+            &self.resulting_layer_pairs(),
+            &self.existing_layer_pairs,
+        );
+        crate::altium::encode_windows1252(&rewritten)
+    }
+
+    /// An empty `LayerKindMapping` stream, for a library that carries none:
+    /// `[u32 textLen][UTF-16LE "1.0\0"][u32 signature=0][u32 count=0]`.
+    fn empty_layer_kind_mapping() -> Vec<u8> {
+        let text16: Vec<u8> = "1.0\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut lkm = Vec::with_capacity(text16.len() + 12);
+        #[allow(clippy::cast_possible_truncation)]
+        lkm.extend_from_slice(&(text16.len() as u32).to_le_bytes());
+        lkm.extend_from_slice(&text16);
+        lkm.extend_from_slice(&0u32.to_le_bytes()); // signature
+        lkm.extend_from_slice(&0u32.to_le_bytes()); // entry count
+        lkm
     }
 
     /// The value of `key` in a raw `|KEY=VALUE|` block, as wire text.
@@ -783,9 +865,7 @@ impl PcbLib {
     /// - `/{ole_name}/PrimitiveGuids/Data` - GUIDs for each primitive
     /// - `/{ole_name}/UniqueIDPrimitiveInformation/Header` - UID record count (if applicable)
     /// - `/{ole_name}/UniqueIDPrimitiveInformation/Data` - UID data (if applicable)
-    #[allow(clippy::unused_self)] // Method for consistency with other write methods
     fn write_footprint<F: std::io::Read + std::io::Write + std::io::Seek>(
-        &self,
         cfb: &mut cfb::CompoundFile<F>,
         footprint: &Footprint,
         ole_name: &str,

@@ -3,7 +3,7 @@
 What to ask for once the server is wired into your AI client, and what to expect back.
 Everything here is identical across clients — Claude Code, Claude Desktop, Google
 Antigravity, Cursor, VS Code, Gemini CLI and the rest — because the assistant drives the
-same 34 tools over the same protocol. Wiring a client up is covered, per client, in
+same 35 tools over the same protocol. Wiring a client up is covered, per client, in
 [CLIENT_SETUP.md](CLIENT_SETUP.md); the tools themselves are in [TOOLS.md](TOOLS.md).
 
 The assistant does the engineering (IPC-7351B land patterns, pin placement, symbol

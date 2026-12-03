@@ -3823,6 +3823,191 @@ impl McpServer {
     }
 }
 
+/// A mechanical layer number 1-32 from `field`, or `None`.
+fn parse_mech_number(json: &Value, field: &str) -> Option<u8> {
+    json.get(field)
+        .and_then(Value::as_i64)
+        .and_then(|v| u8::try_from(v).ok())
+        .filter(|n| (1..=32).contains(n))
+}
+
+/// The Layer Type a pair or layer declares, as a `MECHKIND` string.
+///
+/// A friendly name (`Courtyard`, `Assembly`) becomes the `{Type}Top` form; a
+/// raw `MECHKIND` string is kept as given, on the side it names; `N/A` and an
+/// empty value mean no Layer Type. With no `input`, the Layer Type is the
+/// one `side_name` (the layer's display name, `Top Courtyard`) spells out, if
+/// any.
+fn layer_kind_token(input: Option<&str>, side_name: &str, context: &str) -> Result<String, String> {
+    use crate::altium::pcblib::{parse_mechkind_parts, LayerKind};
+
+    let Some(raw) = input else {
+        return Ok(crate::altium::pcblib::layer_stack::default_mech_layer_kind(
+            side_name,
+        ));
+    };
+    let raw = raw.trim();
+    match LayerKind::parse(raw) {
+        Some(LayerKind::NoKind) => Ok(String::new()),
+        Some(kind) => {
+            let bottom = parse_mechkind_parts(raw).is_some_and(|(_, bottom)| bottom);
+            Ok(if bottom {
+                kind.mechkind_bottom()
+            } else {
+                kind.mechkind_top()
+            }
+            .to_string())
+        }
+        None => Err(format!(
+            "{context}: unknown Layer Type '{raw}' (expected N/A, Assembly, Coating, \
+             Component Center, Component Outline, Courtyard, Designator, Dimensions, \
+             Glue Points, Gold Plating, Value, 3D Body, Board, Assembly Notes, Fab Notes, \
+             V-Cut, Route Tool Path, Sheet or Component Terminal)"
+        )),
+    }
+}
+
+/// A pair's or mechanical layer's display name, trimmed.
+///
+/// The name lands in `/Library/Data` between the `|` separators of its record,
+/// so a `|` would end the name early and turn the rest into a key of its own.
+fn stack_name(name: &str, context: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(format!("{context}: 'name' cannot be empty"));
+    }
+    if name.contains('|') {
+        return Err(format!(
+            "{context}: 'name' '{name}' contains '|', the separator of Altium's record \
+             format, which cannot hold it"
+        ));
+    }
+    Ok(name.to_string())
+}
+
+/// The Component Layer Pairs a `write_pcblib` call declares.
+pub fn parse_layer_pairs(
+    json: Option<&Value>,
+) -> Result<Vec<crate::altium::pcblib::LayerPair>, String> {
+    use crate::altium::pcblib::LayerPair;
+
+    let Some(pairs) = json.and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(pairs.len());
+    for (i, entry) in pairs.iter().enumerate() {
+        let context = format!("layer_pairs[{i}]");
+        McpServer::check_unknown_fields(entry, &["name", "top_layer", "bottom_layer", "kind"])
+            .map_err(|err| format!("{context}: {err}"))?;
+        let Some(name) = entry.get("name").and_then(Value::as_str) else {
+            return Err(format!("{context}: missing required field 'name'"));
+        };
+        let name = stack_name(name, &context)?;
+        let Some(top_layer) = parse_mech_number(entry, "top_layer") else {
+            return Err(format!(
+                "{context}: 'top_layer' must be a mechanical layer number 1-32"
+            ));
+        };
+        let Some(bottom_layer) = parse_mech_number(entry, "bottom_layer") else {
+            return Err(format!(
+                "{context}: 'bottom_layer' must be a mechanical layer number 1-32"
+            ));
+        };
+        if top_layer == bottom_layer {
+            return Err(format!(
+                "{context}: 'top_layer' and 'bottom_layer' must differ"
+            ));
+        }
+        // A pair's Layer Type is its top side's, so `Courtyard` implies
+        // `CourtyardTop` the way a layer named `Top Courtyard` does.
+        let kind = layer_kind_token(
+            entry.get("kind").and_then(Value::as_str),
+            &format!("Top {name}"),
+            &context,
+        )?;
+        // Two pairs on one mechanical layer would leave Altium showing whichever
+        // it read last; a pair named twice is the same mistake spelled differently.
+        if let Some(earlier) = out.iter().position(|seen: &LayerPair| {
+            seen.top_layer == top_layer
+                || seen.bottom_layer == bottom_layer
+                || seen.top_layer == bottom_layer
+                || seen.bottom_layer == top_layer
+        }) {
+            return Err(format!(
+                "{context}: mechanical layer {top_layer}/{bottom_layer} is already paired by \
+                 layer_pairs[{earlier}] ('{}')",
+                out[earlier].name
+            ));
+        }
+        if let Some(earlier) = out
+            .iter()
+            .position(|seen: &LayerPair| seen.name.eq_ignore_ascii_case(&name))
+        {
+            return Err(format!(
+                "{context}: a pair named '{}' is already declared by layer_pairs[{earlier}]",
+                out[earlier].name
+            ));
+        }
+        out.push(LayerPair {
+            name,
+            top_layer,
+            bottom_layer,
+            kind,
+        });
+    }
+    Ok(out)
+}
+
+/// The standalone mechanical layers a `write_pcblib` call declares.
+pub fn parse_mechanical_layers(
+    json: Option<&Value>,
+) -> Result<Vec<crate::altium::pcblib::MechanicalLayer>, String> {
+    use crate::altium::pcblib::MechanicalLayer;
+
+    let Some(layers) = json.and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(layers.len());
+    for (i, entry) in layers.iter().enumerate() {
+        let context = format!("mechanical_layers[{i}]");
+        McpServer::check_unknown_fields(entry, &["name", "layer_number", "enabled", "kind"])
+            .map_err(|err| format!("{context}: {err}"))?;
+        let Some(name) = entry.get("name").and_then(Value::as_str) else {
+            return Err(format!("{context}: missing required field 'name'"));
+        };
+        let name = stack_name(name, &context)?;
+        let Some(number) = parse_mech_number(entry, "layer_number") else {
+            return Err(format!(
+                "{context}: 'layer_number' must be a mechanical layer number 1-32"
+            ));
+        };
+        let enabled = entry
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let kind = layer_kind_token(entry.get("kind").and_then(Value::as_str), &name, &context)?;
+        // Two declarations for one mechanical layer would fight over its name
+        // and Layer Type, with the last one silently winning.
+        if let Some(earlier) = out
+            .iter()
+            .position(|seen: &MechanicalLayer| seen.number == number)
+        {
+            return Err(format!(
+                "{context}: mechanical layer {number} is already declared by \
+                 mechanical_layers[{earlier}] ('{}')",
+                out[earlier].name
+            ));
+        }
+        out.push(MechanicalLayer {
+            number,
+            name,
+            kind: (!kind.is_empty()).then_some(kind),
+            enabled,
+        });
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{json_f64, json_i32};
@@ -5836,5 +6021,112 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("full_stack"), "{err}");
+    }
+
+    /// A pair is written top-first and its Layer Type derived from the name,
+    /// so the caller does not have to spell `CourtyardTop` out.
+    #[test]
+    fn parse_layer_pairs_derives_the_layer_type_from_the_name() {
+        let pairs = super::parse_layer_pairs(Some(&json!([{
+            "name": "Courtyard", "top_layer": 15, "bottom_layer": 16,
+        }])))
+        .expect("valid pair");
+        assert_eq!(pairs[0].kind, "CourtyardTop");
+        assert_eq!(pairs[0].top_layer, 15);
+        assert_eq!(pairs[0].bottom_layer, 16);
+    }
+
+    /// Two pairs on one mechanical layer, or two pairs with one name, would
+    /// leave Altium showing whichever it read last.
+    #[test]
+    fn parse_layer_pairs_refuses_layers_or_names_declared_twice() {
+        let same_layer = super::parse_layer_pairs(Some(&json!([
+            { "name": "Courtyard", "top_layer": 11, "bottom_layer": 12 },
+            { "name": "Assembly", "top_layer": 12, "bottom_layer": 13 },
+        ])))
+        .unwrap_err();
+        assert!(
+            same_layer.contains("already paired by layer_pairs[0]"),
+            "{same_layer}"
+        );
+
+        let same_name = super::parse_layer_pairs(Some(&json!([
+            { "name": "Courtyard", "top_layer": 11, "bottom_layer": 12 },
+            { "name": "courtyard", "top_layer": 13, "bottom_layer": 14 },
+        ])))
+        .unwrap_err();
+        assert!(same_name.contains("already declared"), "{same_name}");
+    }
+
+    /// One mechanical layer cannot carry two names, so a repeated
+    /// `layer_number` is refused rather than silently keeping the last.
+    #[test]
+    fn parse_mechanical_layers_refuses_a_layer_declared_twice() {
+        let err = super::parse_mechanical_layers(Some(&json!([
+            { "name": "Board Outline", "layer_number": 21 },
+            { "name": "Keepout", "layer_number": 21 },
+        ])))
+        .unwrap_err();
+        assert!(err.contains("mechanical_layers[0]"), "{err}");
+        assert!(err.contains("Board Outline"), "{err}");
+    }
+
+    /// A misspelled key is a typo to refuse, not to ignore: `bottom_layers`
+    /// would otherwise silently write a pair on the wrong layers.
+    /// `N/A` means no Layer Type even where the name implies one, and a name
+    /// that only looks side-prefixed (`Top Notes`) implies none.
+    #[test]
+    fn an_explicit_no_kind_wins_over_the_name() {
+        let layers = super::parse_mechanical_layers(Some(&json!([
+            { "name": "Top Courtyard", "layer_number": 15, "kind": "N/A" },
+            { "name": "Top Notes", "layer_number": 16 },
+            { "name": "Bottom courtyard", "layer_number": 17 },
+        ])))
+        .expect("valid layers");
+        assert_eq!(layers[0].kind, None);
+        assert_eq!(layers[1].kind, None);
+        assert_eq!(layers[2].kind.as_deref(), Some("CourtyardBottom"));
+
+        let pairs = super::parse_layer_pairs(Some(&json!([
+            { "name": "Courtyard", "top_layer": 15, "bottom_layer": 16, "kind": "N/A" },
+        ])))
+        .expect("valid pair");
+        assert_eq!(pairs[0].kind, "");
+    }
+
+    /// A `|` in a name would end it in `/Library/Data` and start a key of its
+    /// own, so it is refused rather than written.
+    #[test]
+    fn stack_names_refuse_a_pipe() {
+        let err = super::parse_layer_pairs(Some(&json!([{
+            "name": "Courtyard|INJECTED=1", "top_layer": 15, "bottom_layer": 16,
+        }])))
+        .unwrap_err();
+        assert!(err.starts_with("layer_pairs[0]:"), "{err}");
+        assert!(err.contains("contains '|'"), "{err}");
+
+        let err = super::parse_mechanical_layers(Some(&json!([{
+            "name": "Board|Outline", "layer_number": 21,
+        }])))
+        .unwrap_err();
+        assert!(err.starts_with("mechanical_layers[0]:"), "{err}");
+        assert!(err.contains("contains '|'"), "{err}");
+    }
+
+    #[test]
+    fn parse_layer_pairs_refuses_an_unknown_key() {
+        let err = super::parse_layer_pairs(Some(&json!([{
+            "name": "Courtyard", "top_layer": 15, "bottom_layers": 16,
+        }])))
+        .unwrap_err();
+        assert!(err.starts_with("layer_pairs[0]:"), "{err}");
+        assert!(err.contains("bottom_layers"), "{err}");
+
+        let err = super::parse_mechanical_layers(Some(&json!([{
+            "name": "Board Outline", "layer_number": 21, "enable": true,
+        }])))
+        .unwrap_err();
+        assert!(err.starts_with("mechanical_layers[0]:"), "{err}");
+        assert!(err.contains("enable"), "{err}");
     }
 }

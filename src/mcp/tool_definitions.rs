@@ -24,6 +24,7 @@ fn tool_title(name: &str) -> &'static str {
         "render_footprint" => "Preview a footprint",
         "render_symbol" => "Preview a symbol",
         "extract_style" => "Extract a library's style",
+        "get_layer_pairs" => "Read layer pairs",
         "diff_libraries" => "Compare two libraries",
         "compare_components" => "Compare two components",
         "update_component" => "Update a component in place",
@@ -82,6 +83,7 @@ impl McpServer {
     pub(crate) fn get_tool_definitions() -> Vec<ToolDefinition> {
         let mut tools = Self::reading_tool_definitions();
         tools.extend(Self::style_tool_definitions());
+        tools.extend(Self::layer_stack_tool_definitions());
         tools.extend(Self::writing_tool_definitions());
         tools.extend(Self::management_tool_definitions());
         annotate(tools)
@@ -1240,6 +1242,36 @@ impl McpServer {
         schema
     }
 
+    /// Tool schemas for the layer-stack family.
+    fn layer_stack_tool_definitions() -> Vec<ToolDefinition> {
+        vec![ToolDefinition {
+            name: "get_layer_pairs".to_string(),
+            title: None,
+            annotations: None,
+            example: Some(serde_json::json!({"name": "get_layer_pairs", "arguments": {"filepath": "./MyLibrary.PcbLib"}})),
+            description: Some(
+                "Read a .PcbLib's Component Layer Pairs: the mechanical-layer pairs Altium bundles \
+                 by purpose (Assembly, Courtyard, 3D Body), so that flipping a component mirrors \
+                 the top layer's primitives onto the bottom. Each pair is its display name, the \
+                 two mechanical layer numbers, and the Layer Type the top layer declares. The \
+                 library's mechanical layers come with it. Use it to see a library's layer \
+                 conventions before writing a footprint into it; write_pcblib takes layer_pairs \
+                 to author them."
+                    .to_string(),
+            ),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "filepath": {
+                        "type": "string",
+                        "description": "Path to the .PcbLib file"
+                    }
+                },
+                "required": ["filepath"]
+            }),
+        }]
+    }
+
     /// Tool schemas for the library-writing family.
     #[allow(clippy::too_many_lines)]
     fn writing_tool_definitions() -> Vec<ToolDefinition> {
@@ -1290,6 +1322,34 @@ impl McpServer {
                         "auto_3d_body": {
                             "type": "boolean",
                             "description": "If true, footprints with pads but no STEP model and no component body get a placeholder extruded 3D body (1.0 mm tall, flagged assumed_height). Default false: nothing is added unless you ask, since many footprints (fiducials, test points, mounting holes) legitimately have no body. Prefer supplying real heights via component_bodies."
+                        },
+                        "layer_pairs": {
+                            "type": "array",
+                            "description": "Optional Component Layer Pairs for the library's layer stack: each pairs a top and a bottom mechanical layer for one purpose, so flipping a component mirrors the top layer's primitives onto the bottom. Writes the pair's MECHPAIR records and a LayerKindMapping entry for its Layer Type, which is what makes Altium show it as a Layer Type rather than a plain 'Mechanical N'. Primitives this call's footprints author on the matching alias layer ('Top Courtyard', 'Top Assembly', 'Top 3D Body') move onto the declared pair; footprints the library already holds, and footprints passed back from read_pcblib (those carrying primitive_order), keep their layers. A pair the library already carries under the same name, or on either of the same layers, is replaced and its old layers lose the Layer Type; every other pair it carries is kept. Omit the field to leave the pairs as they are.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": { "type": "string", "description": "Pair display name, e.g. 'Assembly', 'Courtyard', '3D Body'" },
+                                    "top_layer": { "type": "integer", "minimum": 1, "maximum": 32, "description": "Top mechanical layer number, 1-32" },
+                                    "bottom_layer": { "type": "integer", "minimum": 1, "maximum": 32, "description": "Bottom mechanical layer number, 1-32; must differ from top_layer" },
+                                    "kind": { "type": "string", "description": "Layer Type: a friendly name (N/A, Assembly, Coating, Component Center, Component Outline, Courtyard, Designator, Dimensions, Glue Points, Gold Plating, Value, 3D Body, Board, Assembly Notes, Fab Notes, V-Cut, Route Tool Path, Sheet, Component Terminal) or the raw MECHKIND string ('CourtyardTop'). Default: derived from the name ('Courtyard' -> CourtyardTop). 'N/A' omits the Layer Type." }
+                                },
+                                "required": ["name", "top_layer", "bottom_layer"]
+                            }
+                        },
+                        "mechanical_layers": {
+                            "type": "array",
+                            "description": "Optional standalone mechanical layers to define on the library's stack (name, enabled flag, Layer Type). Use one for a layer a footprint needs that is not part of a component layer pair. A mechanical layer a footprint merely uses keeps its name, enabled flag and Layer Type unless a declaration here names it; every pair the library carries is kept. Omit the field to leave the layers as they are.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": { "type": "string", "description": "Layer display name, e.g. 'Board Outline'" },
+                                    "layer_number": { "type": "integer", "minimum": 1, "maximum": 32, "description": "Mechanical layer number, 1-32" },
+                                    "enabled": { "type": "boolean", "description": "Whether the layer is enabled. Default: true" },
+                                    "kind": { "type": "string", "description": "Layer Type, as for layer_pairs. Default: derived from the name only when it is 'Top '/'Bottom ' followed by a Layer Type ('Top Courtyard' -> CourtyardTop); a layer named otherwise gets none." }
+                                },
+                                "required": ["name", "layer_number"]
+                            }
                         },
                         "auto_designator": {
                             "type": "boolean",

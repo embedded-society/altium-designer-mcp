@@ -11,7 +11,7 @@ Every tool the **altium-designer-mcp** server exposes, rendered from the tool
 definitions served over `tools/list`. Coordinates are millimetres for `.PcbLib`
 footprints and schematic units (10 units = 1 grid square) for `.SchLib` symbols.
 
-_34 tools._
+_35 tools._
 
 ## `read_pcblib`
 
@@ -138,6 +138,31 @@ from existing libraries and create consistent new components.
 | --- | --- | --- | --- |
 | `filepath` | string | yes | Path to the .PcbLib or .SchLib file |
 
+## `get_layer_pairs`
+
+**Read layer pairs** — read-only
+
+Read a .PcbLib's Component Layer Pairs: the mechanical-layer pairs Altium bundles by purpose (Assembly, Courtyard, 3D Body), so that flipping a component mirrors the top
+layer's primitives onto the bottom. Each pair is its display name, the two mechanical layer numbers, and the Layer Type the top layer declares. The library's mechanical
+layers come with it. Use it to see a library's layer conventions before writing a footprint into it; write_pcblib takes layer_pairs to author them.
+
+**Example**
+
+```json
+{
+    "arguments": {
+        "filepath": "./MyLibrary.PcbLib"
+    },
+    "name": "get_layer_pairs"
+}
+```
+
+**Parameters**
+
+| Name | Type | Required | Description |
+| --- | --- | --- | --- |
+| `filepath` | string | yes | Path to the .PcbLib file |
+
 ## `write_pcblib`
 
 **Write a PcbLib** — writes files (a backup is taken first)
@@ -236,6 +261,8 @@ separator of Altium's record format, which cannot hold it.
 | `auto_designator` | boolean | no | If true (default), a footprint authored without a '.Designator' text gets one on the Top Overlay just above its topmost pad, so the placed part shows its reference designator. Never applied to a footprint echoed back from read_pcblib/get_component (one carrying primitive_order): Altium's own library footprints carry no designator text, and a read-modify-write must not add primitives. Set false to author a footprint without one. |
 | `filepath` | string | yes | Path to the .PcbLib file to create/modify |
 | `footprints` | array<object> | yes | Array of footprint definitions |
+| `layer_pairs` | array<object> | no | Optional Component Layer Pairs for the library's layer stack: each pairs a top and a bottom mechanical layer for one purpose, so flipping a component mirrors the top layer's primitives onto the bottom. Writes the pair's MECHPAIR records and a LayerKindMapping entry for its Layer Type, which is what makes Altium show it as a Layer Type rather than a plain 'Mechanical N'. Primitives this call's footprints author on the matching alias layer ('Top Courtyard', 'Top Assembly', 'Top 3D Body') move onto the declared pair; footprints the library already holds, and footprints passed back from read_pcblib (those carrying primitive_order), keep their layers. A pair the library already carries under the same name, or on either of the same layers, is replaced and its old layers lose the Layer Type; every other pair it carries is kept. Omit the field to leave the pairs as they are. |
+| `mechanical_layers` | array<object> | no | Optional standalone mechanical layers to define on the library's stack (name, enabled flag, Layer Type). Use one for a layer a footprint needs that is not part of a component layer pair. A mechanical layer a footprint merely uses keeps its name, enabled flag and Layer Type unless a declaration here names it; every pair the library carries is kept. Omit the field to leave the layers as they are. |
 
 ## `write_schlib`
 

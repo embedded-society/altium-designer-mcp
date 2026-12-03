@@ -36,6 +36,8 @@
 //! Record types: Arc(1), Pad(2), Via(3), Track(4), Text(5), Fill(6), Region(11), ComponentBody(12)
 
 mod flags;
+pub mod layer_kind;
+pub(crate) mod layer_stack;
 mod polygon_connect;
 pub mod primitives;
 mod read_io;
@@ -54,6 +56,8 @@ pub use primitives::{
 };
 
 use crate::altium::error::{AltiumError, AltiumResult};
+
+pub use layer_kind::{parse_mechkind_parts, LayerKind};
 
 /// Internal OLE storage entries that should be filtered out when reading `PcbLib` files.
 /// These are not actual footprints, but internal Altium data structures.
@@ -913,6 +917,26 @@ pub struct MechanicalLayer {
     pub enabled: bool,
 }
 
+/// A component layer pair as the library declares it.
+///
+/// A pair binds a top and a bottom mechanical layer to one purpose — Assembly,
+/// Courtyard, 3D Body — so that flipping a component mirrors the top layer's
+/// primitives onto the bottom. Altium stores it as `MECHPAIR{n}L1` / `L2` in
+/// `/Library/Data`; the name and Layer Type are the top layer's, without the
+/// side (`Top Courtyard` → `Courtyard`, kind `CourtyardTop`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LayerPair {
+    /// The pair's display name, without a side.
+    pub name: String,
+    /// The top mechanical layer's number, 1 to 32.
+    pub top_layer: u8,
+    /// The bottom mechanical layer's number, 1 to 32.
+    pub bottom_layer: u8,
+    /// The Layer Type the top layer declares (`CourtyardTop`, …), or empty
+    /// when neither layer carries one.
+    pub kind: String,
+}
+
 /// A `PcbLib` footprint library.
 ///
 /// # Example
@@ -953,6 +977,18 @@ pub struct PcbLib {
 
     /// Library metadata from the `FileHeader` stream.
     metadata: LibraryMetadata,
+
+    /// Mechanical layers to write when the library is saved, overriding the
+    /// stack it carries. Empty means "as read".
+    mechanical_layers: Vec<MechanicalLayer>,
+
+    /// Component layer pairs to write when the library is saved, overriding
+    /// the pairs it carries. Empty means "as read".
+    layer_pairs: Vec<LayerPair>,
+
+    /// The pairs the library carried when it was read, so a save that declares
+    /// only some of them keeps the rest instead of dropping the stack.
+    existing_layer_pairs: Vec<LayerPair>,
 }
 
 impl PcbLib {
@@ -960,6 +996,114 @@ impl PcbLib {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the mechanical layers the library should declare, overriding the
+    /// stack it carries; an empty slice keeps whatever it carries.
+    ///
+    /// Writing a layer only changes that layer's `NAME`, `MECHENABLED` and
+    /// `MECHKIND` entries — every other entry of `/Library/Data`, and every
+    /// layer not named here, keeps the bytes it was read with.
+    pub fn set_mechanical_layers(&mut self, layers: Vec<MechanicalLayer>) {
+        self.mechanical_layers = layers;
+    }
+
+    /// Sets the component layer pairs the library should declare, overriding
+    /// the pairs it carries; an empty slice keeps the ones it carries.
+    ///
+    /// A pair writes both sides' layers (named `Top <pair>` / `Bottom <pair>`
+    /// and enabled) plus its `LayerKindMapping` entries, so Altium shows it as
+    /// a Layer Type rather than a plain `Mechanical N`. The footprints' layers
+    /// are left as they are; [`Self::redirect_pair_aliases`] moves a footprint
+    /// being authored onto the pairs. A pair already carried under the same name, or on either of the same
+    /// layers, is replaced; every other carried pair survives untouched.
+    pub fn set_layer_pairs(&mut self, pairs: Vec<LayerPair>) {
+        self.layer_pairs = pairs;
+    }
+
+    /// The pairs this library will declare on save when set explicitly.
+    #[must_use]
+    pub fn pending_layer_pairs(&self) -> &[LayerPair] {
+        &self.layer_pairs
+    }
+
+    /// Every pair the library will carry after the save: the ones it already
+    /// carries that the declaration does not replace, then the declared ones.
+    ///
+    /// This is what `write_pcblib` reports back, so the caller sees the stack
+    /// that was actually written rather than only what it asked for.
+    #[must_use]
+    pub fn resulting_layer_pairs(&self) -> Vec<LayerPair> {
+        layer_stack::resulting_pairs(
+            &self.layer_pairs,
+            &self.mechanical_layers,
+            &self.existing_layer_pairs,
+        )
+    }
+
+    /// The declared mechanical layers (pair sides included) that the library's
+    /// layer table has no entry for, so a save cannot write their name, state
+    /// or Layer Type there. Empty for a library built in memory, whose template
+    /// table carries every mechanical layer.
+    #[must_use]
+    pub fn mechanical_layers_without_slot(&self) -> Vec<u8> {
+        let Some(block) = self.metadata.library_params.as_deref() else {
+            return Vec::new();
+        };
+        if self.mechanical_layers.is_empty() && self.layer_pairs.is_empty() {
+            return Vec::new();
+        }
+        let stack = layer_stack::layer_stack(
+            &self.mechanical_layers,
+            &self.layer_pairs,
+            &self.existing_layer_pairs,
+        );
+        layer_stack::layers_without_slot(&crate::altium::decode_windows1252(block), &stack)
+    }
+
+    /// The mechanical layers this library will declare on save when set
+    /// explicitly.
+    #[must_use]
+    pub fn pending_mechanical_layers(&self) -> &[MechanicalLayer] {
+        &self.mechanical_layers
+    }
+
+    /// Moves every primitive of `footprint` that sits on the alias layer of one
+    /// of `pairs` (`Top Courtyard`, `Bottom Assembly`, …) onto that pair's own
+    /// layer, so a courtyard authored for a library whose Courtyard pair is
+    /// M15/M16 lands there instead of on Mechanical 4.
+    ///
+    /// This is for primitives being authored. A footprint read from a file is
+    /// already on the layers it means — the alias names are this crate's
+    /// fixed names for Mechanical 2–7 — so it is never passed through here.
+    pub fn redirect_pair_aliases(footprint: &mut Footprint, pairs: &[LayerPair]) {
+        let resolutions = layer_stack::pair_alias_resolutions(pairs);
+        if resolutions.is_empty() {
+            return;
+        }
+        let resolve = |layer: Layer| layer_stack::resolve_layer(layer, &resolutions);
+        let fp = footprint;
+        for pad in &mut fp.pads {
+            pad.layer = resolve(pad.layer);
+        }
+        for track in &mut fp.tracks {
+            track.layer = resolve(track.layer);
+        }
+        for arc in &mut fp.arcs {
+            arc.layer = resolve(arc.layer);
+        }
+        for fill in &mut fp.fills {
+            fill.layer = resolve(fill.layer);
+        }
+        for region in &mut fp.regions {
+            region.layer = resolve(region.layer);
+        }
+        for text in &mut fp.text {
+            text.layer = resolve(text.layer);
+        }
+        for body in &mut fp.component_bodies {
+            body.layer = resolve(body.layer);
+        }
     }
 
     /// Opens a `PcbLib` from a file path.
@@ -1308,6 +1452,97 @@ impl PcbLib {
             .collect();
         layers.sort_by_key(|layer| layer.number);
         layers
+    }
+
+    /// The Component Layer Pairs the library declares, by pair slot.
+    ///
+    /// A pair pairs a top and a bottom mechanical layer for one purpose —
+    /// Assembly, Courtyard, 3D Body — so that flipping a component to the
+    /// bottom side mirrors the top layer's primitives onto the bottom one.
+    /// Altium stores a pair as `MECHPAIR{n}L1` / `MECHPAIR{n}L2` in
+    /// `/Library/Data`, in the same block as the mechanical layers; the display
+    /// name and Layer Type come from the two layers it names (`V9_CACHE_LAYER`
+    /// `NAME` and `MECHKIND`). Empty for a library built in memory.
+    #[must_use]
+    pub fn layer_pairs(&self) -> Vec<LayerPair> {
+        let Some(block) = self.metadata.library_params.as_deref() else {
+            return Vec::new();
+        };
+        let params = crate::altium::parse_pipe_params_raw(&crate::altium::decode_ansi(
+            block,
+            self.ansi_encoding(),
+        ));
+        let declared = self.mechanical_layers();
+        let mut pairs: Vec<LayerPair> = params
+            .iter()
+            .filter_map(|(key, top)| {
+                let slot = key
+                    .strip_prefix("MECHPAIR")?
+                    .strip_suffix("L1")?
+                    .parse::<u32>()
+                    .ok()?;
+                let bottom = params.get(&format!("MECHPAIR{slot}L2"))?;
+                let top_layer = mechpair_layer_number(top)?;
+                let bottom_layer = mechpair_layer_number(bottom)?;
+                let top_declared = declared.iter().find(|l| l.number == top_layer);
+                let bottom_declared = declared.iter().find(|l| l.number == bottom_layer);
+                Some(LayerPair {
+                    name: pair_name(top_declared, bottom_declared),
+                    top_layer,
+                    bottom_layer,
+                    kind: top_declared
+                        .and_then(|l| l.kind.clone())
+                        .or_else(|| bottom_declared.and_then(|l| l.kind.clone()))
+                        .unwrap_or_default(),
+                })
+            })
+            .collect();
+        pairs.sort_by_key(|pair| pair.top_layer);
+        pairs
+    }
+}
+
+/// The mechanical layer number a `MECHPAIR{n}L1/L2` value names.
+///
+/// Altium writes the value either as the crate's own name (`MECHANICAL4`) or as
+/// the layer id Altium assigns it (`0x0102_0004`); both resolve to 4.
+fn mechpair_layer_number(value: &str) -> Option<u8> {
+    let trimmed = value.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("MECHANICAL")
+        .or_else(|| trimmed.strip_prefix("Mechanical"))
+    {
+        return rest
+            .trim()
+            .parse::<u8>()
+            .ok()
+            .filter(|n| (1..=32).contains(n));
+    }
+    let id = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .and_then(|hex| u32::from_str_radix(hex, 16).ok())?;
+    u8::try_from(id & 0xFFFF)
+        .ok()
+        .filter(|n| (1..=32).contains(n))
+        .filter(|_| id >> 16 == 0x0102)
+}
+
+/// A pair's display name: the layer name without its side (`Top Courtyard` →
+/// `Courtyard`), falling back to the other side and then to `Mechanical N`.
+fn pair_name(top: Option<&MechanicalLayer>, bottom: Option<&MechanicalLayer>) -> String {
+    let strip = |name: &str| -> String {
+        name.strip_prefix("Top ")
+            .or_else(|| name.strip_prefix("Bottom "))
+            .unwrap_or(name)
+            .to_string()
+    };
+    match (top, bottom) {
+        (Some(t), _) if !t.name.is_empty() => strip(&t.name),
+        (_, Some(b)) if !b.name.is_empty() => strip(&b.name),
+        (Some(t), _) => format!("Mechanical {}", t.number),
+        (None, Some(b)) => format!("Mechanical {}", b.number),
+        (None, None) => String::new(),
     }
 }
 

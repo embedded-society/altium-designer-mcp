@@ -1,0 +1,990 @@
+//! Authoring a library's mechanical layer stack and component layer pairs.
+//!
+//! Reading is the other half: [`super::PcbLib::mechanical_layers`] and
+//! [`super::PcbLib::layer_pairs`] report what a library declares, from the
+//! `V9_CACHE_LAYER{n}_*` and `MECHPAIR{n}L1/L2` entries of `/Library/Data`.
+//! This module writes the same entries, and the numeric `LayerKindMapping`
+//! table Altium resolves a layer's Layer Type from.
+//!
+//! # Why an override rather than a rebuild
+//!
+//! A library read from a file replays its `/Library/Data` block byte-for-byte
+//! (see `LibraryMetadata::library_params`), because a designer's stack — custom
+//! names, enabled flags, layer sets, view state — must survive a save. Writing
+//! a stack therefore only ever *overrides* the entries the caller asked for,
+//! leaving every other entry as it was. A library built in memory has no block
+//! of its own and gets the template stack with the same entries overridden.
+//!
+//! That "leaves every other entry as it was" includes the rest of the stack:
+//! declaring a standalone layer does not drop the pairs the library already
+//! carries, naming one pair leaves the other pairs alone, and a layer a
+//! footprint merely *uses* is not renamed. Only the fields a declaration names
+//! are rewritten; a field it does not name keeps the bytes it was read with.
+//! The one exception is a Layer Type: a layer that no longer belongs to the
+//! pair that gave it one loses the `MECHKIND` and `LayerKindMapping` entry,
+//! because leaving it would show a type on a layer that no longer has it.
+//!
+//! # What a pair needs to show up in Altium
+//!
+//! Three things, and a pair missing any of them loads as a plain
+//! `Mechanical N` with no Layer Type:
+//!
+//! 1. the `MECHPAIR{n}L1` / `MECHPAIR{n}L2` entries naming the two layers;
+//! 2. a `V9_CACHE_LAYER` entry per layer carrying its `NAME`, `MECHKIND` and
+//!    `MECHENABLED`;
+//! 3. a `LayerKindMapping` entry per Layer Type, or Altium falls back to the
+//!    default names and leaves the layers out of the layer-type groups.
+
+use super::layer_kind::{
+    encode_layer_kind_mapping, layer_kind_id, numeric_kind_from_mechkind, parse_mechkind_parts,
+    resolve_pair_layer, LayerKind,
+};
+use super::primitives::Layer;
+use super::{LayerPair, MechanicalLayer};
+use std::collections::BTreeMap;
+
+/// What a written entry says about a layer's Layer Type.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum KindSpec {
+    /// Leave the `MECHKIND` and `LayerKindMapping` entry as they were read.
+    #[default]
+    Keep,
+    /// Remove the `MECHKIND` and `LayerKindMapping` entry: the layer has no
+    /// Layer Type any more.
+    Clear,
+    /// Write this `MECHKIND` and its numeric `LayerKindMapping` entry.
+    Set(String),
+}
+
+/// One mechanical layer as the writer emits it.
+///
+/// A `None` field is not the caller's to change: the entry keeps whatever the
+/// library already carries, so a declaration that only names a layer cannot
+/// quietly disable it or drop its Layer Type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MechLayerSpec {
+    /// The name the layer shows in Altium's Layers panel, or `None` to keep it.
+    pub name: Option<String>,
+    /// The `MECHENABLED` flag, or `None` to keep it.
+    pub enabled: Option<bool>,
+    /// The `USEDBYPRIMS` flag, or `None` to keep it.
+    ///
+    /// It records whether the layer actually carries primitives, which only the
+    /// footprint write knows; a declaration must therefore leave it alone
+    /// rather than derive it from a pair side. Kept as a field so a future
+    /// writer that does know can set it.
+    pub used_by_prims: Option<bool>,
+    /// What to do with the layer's Layer Type.
+    pub kind: KindSpec,
+}
+
+impl MechLayerSpec {
+    /// The bottom side of a top-side kind (`CourtyardTop` → `CourtyardBottom`).
+    ///
+    /// A pair's bottom layer carries the mirrored kind, so the two sides show
+    /// as one Layer Type with its two halves rather than as two unrelated ones.
+    fn bottom_of(kind: &str) -> String {
+        parse_mechkind_parts(kind)
+            .map(|(parsed, _)| parsed.mechkind_bottom().to_string())
+            .unwrap_or_default()
+    }
+
+    /// The spec for a pair side: named `<side> <pair>`, enabled, and carrying
+    /// the Layer Type the pair declares.
+    ///
+    /// `USEDBYPRIMS` is deliberately left alone. It reads "this layer actually
+    /// carries primitives", not "this is a pair's top side": in the reference
+    /// library M11 `Top Dimensions` is a pair's top yet reads `FALSE`, because
+    /// no primitive sits on it. Only a footprint write knows the truth, so
+    /// guessing here would either enable a flag Altium clears or clear one it
+    /// sets.
+    fn pair_side(pair: &LayerPair, top: bool) -> Self {
+        let top_kind = pair.kind.clone();
+        Self {
+            name: Some(if top {
+                format!("Top {}", pair.name)
+            } else {
+                format!("Bottom {}", pair.name)
+            }),
+            enabled: Some(true),
+            used_by_prims: None,
+            kind: if top_kind.is_empty() {
+                KindSpec::Clear
+            } else if top {
+                KindSpec::Set(top_kind)
+            } else {
+                KindSpec::Set(Self::bottom_of(&top_kind))
+            },
+        }
+    }
+}
+
+/// The fields the writer must override for a library's declared stack, keyed by
+/// mechanical layer number.
+///
+/// Only the layers the caller *declared* appear: a declared pair's two sides and
+/// every `mechanical_layers` entry, plus the layers of a carried pair the
+/// declarations take over (they lose the Layer Type nothing backs any more).
+/// Every other layer is absent and is therefore written exactly as it was read —
+/// including the layers a footprint merely uses.
+///
+/// Precedence, lowest to highest:
+///
+/// 1. a carried pair the declarations replace — its two sides lose their type;
+/// 2. both sides of every declared pair;
+/// 3. an explicit `mechanical_layers` declaration, which wins on name and kind.
+pub fn layer_stack(
+    declared: &[MechanicalLayer],
+    pairs: &[LayerPair],
+    existing_pairs: &[LayerPair],
+) -> BTreeMap<u8, MechLayerSpec> {
+    let mut layers: BTreeMap<u8, MechLayerSpec> = BTreeMap::new();
+
+    for pair in existing_pairs
+        .iter()
+        .filter(|pair| replaces(pairs, declared, pair))
+    {
+        // The layers stay in the table — a pair is gone, not its layers — but
+        // neither may keep claiming the Layer Type it no longer backs.
+        for number in [pair.top_layer, pair.bottom_layer] {
+            layers.insert(
+                number,
+                MechLayerSpec {
+                    name: None,
+                    enabled: None,
+                    used_by_prims: None,
+                    kind: KindSpec::Clear,
+                },
+            );
+        }
+    }
+
+    for pair in pairs {
+        layers.insert(pair.top_layer, MechLayerSpec::pair_side(pair, true));
+        layers.insert(pair.bottom_layer, MechLayerSpec::pair_side(pair, false));
+    }
+
+    for mech in declared {
+        let kind = mech.kind.clone().unwrap_or_default();
+        layers.insert(
+            mech.number,
+            MechLayerSpec {
+                name: Some(mech.name.clone()),
+                enabled: Some(mech.enabled),
+                used_by_prims: None,
+                kind: if kind.is_empty() {
+                    KindSpec::Clear
+                } else {
+                    KindSpec::Set(kind)
+                },
+            },
+        );
+    }
+
+    layers
+}
+
+/// Case- and separators-insensitive comparison of pair names, so `3D Body`
+/// and `3dbody` name the same pair.
+fn fold(name: &str) -> String {
+    name.trim()
+        .replace([' ', '-', '_'], "")
+        .to_ascii_lowercase()
+}
+
+/// Whether the caller's `pairs` or `declared` layers take over either side of
+/// `existing`, so the pair it names is no longer one.
+///
+/// A pair is replaced when a declared pair carries its name or either of its
+/// layers, or when an explicit mechanical-layer declaration names one of its
+/// layers: the layer then belongs to the caller, not to the pair.
+fn replaces(pairs: &[LayerPair], declared: &[MechanicalLayer], existing: &LayerPair) -> bool {
+    let sides = [existing.top_layer, existing.bottom_layer];
+    pairs.iter().any(|new| {
+        fold(&new.name) == fold(&existing.name)
+            || sides
+                .iter()
+                .any(|side| *side == new.top_layer || *side == new.bottom_layer)
+    }) || declared.iter().any(|layer| sides.contains(&layer.number))
+}
+
+/// The pairs that survive a declaration: every carried pair the declared pairs
+/// or mechanical layers do not take over.
+///
+/// A pair is taken over when a declared pair carries its name or either of its
+/// layers, or when an explicit mechanical-layer declaration names one of its
+/// layers — the layer then belongs to the caller, not to the pair.
+#[must_use]
+pub fn surviving_pairs(
+    pairs: &[LayerPair],
+    declared: &[MechanicalLayer],
+    existing_pairs: &[LayerPair],
+) -> Vec<LayerPair> {
+    existing_pairs
+        .iter()
+        .filter(|pair| !replaces(pairs, declared, pair))
+        .cloned()
+        .collect()
+}
+
+/// The pairs the library carries once the declaration is applied, in the order
+/// they are written: the surviving carried pairs, then the declared ones.
+#[must_use]
+pub fn resulting_pairs(
+    pairs: &[LayerPair],
+    declared: &[MechanicalLayer],
+    existing_pairs: &[LayerPair],
+) -> Vec<LayerPair> {
+    surviving_pairs(pairs, declared, existing_pairs)
+        .into_iter()
+        .chain(pairs.iter().cloned())
+        .collect()
+}
+
+/// Rewrites `/Library/Data` so its mechanical layers match `stack` and its pairs
+/// match `pairs`; every other entry is left exactly as it was.
+///
+/// `pairs` is the complete set the library should end up with, in write order —
+/// see [`resulting_pairs`]. Its `MECHPAIR` slot is the index in this list, so
+/// the caller decides what survives, not this function.
+///
+/// `block` is the raw `|KEY=VAL|KEY=VAL` text, without its length prefix or
+/// trailing null.
+pub fn write_stack_into_params(
+    block: &str,
+    stack: &BTreeMap<u8, MechLayerSpec>,
+    pairs: &[LayerPair],
+    existing_pairs: &[LayerPair],
+) -> String {
+    let slots = v9_slots(block);
+    // Rewrite each named field in place, so declaring a value a layer already
+    // carries leaves every token exactly where Altium wrote it. Removing and
+    // re-appending would move the field to the end of the block and, for a
+    // library re-declared with its own stack, rewrite a file that needed no
+    // change at all.
+    let mut out = block.to_string();
+    for (number, spec) in stack {
+        let Some(&slot) = slots.get(number) else {
+            continue;
+        };
+        let field = |name: &str| format!("V9_CACHE_LAYER{slot}_{name}");
+        if let Some(name) = &spec.name {
+            set_token(&mut out, &field("NAME"), name);
+        }
+        if let Some(enabled) = spec.enabled {
+            set_token(
+                &mut out,
+                &field("MECHENABLED"),
+                if enabled { "TRUE" } else { "FALSE" },
+            );
+        }
+        if let Some(used) = spec.used_by_prims {
+            set_token(
+                &mut out,
+                &field("USEDBYPRIMS"),
+                if used { "TRUE" } else { "FALSE" },
+            );
+        }
+        match &spec.kind {
+            KindSpec::Keep => {}
+            KindSpec::Clear => remove_token(&mut out, &field("MECHKIND")),
+            KindSpec::Set(kind) => set_token(&mut out, &field("MECHKIND"), kind),
+        }
+    }
+
+    // A pair set that already matches what the library carries keeps the
+    // `MECHPAIR` bytes Altium wrote, slot order included. Rewriting it would
+    // renumber the slots of a stack nothing asked to change.
+    let unchanged = pairs.len() == existing_pairs.len()
+        && pairs.iter().zip(existing_pairs).all(|(want, have)| {
+            want.top_layer == have.top_layer && want.bottom_layer == have.bottom_layer
+        });
+    if unchanged {
+        return out;
+    }
+    let pair_tokens = pair_tokens(pairs);
+    let out = strip_tokens(&out, |key| key.starts_with("MECHPAIR"));
+    if pair_tokens.is_empty() {
+        return out;
+    }
+    // A pair is only registered when its `MECHPAIR` tokens sit inside the
+    // `&Mechanical Layers` set record, immediately after `LAYERSET5FLIPBOARD`
+    // and before the `RECORD=Board` that follows it; appended anywhere else,
+    // Altium loads the library with the pairs unregistered.
+    match out.find("|LAYERSET5FLIPBOARD=") {
+        Some(at) => {
+            let insert = out[at + 1..]
+                .find('|')
+                .map_or(out.len(), |next| at + 1 + next);
+            let mut out = out;
+            out.insert_str(insert, &pair_tokens);
+            out
+        }
+        None => out + &pair_tokens,
+    }
+}
+
+/// The layers of `stack` that `block` has no `V9_CACHE_LAYER` entry for, so
+/// [`write_stack_into_params`] cannot give them a name, state or Layer Type.
+///
+/// Every library Altium has written since the V9 stack carries all 32
+/// mechanical layers; an older one may carry none.
+#[must_use]
+pub fn layers_without_slot(block: &str, stack: &BTreeMap<u8, MechLayerSpec>) -> Vec<u8> {
+    let slots = v9_slots(block);
+    stack
+        .keys()
+        .copied()
+        .filter(|number| !slots.contains_key(number))
+        .collect()
+}
+
+/// The `MECHPAIR` tokens for `pairs`, each pair in its own slot from 0.
+fn pair_tokens(pairs: &[LayerPair]) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    for (slot, pair) in pairs.iter().enumerate() {
+        let _ = write!(out, "|MECHPAIR{slot}L1=MECHANICAL{}", pair.top_layer);
+        let _ = write!(out, "|MECHPAIR{slot}L2=MECHANICAL{}", pair.bottom_layer);
+    }
+    out
+}
+
+/// The `V9_CACHE_LAYER` slot each mechanical layer number occupies in `block`.
+///
+/// A slot is just the table's index; the identity is the entry's `LAYERID`
+/// (`0x0102_00NN` for Mechanical NN). Physical slots restart above the copper
+/// layers (Mechanical NN is `0x0102_0000 | NN`), so the mapping is read rather
+/// than computed.
+fn v9_slots(block: &str) -> BTreeMap<u8, u32> {
+    let mut slots = BTreeMap::new();
+    for token in block.split('|') {
+        let Some((key, value)) = token.split_once('=') else {
+            continue;
+        };
+        let Some(rest) = key.strip_prefix("V9_CACHE_LAYER") else {
+            continue;
+        };
+        let field_at = rest.find('_').unwrap_or(rest.len());
+        let (digits, field) = rest.split_at(field_at);
+        let Ok(slot) = digits.parse::<u32>() else {
+            continue;
+        };
+        if field == "_LAYERID" {
+            let id = value.parse::<u32>().ok();
+            let number = id
+                .filter(|id| id >> 16 == 0x0102)
+                .and_then(|id| u8::try_from(id & 0xFFFF).ok())
+                .filter(|n| (1..=32).contains(n));
+            if let Some(number) = number {
+                slots.insert(number, slot);
+            }
+        }
+    }
+    slots
+}
+
+/// Drops every token whose key satisfies `predicate`, keeping the rest — and
+/// the block's leading `|` — exactly as they were.
+fn strip_tokens(block: &str, predicate: impl Fn(&str) -> bool) -> String {
+    block
+        .split('|')
+        .filter(|token| {
+            let key = token.split_once('=').map_or(*token, |(key, _)| key);
+            token.is_empty() || !predicate(key)
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+/// Replaces one key's value, or appends the key when the block lacks it.
+fn set_token(block: &mut String, key: &str, value: &str) {
+    let needle = format!("|{key}=");
+    if let Some(at) = block.find(&needle) {
+        let start = at + needle.len();
+        let end = block[start..]
+            .find('|')
+            .map_or(block.len(), |next| start + next);
+        block.replace_range(start..end, value);
+        return;
+    }
+    block.push('|');
+    block.push_str(key);
+    block.push('=');
+    block.push_str(value);
+}
+
+/// Removes one key and its value, if the block carries it.
+fn remove_token(block: &mut String, key: &str) {
+    let needle = format!("|{key}=");
+    if let Some(at) = block.find(&needle) {
+        let end = block[at + 1..]
+            .find('|')
+            .map_or(block.len(), |next| at + 1 + next);
+        block.replace_range(at..end, "");
+    }
+}
+
+/// The `LayerKindMapping` entries the declared stack needs: each Layer Type the
+/// caller set, with its physical layer id and numeric kind.
+pub fn layer_kind_entries(stack: &BTreeMap<u8, MechLayerSpec>) -> Vec<(u32, u8)> {
+    stack
+        .iter()
+        .filter_map(|(number, spec)| match &spec.kind {
+            KindSpec::Set(kind) => {
+                numeric_kind_from_mechkind(kind).map(|kind| (layer_kind_id(*number), kind))
+            }
+            KindSpec::Keep | KindSpec::Clear => None,
+        })
+        .collect()
+}
+
+/// The layer ids whose `LayerKindMapping` entry a declaration clears: the ids
+/// of every layer whose Layer Type is being removed.
+pub fn layer_kind_cleared(stack: &BTreeMap<u8, MechLayerSpec>) -> Vec<u32> {
+    stack
+        .iter()
+        .filter(|(_, spec)| matches!(spec.kind, KindSpec::Clear))
+        .map(|(number, _)| layer_kind_id(*number))
+        .collect()
+}
+
+/// Merges `entries` into a `LayerKindMapping` stream as read, keeping every
+/// entry already there and dropping `cleared`.
+///
+/// The stream starts `[u32 len][UTF-16LE "1.0\0"][u32 signature][u32 count]`.
+/// Altium writes the entries in a hash order of its own and computes the
+/// signature over that order, so the table is kept in the order it was read:
+/// an id the caller re-declares keeps its slot, and a new id is appended. Only
+/// with no stream to start from (a library built in memory) does the order fall
+/// back to layer id, which is what a fresh table reads as.
+pub fn merge_layer_kind_mapping(
+    existing: Option<&[u8]>,
+    entries: &[(u32, u8)],
+    cleared: &[u32],
+) -> Vec<u8> {
+    let read: Vec<(u32, u8)> = existing.map(decode_layer_kind_mapping).unwrap_or_default();
+    let mut table = read.clone();
+    table.retain(|(id, _)| !cleared.contains(id));
+    for &(id, kind) in entries {
+        match table.iter_mut().find(|(seen, _)| *seen == id) {
+            Some(slot) => slot.1 = kind,
+            None => table.push((id, kind)),
+        }
+    }
+    // Altium's own signature is not a function of the entries alone — libraries
+    // with identical tables carry different ones — so a table the declaration
+    // leaves as it was keeps the bytes Altium wrote, signature included.
+    match existing {
+        Some(bytes) if table == read => bytes.to_vec(),
+        _ => encode_layer_kind_mapping(&table),
+    }
+}
+
+/// The `(layer id, numeric kind)` entries of a `LayerKindMapping` stream.
+fn decode_layer_kind_mapping(bytes: &[u8]) -> Vec<(u32, u8)> {
+    let text_len = bytes
+        .get(..4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+        .map_or(0, |len| len as usize);
+    let Some(count_at) = text_len.checked_add(8) else {
+        return Vec::new();
+    };
+    let Some(count) = bytes
+        .get(count_at..)
+        .and_then(|rest| rest.get(..4))
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+    else {
+        return Vec::new();
+    };
+    // The count is the file's word; the entries are what the stream holds.
+    // A count past the bytes that follow stops where they do.
+    bytes[count_at + 4..]
+        .chunks_exact(8)
+        .take(count as usize)
+        .map(|entry| {
+            let id = u32::from_le_bytes(entry[..4].try_into().expect("4 bytes"));
+            let kind = u32::from_le_bytes(entry[4..].try_into().expect("4 bytes"));
+            (id, u8::try_from(kind).unwrap_or(0))
+        })
+        .collect()
+}
+
+/// The alias resolutions for `pairs`: `(top alias, bottom alias, top, bottom)`
+/// for each pair whose name is one of Altium's aliased pair types.
+pub fn pair_alias_resolutions(pairs: &[LayerPair]) -> Vec<(Layer, Layer, u8, u8)> {
+    pairs
+        .iter()
+        .filter_map(|pair| {
+            super::layer_kind::pair_alias_layers(&pair.name)
+                .map(|(top, bottom)| (top, bottom, pair.top_layer, pair.bottom_layer))
+        })
+        .collect()
+}
+
+/// Directs an alias layer onto the declared pair's layer, leaving others be.
+pub fn resolve_layer(layer: Layer, resolutions: &[(Layer, Layer, u8, u8)]) -> Layer {
+    resolve_pair_layer(layer, resolutions)
+}
+
+/// Conventional `MECHKIND` for a display name: a side prefix becomes the
+/// `{Type}Top`/`{Type}Bottom` form Altium uses. A layer the caller named
+/// themselves gets none — only a name that spells out a side says which side
+/// it is, and inventing a kind for `Board Outline` would put it in a Layer Type
+/// group Altium never gave it, as would `NotesTop` for `Top Notes`, which is no
+/// Layer Type at all. The token is spelled the way Altium spells it
+/// (`Top courtyard` → `CourtyardTop`).
+///
+/// This is the caller-facing default for a declaration that names no kind;
+/// [`layer_stack`] itself writes a declared kind exactly as given.
+pub fn default_mech_layer_kind(name: &str) -> String {
+    let (rest, bottom) = match (name.strip_prefix("Top "), name.strip_prefix("Bottom ")) {
+        (Some(rest), _) => (rest, false),
+        (None, Some(rest)) => (rest, true),
+        (None, None) => return String::new(),
+    };
+    // A name can look like a Layer Type without the layer actually carrying one:
+    // `Top Component Terminal` is a real Layer Type, but Altium writes no
+    // `MECHKIND` for it and no `LayerKindMapping` entry, so deriving the token
+    // would invent a declaration Altium never made.
+    match LayerKind::parse(rest) {
+        Some(kind) if kind_has_mechkind(kind.mechkind_top()) => if bottom {
+            kind.mechkind_bottom()
+        } else {
+            kind.mechkind_top()
+        }
+        .to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Whether a `MECHKIND` string names a type Altium actually writes one for.
+///
+/// `Component Terminal` is the exception: it is a Layer Type Altium shows by
+/// name alone, with no `MECHKIND` token and no `LayerKindMapping` entry.
+fn kind_has_mechkind(mechkind: &str) -> bool {
+    LayerKind::parse(mechkind)
+        .is_some_and(|kind| !matches!(kind, LayerKind::NoKind | LayerKind::ComponentTerminal))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(name: &str, enabled: bool, kind: KindSpec) -> MechLayerSpec {
+        MechLayerSpec {
+            name: Some(name.to_string()),
+            enabled: Some(enabled),
+            used_by_prims: None,
+            kind,
+        }
+    }
+
+    fn pair(name: &str, top: u8, bottom: u8, kind: &str) -> LayerPair {
+        LayerPair {
+            name: name.to_string(),
+            top_layer: top,
+            bottom_layer: bottom,
+            kind: kind.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_pair_defines_both_sides_with_mirrored_kinds() {
+        let pairs = vec![pair("Courtyard", 15, 16, "CourtyardTop")];
+        let stack = layer_stack(&[], &pairs, &[]);
+        assert_eq!(
+            stack[&15],
+            MechLayerSpec {
+                name: Some("Top Courtyard".to_string()),
+                enabled: Some(true),
+                // Altium reads a pair's top side as the one primitives live on.
+                used_by_prims: None,
+                kind: KindSpec::Set("CourtyardTop".into()),
+            }
+        );
+        assert_eq!(
+            stack[&16],
+            MechLayerSpec {
+                name: Some("Bottom Courtyard".to_string()),
+                enabled: Some(true),
+                used_by_prims: None,
+                kind: KindSpec::Set("CourtyardBottom".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_declaration_wins_over_the_pair_side() {
+        let pairs = vec![pair("Assembly", 13, 14, "AssemblyTop")];
+        let declared = vec![MechanicalLayer {
+            number: 13,
+            name: "My Assembly".to_string(),
+            kind: Some("AssemblyTop".to_string()),
+            enabled: false,
+        }];
+        let stack = layer_stack(&declared, &pairs, &[]);
+        assert_eq!(
+            stack[&13],
+            spec("My Assembly", false, KindSpec::Set("AssemblyTop".into()))
+        );
+    }
+
+    #[test]
+    fn a_layer_nothing_declares_is_not_in_the_stack() {
+        // A layer a footprint merely uses must keep the entry the library read,
+        // so it is absent from the override table rather than given a default.
+        let stack = layer_stack(&[], &[], &[]);
+        assert!(stack.is_empty());
+    }
+
+    #[test]
+    fn a_carried_pair_is_kept_when_only_a_layer_is_declared() {
+        let existing = vec![pair("Courtyard", 15, 16, "CourtyardTop")];
+        let declared = vec![MechanicalLayer {
+            number: 21,
+            name: "Board Outline".to_string(),
+            kind: None,
+            enabled: true,
+        }];
+        let stack = layer_stack(&declared, &[], &existing);
+        assert!(!stack.contains_key(&15));
+        assert!(!stack.contains_key(&16));
+        assert_eq!(stack[&21], spec("Board Outline", true, KindSpec::Clear));
+    }
+
+    #[test]
+    fn a_redeclared_pair_drops_the_layer_type_it_abandoned() {
+        let existing = vec![pair("Courtyard", 4, 5, "CourtyardTop")];
+        let pairs = vec![pair("Courtyard", 11, 12, "CourtyardTop")];
+        let stack = layer_stack(&[], &pairs, &existing);
+        // The layers the old pair named keep their names but lose the type.
+        assert_eq!(
+            stack[&4],
+            MechLayerSpec {
+                name: None,
+                enabled: None,
+                used_by_prims: None,
+                kind: KindSpec::Clear
+            }
+        );
+        assert_eq!(
+            stack[&5],
+            MechLayerSpec {
+                name: None,
+                enabled: None,
+                used_by_prims: None,
+                kind: KindSpec::Clear
+            }
+        );
+        assert_eq!(
+            stack[&11],
+            MechLayerSpec {
+                name: Some("Top Courtyard".to_string()),
+                enabled: Some(true),
+                used_by_prims: None,
+                kind: KindSpec::Set("CourtyardTop".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_declared_layer_replaces_the_pair_that_claimed_it() {
+        let existing = vec![pair("Courtyard", 15, 16, "CourtyardTop")];
+        let declared = vec![MechanicalLayer {
+            number: 15,
+            name: "Board Outline".to_string(),
+            kind: None,
+            enabled: true,
+        }];
+        let stack = layer_stack(&declared, &[], &existing);
+        assert_eq!(stack[&15], spec("Board Outline", true, KindSpec::Clear));
+        assert_eq!(
+            stack[&16],
+            MechLayerSpec {
+                name: None,
+                enabled: None,
+                used_by_prims: None,
+                kind: KindSpec::Clear
+            }
+        );
+    }
+
+    #[test]
+    fn the_layer_type_entries_name_each_kind() {
+        let pairs = vec![pair("Courtyard", 15, 16, "CourtyardTop")];
+        let stack = layer_stack(&[], &pairs, &[]);
+        let entries: BTreeMap<u32, u8> = layer_kind_entries(&stack).into_iter().collect();
+        assert_eq!(entries[&layer_kind_id(15)], 11);
+        assert_eq!(entries[&layer_kind_id(16)], 12);
+        assert!(layer_kind_cleared(&stack).is_empty());
+    }
+
+    #[test]
+    fn a_cleared_type_is_reported_and_dropped() {
+        let existing = vec![pair("Courtyard", 4, 5, "CourtyardTop")];
+        let declared = vec![MechanicalLayer {
+            number: 4,
+            name: "Board Outline".to_string(),
+            kind: None,
+            enabled: true,
+        }];
+        let stack = layer_stack(&declared, &[], &existing);
+        assert_eq!(
+            layer_kind_cleared(&stack),
+            vec![layer_kind_id(4), layer_kind_id(5)]
+        );
+
+        let existing_table = encode_layer_kind_mapping(&[(65, 25), (layer_kind_id(4), 11)]);
+        let merged =
+            merge_layer_kind_mapping(Some(&existing_table), &[], &layer_kind_cleared(&stack));
+        let decoded: BTreeMap<u32, u8> = decode_layer_kind_mapping(&merged).into_iter().collect();
+        assert_eq!(decoded[&65], 25);
+        assert!(!decoded.contains_key(&layer_kind_id(4)));
+    }
+
+    #[test]
+    fn merging_keeps_the_kinds_already_read() {
+        let existing = encode_layer_kind_mapping(&[(65, 25), (64, 28)]);
+        let merged = merge_layer_kind_mapping(Some(&existing), &[(layer_kind_id(15), 11)], &[]);
+        let decoded: BTreeMap<u32, u8> = decode_layer_kind_mapping(&merged).into_iter().collect();
+        assert_eq!(decoded[&65], 25);
+        assert_eq!(decoded[&64], 28);
+        assert_eq!(decoded[&layer_kind_id(15)], 11);
+    }
+
+    /// Altium signs the table in the order it stores it, so a merge must keep
+    /// that order: re-sorting produces the right entry set under the wrong
+    /// signature. Only an id the caller adds is appended.
+    #[test]
+    fn merging_keeps_the_order_altium_stored() {
+        let existing = encode_layer_kind_mapping(&[(72, 12), (64, 28), (65, 25)]);
+        let merged = merge_layer_kind_mapping(Some(&existing), &[(64, 1)], &[]);
+        assert_eq!(
+            decode_layer_kind_mapping(&merged),
+            vec![(72, 12), (64, 1), (65, 25)]
+        );
+
+        let appended = merge_layer_kind_mapping(Some(&existing), &[(71, 11)], &[]);
+        assert_eq!(
+            decode_layer_kind_mapping(&appended),
+            vec![(72, 12), (64, 28), (65, 25), (71, 11)]
+        );
+    }
+
+    #[test]
+    fn the_stack_rewrites_only_the_mechanical_entries_it_names() {
+        let block = "|FILENAME=x.PcbLib|KIND=Protel_Advanced_PCB_Library|\
+V9_CACHE_LAYER69_ID={GUID}|V9_CACHE_LAYER69_NAME=Mechanical 1|\
+V9_CACHE_LAYER69_LAYERID=16908289|V9_CACHE_LAYER69_MECHENABLED=FALSE|\
+V9_CACHE_LAYER69_MECHKIND=DesignatorTop|\
+V9_CACHE_LAYER83_ID={GUID}|V9_CACHE_LAYER83_NAME=Top Courtyard|\
+V9_CACHE_LAYER83_LAYERID=16908303|V9_CACHE_LAYER83_MECHENABLED=TRUE|\
+V9_CACHE_LAYER83_MECHKIND=CourtyardTop|LAYERSET5LAYERS=Mechanical1|\
+LAYERSET5FLIPBOARD=FALSE|MECHPAIR0L1=MECHANICAL15|MECHPAIR0L2=MECHANICAL16|\
+RECORD=Board|BIGVISIBLEGRIDSIZE=0.000";
+        let existing = vec![pair("Courtyard", 15, 16, "CourtyardTop")];
+        let stack = BTreeMap::from([(1, spec("Board", true, KindSpec::Clear))]);
+        let pairs = resulting_pairs(&[], &[], &existing);
+        let out = write_stack_into_params(block, &stack, &pairs, &existing);
+        assert!(out.contains("V9_CACHE_LAYER69_NAME=Board"));
+        assert!(out.contains("V9_CACHE_LAYER69_MECHENABLED=TRUE"));
+        // Nothing backs a Layer Type on Mechanical 1, so the stale one is gone.
+        assert!(!out.contains("V9_CACHE_LAYER69_MECHKIND="));
+        // An untouched entry keeps its bytes...
+        assert!(out.contains("V9_CACHE_LAYER83_MECHKIND=CourtyardTop"));
+        // ...and its pair survives, because declaring a layer does not drop it.
+        assert!(out.contains("MECHPAIR0L1=MECHANICAL15"));
+        assert!(out.contains("MECHPAIR0L2=MECHANICAL16"));
+    }
+
+    /// Declaring what a layer already says must change nothing, byte for byte.
+    ///
+    /// Removing a field and re-appending it puts the same value back at the end
+    /// of the block, which is a silent reordering of Altium's own layout. A
+    /// library re-declared with its own stack is exactly this case, and must
+    /// come out identical rather than merely equal in content.
+    #[test]
+    fn redeclaring_the_same_stack_is_a_byte_for_byte_no_op() {
+        let block = "|FILENAME=x.PcbLib|V9_CACHE_LAYER83_ID={GUID}\
+|V9_CACHE_LAYER83_NAME=Top Courtyard|V9_CACHE_LAYER83_LAYERID=16908303\
+|V9_CACHE_LAYER83_USEDBYPRIMS=TRUE|V9_CACHE_LAYER83_MECHENABLED=TRUE\
+|V9_CACHE_LAYER83_MECHKIND=CourtyardTop|V9_CACHE_LAYER84_ID={GUID}\
+|V9_CACHE_LAYER84_NAME=Bottom Courtyard|V9_CACHE_LAYER84_LAYERID=16908304\
+|V9_CACHE_LAYER84_USEDBYPRIMS=FALSE|V9_CACHE_LAYER84_MECHENABLED=TRUE\
+|V9_CACHE_LAYER84_MECHKIND=CourtyardBottom|LAYERSET5FLIPBOARD=FALSE\
+|MECHPAIR0L1=MECHANICAL15|MECHPAIR0L2=MECHANICAL16|RECORD=Board";
+        let pairs = vec![pair("Courtyard", 15, 16, "CourtyardTop")];
+        let stack = layer_stack(&[], &pairs, &[]);
+        let out = write_stack_into_params(block, &stack, &pairs, &pairs);
+        assert_eq!(out, block, "an unchanged declaration must not move a token");
+    }
+
+    #[test]
+    fn a_declared_pair_is_registered_inside_the_mechanical_set() {
+        let block = "|FILENAME=x.PcbLib|LAYERSET5NAME=&Mechanical Layers|\
+LAYERSET5FLIPBOARD=FALSE|RECORD=Board|BIGVISIBLEGRIDSIZE=0.000";
+        let pairs = vec![pair("Courtyard", 15, 16, "CourtyardTop")];
+        let stack = layer_stack(&[], &pairs, &[]);
+        let out = write_stack_into_params(block, &stack, &pairs, &[]);
+        let pair_at = out.find("|MECHPAIR0L1=MECHANICAL15").expect("pair");
+        let flip_at = out.find("LAYERSET5FLIPBOARD=FALSE").expect("flip");
+        let board_at = out.find("|RECORD=Board").expect("board");
+        assert!(flip_at < pair_at && pair_at < board_at);
+    }
+
+    #[test]
+    fn declaring_a_layer_keeps_every_other_pair() {
+        let existing = vec![
+            pair("Assembly", 13, 14, "AssemblyTop"),
+            pair("Courtyard", 15, 16, "CourtyardTop"),
+        ];
+        let declared = vec![MechanicalLayer {
+            number: 21,
+            name: "Board Outline".to_string(),
+            kind: None,
+            enabled: true,
+        }];
+        let kept = resulting_pairs(&[], &declared, &existing);
+        assert_eq!(kept, existing);
+    }
+
+    #[test]
+    fn declaring_one_pair_replaces_only_that_pair() {
+        let existing = vec![
+            pair("Assembly", 13, 14, "AssemblyTop"),
+            pair("Courtyard", 4, 5, "CourtyardTop"),
+        ];
+        let pairs = vec![pair("courtyard", 11, 12, "CourtyardTop")];
+        let kept = resulting_pairs(&pairs, &[], &existing);
+        // The name matches case-insensitively, so the old Courtyard pair is the
+        // one replaced, and Assembly is untouched.
+        assert_eq!(
+            kept,
+            vec![
+                pair("Assembly", 13, 14, "AssemblyTop"),
+                pair("courtyard", 11, 12, "CourtyardTop"),
+            ]
+        );
+    }
+
+    /// Altium's block starts with `|`; replacing the pairs must not add an
+    /// empty token in front of it.
+    #[test]
+    fn replacing_the_pairs_keeps_the_leading_separator_single() {
+        let block = "|A=1|MECHPAIR0L1=MECHANICAL1|MECHPAIR0L2=MECHANICAL2\
+                     |LAYERSET5FLIPBOARD=x|B=2";
+        let out = write_stack_into_params(
+            block,
+            &BTreeMap::new(),
+            &[pair("New", 3, 4, "")],
+            &[pair("Old", 1, 2, "")],
+        );
+        assert_eq!(
+            out,
+            "|A=1|LAYERSET5FLIPBOARD=x|MECHPAIR0L1=MECHANICAL3|MECHPAIR0L2=MECHANICAL4|B=2"
+        );
+    }
+
+    /// The entry count is the file's word, not a promise: a count far past
+    /// the stream yields only the entries the stream holds.
+    #[test]
+    fn a_layer_kind_count_past_the_stream_reads_only_what_is_there() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 8]);
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // signature
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes()); // count
+        bytes.extend_from_slice(&0x0102_000Fu32.to_le_bytes());
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&[0xAA; 5]); // a torn entry
+        assert_eq!(decode_layer_kind_mapping(&bytes), vec![(0x0102_000F, 3)]);
+
+        let mut huge_text = u32::MAX.to_le_bytes().to_vec();
+        huge_text.extend_from_slice(&[0; 12]);
+        assert!(decode_layer_kind_mapping(&huge_text).is_empty());
+    }
+
+    /// A declaration's kind is written as given: `None` is a plain layer even
+    /// when its name spells out a Layer Type, so a stack read and declared
+    /// back is the stack that was read.
+    #[test]
+    fn a_declared_kind_is_taken_literally() {
+        let declared = [MechanicalLayer {
+            number: 2,
+            name: "Top Component Center".to_string(),
+            kind: None,
+            enabled: false,
+        }];
+        let stack = layer_stack(&declared, &[pair("Courtyard", 15, 16, "")], &[]);
+        assert_eq!(stack[&2].kind, KindSpec::Clear);
+        assert_eq!(stack[&15].kind, KindSpec::Clear);
+        assert_eq!(stack[&16].kind, KindSpec::Clear);
+
+        assert_eq!(default_mech_layer_kind("Top courtyard"), "CourtyardTop");
+        assert_eq!(default_mech_layer_kind("Bottom 3D Body"), "3DBodyBottom");
+        assert_eq!(default_mech_layer_kind("Top Notes"), "");
+        assert_eq!(default_mech_layer_kind("Top Component Terminal"), "");
+        assert_eq!(default_mech_layer_kind("Board Outline"), "");
+    }
+
+    /// Re-declaring the Layer Types a table already holds keeps Altium's bytes,
+    /// signature included: Altium's signature is not ours to recompute.
+    #[test]
+    fn an_unchanged_layer_kind_table_keeps_its_bytes() {
+        let mut altium = encode_layer_kind_mapping(&[(0x3a, 1), (0x3b, 2)]);
+        altium[12..16].copy_from_slice(&0xA903_7FFBu32.to_le_bytes());
+        let merged = merge_layer_kind_mapping(Some(&altium), &[(0x3b, 2)], &[]);
+        assert_eq!(merged, altium);
+
+        let changed = merge_layer_kind_mapping(Some(&altium), &[(0x3b, 3)], &[]);
+        assert_eq!(
+            decode_layer_kind_mapping(&changed),
+            vec![(0x3a, 1), (0x3b, 3)]
+        );
+    }
+
+    /// A layer the table has no `V9_CACHE_LAYER` entry for is named, not
+    /// silently skipped.
+    #[test]
+    fn a_declared_layer_without_a_table_entry_is_reported() {
+        let block = "|V9_CACHE_LAYER0_LAYERID=16908303|V9_CACHE_LAYER0_NAME=Mechanical 15";
+        let stack = layer_stack(&[], &[pair("Courtyard", 15, 16, "CourtyardTop")], &[]);
+        assert_eq!(layers_without_slot(block, &stack), vec![16]);
+    }
+
+    /// A declared name is written in the library's own code page, the one
+    /// `mechanical_layers()` reads it back through, not forced to
+    /// Windows-1252 (where `ł` would be a `?`).
+    #[test]
+    fn a_declared_name_is_written_in_the_library_code_page() {
+        use crate::altium::pcblib::{Footprint, MechanicalLayer, PcbLib};
+
+        let mut lib = PcbLib::new();
+        lib.add(Footprint::new("FP"));
+        lib.metadata.ansi_code_page = Some(1250);
+        lib.set_mechanical_layers(vec![MechanicalLayer {
+            number: 21,
+            name: "Z\u{142}\u{105}cze".to_string(),
+            kind: None,
+            enabled: true,
+        }]);
+        let mut buffer = std::io::Cursor::new(Vec::new());
+        lib.write(&mut buffer).expect("write");
+        buffer.set_position(0);
+        let mut back = PcbLib::read(buffer).expect("read");
+
+        let block = back.metadata.library_params.clone().expect("library data");
+        assert!(
+            block.windows(7).any(|w| w == b"=Z\xB3\xB9cze"),
+            "the name's cp1250 bytes"
+        );
+        back.metadata.ansi_code_page = Some(1250);
+        let layers = back.mechanical_layers();
+        let layer = layers.iter().find(|l| l.number == 21).expect("M21");
+        assert_eq!(layer.name, "Z\u{142}\u{105}cze");
+    }
+}

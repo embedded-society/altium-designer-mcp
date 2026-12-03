@@ -3068,6 +3068,236 @@ fn samples_manual_layer_kinds_reports_the_library_stack() {
     assert!(PcbLib::new().mechanical_layers().is_empty());
 }
 
+/// `manual/layer_kinds.PcbLib` declares four component layer pairs in the same
+/// `/Library/Data` block as its mechanical layers. Each pair names its two
+/// layers, and its display name drops the side the top layer carries.
+#[test]
+fn samples_manual_layer_kinds_reports_the_component_layer_pairs() {
+    let lib = PcbLib::open(sample("manual/layer_kinds.PcbLib"))
+        .expect("failed to open manual/layer_kinds.PcbLib");
+    let pairs: Vec<(String, u8, u8, String)> = lib
+        .layer_pairs()
+        .into_iter()
+        .map(|p| (p.name, p.top_layer, p.bottom_layer, p.kind))
+        .collect();
+    let want = |name: &str, top: u8, bottom: u8, kind: &str| {
+        (name.to_string(), top, bottom, kind.to_string())
+    };
+    assert_eq!(
+        pairs,
+        vec![
+            want("3D Body", 4, 3, "3DBodyTop"),
+            want("Component Center", 6, 7, "ComponentCenterTop"),
+            want("Assembly", 13, 14, "AssemblyTop"),
+            want("Courtyard", 15, 16, "CourtyardTop"),
+        ]
+    );
+
+    // A library built in memory declares no pairs.
+    assert!(PcbLib::new().layer_pairs().is_empty());
+}
+
+/// Authoring pairs into a library that had none: both sides land in the stack,
+/// the pair is registered, and everything else in the file is untouched.
+#[test]
+fn samples_writing_layer_pairs_registers_them_without_touching_the_rest() {
+    use altium_designer_mcp::altium::pcblib::{LayerPair, MechanicalLayer};
+
+    let mut lib = PcbLib::open(sample("footprints.PcbLib")).expect("open footprints.PcbLib");
+    assert!(lib.layer_pairs().is_empty(), "fixture starts without pairs");
+    let before: Vec<String> = lib.names();
+
+    lib.set_layer_pairs(vec![
+        LayerPair {
+            name: "Courtyard".to_string(),
+            top_layer: 15,
+            bottom_layer: 16,
+            kind: "CourtyardTop".to_string(),
+        },
+        LayerPair {
+            name: "Assembly".to_string(),
+            top_layer: 13,
+            bottom_layer: 14,
+            kind: "AssemblyTop".to_string(),
+        },
+    ]);
+    lib.set_mechanical_layers(vec![MechanicalLayer {
+        number: 21,
+        name: "Board Outline".to_string(),
+        kind: None,
+        enabled: true,
+    }]);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = dir.path().join("pairs-authoring-test.PcbLib");
+    lib.save(&out).expect("save");
+    let back = PcbLib::open(&out).expect("reopen");
+
+    let pairs: Vec<(String, u8, u8, String)> = back
+        .layer_pairs()
+        .into_iter()
+        .map(|p| (p.name, p.top_layer, p.bottom_layer, p.kind))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("Assembly".to_string(), 13, 14, "AssemblyTop".to_string()),
+            ("Courtyard".to_string(), 15, 16, "CourtyardTop".to_string()),
+        ]
+    );
+
+    let layers = back.mechanical_layers();
+    let layer = |n: u8| layers.iter().find(|l| l.number == n).expect("layer");
+    assert_eq!(layer(15).name, "Top Courtyard");
+    assert_eq!(layer(15).kind.as_deref(), Some("CourtyardTop"));
+    assert!(layer(15).enabled);
+    assert_eq!(layer(16).name, "Bottom Courtyard");
+    assert_eq!(layer(16).kind.as_deref(), Some("CourtyardBottom"));
+    assert_eq!(layer(21).name, "Board Outline");
+    assert_eq!(layer(21).kind, None);
+
+    // The footprints themselves and their order are untouched.
+    let after: Vec<String> = back.names();
+    assert_eq!(before, after);
+
+    let _ = std::fs::remove_file(&out);
+}
+
+/// Declaring one standalone layer must not drop the pairs the library carries:
+/// a library that already has four pairs still has four after a save that only
+/// names Mechanical 21. Every other entry of `/Library/Data` is replayed too, so
+/// the stack that was not asked about is intact.
+#[test]
+fn samples_declaring_a_layer_keeps_the_component_layer_pairs() {
+    use altium_designer_mcp::altium::pcblib::MechanicalLayer;
+
+    let src = sample("manual/layer_kinds.PcbLib");
+    let mut lib = PcbLib::open(&src).expect("open layer_kinds.PcbLib");
+    let before = lib.layer_pairs();
+    assert_eq!(before.len(), 4, "fixture declares four pairs");
+
+    lib.set_mechanical_layers(vec![MechanicalLayer {
+        number: 21,
+        name: "Board Outline".to_string(),
+        kind: None,
+        enabled: true,
+    }]);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = dir.path().join("kept.PcbLib");
+    lib.save(&out).expect("save");
+    let back = PcbLib::open(&out).expect("reopen");
+
+    let after: Vec<(String, u8, u8, String)> = back
+        .layer_pairs()
+        .into_iter()
+        .map(|p| (p.name, p.top_layer, p.bottom_layer, p.kind))
+        .collect();
+    let want: Vec<(String, u8, u8, String)> = before
+        .into_iter()
+        .map(|p| (p.name, p.top_layer, p.bottom_layer, p.kind))
+        .collect();
+    assert_eq!(
+        after, want,
+        "an unnamed pair keeps its layers and Layer Type"
+    );
+}
+
+/// Declaring one pair replaces only that pair: the others keep their layers,
+/// and the layers the replaced pair abandoned lose the Layer Type it gave them
+/// instead of leaving two layers claiming one type.
+#[test]
+fn samples_redeclaring_a_pair_leaves_the_other_pairs_alone() {
+    use altium_designer_mcp::altium::pcblib::LayerPair;
+
+    let src = sample("manual/layer_kinds.PcbLib");
+    let mut lib = PcbLib::open(&src).expect("open layer_kinds.PcbLib");
+    lib.set_layer_pairs(vec![LayerPair {
+        name: "Courtyard".to_string(),
+        top_layer: 11,
+        bottom_layer: 12,
+        kind: "CourtyardTop".to_string(),
+    }]);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = dir.path().join("redeclared.PcbLib");
+    lib.save(&out).expect("save");
+    let back = PcbLib::open(&out).expect("reopen");
+
+    let pairs: Vec<(String, u8, u8)> = back
+        .layer_pairs()
+        .into_iter()
+        .map(|p| (p.name, p.top_layer, p.bottom_layer))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("3D Body".to_string(), 4, 3),
+            ("Component Center".to_string(), 6, 7),
+            ("Courtyard".to_string(), 11, 12),
+            ("Assembly".to_string(), 13, 14),
+        ]
+    );
+
+    let layers = back.mechanical_layers();
+    let layer = |n: u8| layers.iter().find(|l| l.number == n).expect("layer");
+    // The new pair owns its two layers...
+    assert_eq!(layer(11).kind.as_deref(), Some("CourtyardTop"));
+    assert_eq!(layer(12).kind.as_deref(), Some("CourtyardBottom"));
+    // ...and the ones the old pair named no longer claim the type.
+    assert_eq!(layer(15).kind, None);
+    assert_eq!(layer(16).kind, None);
+    // A layer the declaration never mentioned keeps its Type exactly.
+    assert_eq!(layer(13).kind.as_deref(), Some("AssemblyTop"));
+    assert_eq!(layer(14).kind.as_deref(), Some("AssemblyBottom"));
+}
+
+/// A layer a footprint merely *uses* is not a declaration: authoring a
+/// standalone layer must not rename the enabled mechanical layers the library
+/// already has or enable a mechanical layer just because a primitive sits on it.
+#[test]
+fn samples_declaring_a_layer_does_not_rewrite_the_layers_in_use() {
+    use altium_designer_mcp::altium::pcblib::MechanicalLayer;
+
+    let src = sample("footprints.PcbLib");
+    let mut lib = PcbLib::open(&src).expect("open footprints.PcbLib");
+    let before: Vec<(u8, String, Option<String>, bool)> = lib
+        .mechanical_layers()
+        .into_iter()
+        .filter(|l| l.enabled || l.kind.is_some())
+        .map(|l| (l.number, l.name, l.kind, l.enabled))
+        .collect();
+
+    lib.set_mechanical_layers(vec![MechanicalLayer {
+        number: 30,
+        name: "Board Outline".to_string(),
+        kind: None,
+        enabled: true,
+    }]);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = dir.path().join("in-use.PcbLib");
+    lib.save(&out).expect("save");
+    let back = PcbLib::open(&out).expect("reopen");
+
+    let after: Vec<(u8, String, Option<String>, bool)> = back
+        .mechanical_layers()
+        .into_iter()
+        .filter(|l| l.enabled || l.kind.is_some())
+        .map(|l| (l.number, l.name, l.kind, l.enabled))
+        .collect();
+    for layer in &before {
+        assert!(
+            after.contains(layer),
+            "layer {layer:?} was rewritten though nothing declared it"
+        );
+    }
+    let added: Vec<&(u8, String, Option<String>, bool)> = after
+        .iter()
+        .filter(|layer| !before.contains(layer))
+        .collect();
+    assert_eq!(added.len(), 1, "only the declared layer is new: {added:?}");
+    assert_eq!(added[0].0, 30);
+    assert_eq!(added[0].1, "Board Outline");
+}
+
 /// `/Library/ComponentParamsTOC` replays Altium's table while the footprints
 /// still match it, and is rebuilt — in the library's own code page — once one
 /// changes. `manual/i18n4.PcbLib` lists `ČĐŽ_SL_0402` as Windows-1250 bytes
