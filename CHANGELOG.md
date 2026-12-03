@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A STEP model's `x_offset` and `y_offset` place its 3D body (#614).** `write_pcblib` and
+  `update_component` took both offsets of a `step_model` (and of `model_3d`) without a word and
+  wrote the body at the footprint origin; they are now the body's `MODEL.2D.X` and
+  `MODEL.2D.Y`, embedded or referenced, and `read_pcblib` reports them back as the model's
+  offsets. Reported by @Surajkushkt.
+
 ## [1.4.0] - 2026-11-02
 
 A feature release: pin functions. A schematic symbol's pins can now carry Altium's Functions

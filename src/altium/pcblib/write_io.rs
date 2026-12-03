@@ -273,8 +273,9 @@ impl PcbLib {
                 body_color_3d: 8_421_504,
                 body_opacity_3d: 1.0,
                 model_2d_rotation: 0.0,
-                model_2d_x: 0.0,
-                model_2d_y: 0.0,
+                // The model's offset from the footprint origin.
+                model_2d_x: model_3d.x_offset,
+                model_2d_y: model_3d.y_offset,
                 net_index: 0xFFFF,
                 polygon_index: 0xFFFF,
                 component_index: -1,
