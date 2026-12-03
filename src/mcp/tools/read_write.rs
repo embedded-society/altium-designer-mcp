@@ -4482,6 +4482,60 @@ mod tests {
             assert_eq!(body["model"], "3D_Models/elsewhere.step");
         }
 
+        /// A STEP model's x/y offsets place its body (MODEL.2D.X / MODEL.2D.Y),
+        /// embedded or referenced, and read back as the model's offsets (#614).
+        #[test]
+        fn step_model_offsets_place_the_body() {
+            use crate::altium::PcbLib;
+            let dir = test_temp_dir();
+            let server = create_test_server(dir.path());
+            let model = dir.path().join("body.step");
+            std::fs::write(
+                &model,
+                b"ISO-10303-21;
+HEADER;
+ENDSEC;
+END-ISO-10303-21;
+",
+            )
+            .unwrap();
+            for (file, step) in [
+                (
+                    "Embed.PcbLib",
+                    json!({ "filepath": model.to_string_lossy(), "embed": true,
+                            "x_offset": 1.725, "y_offset": -0.5 }),
+                ),
+                (
+                    "External.PcbLib",
+                    json!({ "filepath": "3D_Models/elsewhere.step", "embed": false,
+                            "x_offset": 1.725, "y_offset": -0.5 }),
+                ),
+            ] {
+                let path = dir.path().join(file);
+                let result = server.call_write_pcblib(&json!({
+                    "filepath": path.to_string_lossy(),
+                    "footprints": [{ "name": "FP", "pads": [pad("1")], "step_model": step }],
+                }));
+                assert!(!result.is_error, "{file}: {}", get_result_text(&result));
+                let lib = PcbLib::open(&path).expect("reopen");
+                let fp = lib.get("FP").expect("FP");
+                let body = &fp.component_bodies[0];
+                assert!(
+                    (body.model_2d_x - 1.725).abs() < 1e-6,
+                    "{file}: {}",
+                    body.model_2d_x
+                );
+                assert!(
+                    (body.model_2d_y + 0.5).abs() < 1e-6,
+                    "{file}: {}",
+                    body.model_2d_y
+                );
+                let model_3d = fp.model_3d.as_ref().expect("model_3d");
+                assert!((model_3d.x_offset - 1.725).abs() < 1e-6, "{file}");
+                assert!((model_3d.y_offset + 0.5).abs() < 1e-6, "{file}");
+            }
+        }
+
         #[test]
         fn write_pcblib_gates_model_3d_only_when_it_names_a_real_file() {
             let allowed = test_temp_dir();

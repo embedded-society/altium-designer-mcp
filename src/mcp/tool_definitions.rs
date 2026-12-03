@@ -602,9 +602,9 @@ impl McpServer {
                     "properties": {
                         "filepath": { "type": "string", "description": "Path to .step file (for embedding) or model name (for external reference)" },
                         "embed": { "type": "boolean", "description": "If true (default), embed the STEP file. If false, create external reference only (file doesn't need to exist)" },
-                        "x_offset": { "type": "number" },
-                        "y_offset": { "type": "number" },
-                        "z_offset": { "type": "number" },
+                        "x_offset": { "type": "number", "description": "X offset of the model from the footprint origin in mm (the body's MODEL.2D.X). Default: 0" },
+                        "y_offset": { "type": "number", "description": "Y offset of the model from the footprint origin in mm (the body's MODEL.2D.Y). Default: 0" },
+                        "z_offset": { "type": "number", "description": "Height of the model above the board in mm (the body's MODEL.3D.DZ). Default: 0" },
                         "rotation": { "type": "number", "description": "Z rotation in degrees" }
                     },
                     "required": ["filepath"]
@@ -614,9 +614,9 @@ impl McpServer {
                     "description": "Alternative spelling of the same 3D-model reference, matching read_pcblib's output shape so a read result replays into write_pcblib unchanged. Ignored when 'step_model' is also given; null is accepted and ignored.",
                     "properties": {
                         "filepath": { "type": "string", "description": "Path to a .step file (embedded at save when it exists on disk) or a bare model name (kept as a reference)" },
-                        "x_offset": { "type": "number" },
-                        "y_offset": { "type": "number" },
-                        "z_offset": { "type": "number" },
+                        "x_offset": { "type": "number", "description": "X offset of the model from the footprint origin in mm (the body's MODEL.2D.X). Default: 0" },
+                        "y_offset": { "type": "number", "description": "Y offset of the model from the footprint origin in mm (the body's MODEL.2D.Y). Default: 0" },
+                        "z_offset": { "type": "number", "description": "Height of the model above the board in mm (the body's MODEL.3D.DZ). Default: 0" },
                         "rotation": { "type": "number", "description": "Z rotation in degrees" }
                     }
                 },

@@ -285,8 +285,9 @@ impl PcbLib {
 
                 footprint.model_3d = Some(Model3D {
                     filepath,
-                    x_offset: 0.0, // ComponentBody doesn't store X/Y offsets
-                    y_offset: 0.0,
+                    // The body's MODEL.2D.X / MODEL.2D.Y.
+                    x_offset: body.model_2d_x,
+                    y_offset: body.model_2d_y,
                     z_offset: body.z_offset,
                     rotation: body.rotation_z,
                 });
