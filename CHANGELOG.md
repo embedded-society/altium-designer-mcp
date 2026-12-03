@@ -18,9 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rewritten in `/Library/Data`, the pair's `MECHPAIR` records are placed inside the
   `&Mechanical Layers` set where Altium looks for them, and the pair's `LayerKindMapping`
   entry is written — without it Altium shows the layers as plain `Mechanical N` and leaves
-  them out of the layer-type groups. Primitives on the matching alias layer (`Top Courtyard`,
-  `Top Assembly`, `Top 3D Body`) move onto the declared pair instead of Altium's default
-  M2-M7.
+  them out of the layer-type groups. Primitives the same call authors on the matching alias
+  layer (`Top Courtyard`, `Top Assembly`, `Top 3D Body`) move onto the declared pair instead of
+  Altium's default M2-M7; footprints the library already holds, and footprints passed back from
+  `read_pcblib`, keep the layers they are on.
 - **A declaration touches only what it names.** The rest of the stack survives a save: naming
   one standalone layer keeps every pair the library carries, naming one pair leaves the others
   intact, and a mechanical layer a footprint merely uses is not renamed or enabled. Only the

@@ -99,11 +99,7 @@ impl MechLayerSpec {
     /// guessing here would either enable a flag Altium clears or clear one it
     /// sets.
     fn pair_side(pair: &LayerPair, top: bool) -> Self {
-        let top_kind = if pair.kind.is_empty() {
-            default_mech_layer_kind(&format!("Top {}", pair.name))
-        } else {
-            pair.kind.clone()
-        };
+        let top_kind = pair.kind.clone();
         Self {
             name: Some(if top {
                 format!("Top {}", pair.name)
@@ -169,11 +165,7 @@ pub fn layer_stack(
     }
 
     for mech in declared {
-        let kind = mech
-            .kind
-            .as_deref()
-            .filter(|kind| !kind.is_empty())
-            .map_or_else(|| default_mech_layer_kind(&mech.name), str::to_string);
+        let kind = mech.kind.clone().unwrap_or_default();
         layers.insert(
             mech.number,
             MechLayerSpec {
@@ -332,6 +324,21 @@ pub fn write_stack_into_params(
     }
 }
 
+/// The layers of `stack` that `block` has no `V9_CACHE_LAYER` entry for, so
+/// [`write_stack_into_params`] cannot give them a name, state or Layer Type.
+///
+/// Every library Altium has written since the V9 stack carries all 32
+/// mechanical layers; an older one may carry none.
+#[must_use]
+pub fn layers_without_slot(block: &str, stack: &BTreeMap<u8, MechLayerSpec>) -> Vec<u8> {
+    let slots = v9_slots(block);
+    stack
+        .keys()
+        .copied()
+        .filter(|number| !slots.contains_key(number))
+        .collect()
+}
+
 /// The `MECHPAIR` tokens for `pairs`, each pair in its own slot from 0.
 fn pair_tokens(pairs: &[LayerPair]) -> String {
     use std::fmt::Write;
@@ -378,18 +385,17 @@ fn v9_slots(block: &str) -> BTreeMap<u8, u32> {
     slots
 }
 
-/// Drops every token whose key satisfies `predicate`.
+/// Drops every token whose key satisfies `predicate`, keeping the rest — and
+/// the block's leading `|` — exactly as they were.
 fn strip_tokens(block: &str, predicate: impl Fn(&str) -> bool) -> String {
-    let mut out = String::with_capacity(block.len());
-    for token in block.split('|') {
-        let key = token.split_once('=').map_or(token, |(key, _)| key);
-        if predicate(key) {
-            continue;
-        }
-        out.push('|');
-        out.push_str(token);
-    }
-    out
+    block
+        .split('|')
+        .filter(|token| {
+            let key = token.split_once('=').map_or(*token, |(key, _)| key);
+            token.is_empty() || !predicate(key)
+        })
+        .collect::<Vec<_>>()
+        .join("|")
 }
 
 /// Replaces one key's value, or appends the key when the block lacks it.
@@ -458,7 +464,8 @@ pub fn merge_layer_kind_mapping(
     entries: &[(u32, u8)],
     cleared: &[u32],
 ) -> Vec<u8> {
-    let mut table: Vec<(u32, u8)> = existing.map(decode_layer_kind_mapping).unwrap_or_default();
+    let read: Vec<(u32, u8)> = existing.map(decode_layer_kind_mapping).unwrap_or_default();
+    let mut table = read.clone();
     table.retain(|(id, _)| !cleared.contains(id));
     for &(id, kind) in entries {
         match table.iter_mut().find(|(seen, _)| *seen == id) {
@@ -466,7 +473,13 @@ pub fn merge_layer_kind_mapping(
             None => table.push((id, kind)),
         }
     }
-    encode_layer_kind_mapping(&table)
+    // Altium's own signature is not a function of the entries alone — libraries
+    // with identical tables carry different ones — so a table the declaration
+    // leaves as it was keeps the bytes Altium wrote, signature included.
+    match existing {
+        Some(bytes) if table == read => bytes.to_vec(),
+        _ => encode_layer_kind_mapping(&table),
+    }
 }
 
 /// The `(layer id, numeric kind)` entries of a `LayerKindMapping` stream.
@@ -476,26 +489,28 @@ fn decode_layer_kind_mapping(bytes: &[u8]) -> Vec<(u32, u8)> {
         .and_then(|b| b.try_into().ok())
         .map(u32::from_le_bytes)
         .map_or(0, |len| len as usize);
-    let count_at = 4 + text_len + 4;
+    let Some(count_at) = text_len.checked_add(8) else {
+        return Vec::new();
+    };
     let Some(count) = bytes
-        .get(count_at..count_at + 4)
+        .get(count_at..)
+        .and_then(|rest| rest.get(..4))
         .and_then(|b| b.try_into().ok())
         .map(u32::from_le_bytes)
     else {
         return Vec::new();
     };
-    let mut entries = Vec::with_capacity(count as usize);
-    let mut at = count_at + 4;
-    for _ in 0..count {
-        let Some(entry) = bytes.get(at..at + 8) else {
-            break;
-        };
-        let id = u32::from_le_bytes(entry[..4].try_into().expect("4 bytes"));
-        let kind = u32::from_le_bytes(entry[4..].try_into().expect("4 bytes"));
-        entries.push((id, u8::try_from(kind).unwrap_or(0)));
-        at += 8;
-    }
-    entries
+    // The count is the file's word; the entries are what the stream holds.
+    // A count past the bytes that follow stops where they do.
+    bytes[count_at + 4..]
+        .chunks_exact(8)
+        .take(count as usize)
+        .map(|entry| {
+            let id = u32::from_le_bytes(entry[..4].try_into().expect("4 bytes"));
+            let kind = u32::from_le_bytes(entry[4..].try_into().expect("4 bytes"));
+            (id, u8::try_from(kind).unwrap_or(0))
+        })
+        .collect()
 }
 
 /// The alias resolutions for `pairs`: `(top alias, bottom alias, top, bottom)`
@@ -519,24 +534,30 @@ pub fn resolve_layer(layer: Layer, resolutions: &[(Layer, Layer, u8, u8)]) -> La
 /// `{Type}Top`/`{Type}Bottom` form Altium uses. A layer the caller named
 /// themselves gets none — only a name that spells out a side says which side
 /// it is, and inventing a kind for `Board Outline` would put it in a Layer Type
-/// group Altium never gave it.
+/// group Altium never gave it, as would `NotesTop` for `Top Notes`, which is no
+/// Layer Type at all. The token is spelled the way Altium spells it
+/// (`Top courtyard` → `CourtyardTop`).
+///
+/// This is the caller-facing default for a declaration that names no kind;
+/// [`layer_stack`] itself writes a declared kind exactly as given.
 pub fn default_mech_layer_kind(name: &str) -> String {
-    let derived = name
-        .strip_prefix("Top ")
-        .map(|rest| format!("{}Top", rest.replace(' ', "")))
-        .or_else(|| {
-            name.strip_prefix("Bottom ")
-                .map(|rest| format!("{}Bottom", rest.replace(' ', "")))
-        })
-        .unwrap_or_default();
+    let (rest, bottom) = match (name.strip_prefix("Top "), name.strip_prefix("Bottom ")) {
+        (Some(rest), _) => (rest, false),
+        (None, Some(rest)) => (rest, true),
+        (None, None) => return String::new(),
+    };
     // A name can look like a Layer Type without the layer actually carrying one:
     // `Top Component Terminal` is a real Layer Type, but Altium writes no
     // `MECHKIND` for it and no `LayerKindMapping` entry, so deriving the token
     // would invent a declaration Altium never made.
-    if kind_has_mechkind(&derived) {
-        derived
-    } else {
-        String::new()
+    match LayerKind::parse(rest) {
+        Some(kind) if kind_has_mechkind(kind.mechkind_top()) => if bottom {
+            kind.mechkind_bottom()
+        } else {
+            kind.mechkind_top()
+        }
+        .to_string(),
+        _ => String::new(),
     }
 }
 
@@ -848,5 +869,122 @@ LAYERSET5FLIPBOARD=FALSE|RECORD=Board|BIGVISIBLEGRIDSIZE=0.000";
                 pair("courtyard", 11, 12, "CourtyardTop"),
             ]
         );
+    }
+
+    /// Altium's block starts with `|`; replacing the pairs must not add an
+    /// empty token in front of it.
+    #[test]
+    fn replacing_the_pairs_keeps_the_leading_separator_single() {
+        let block = "|A=1|MECHPAIR0L1=MECHANICAL1|MECHPAIR0L2=MECHANICAL2\
+                     |LAYERSET5FLIPBOARD=x|B=2";
+        let out = write_stack_into_params(
+            block,
+            &BTreeMap::new(),
+            &[pair("New", 3, 4, "")],
+            &[pair("Old", 1, 2, "")],
+        );
+        assert_eq!(
+            out,
+            "|A=1|LAYERSET5FLIPBOARD=x|MECHPAIR0L1=MECHANICAL3|MECHPAIR0L2=MECHANICAL4|B=2"
+        );
+    }
+
+    /// The entry count is the file's word, not a promise: a count far past
+    /// the stream yields only the entries the stream holds.
+    #[test]
+    fn a_layer_kind_count_past_the_stream_reads_only_what_is_there() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 8]);
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // signature
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes()); // count
+        bytes.extend_from_slice(&0x0102_000Fu32.to_le_bytes());
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&[0xAA; 5]); // a torn entry
+        assert_eq!(decode_layer_kind_mapping(&bytes), vec![(0x0102_000F, 3)]);
+
+        let mut huge_text = u32::MAX.to_le_bytes().to_vec();
+        huge_text.extend_from_slice(&[0; 12]);
+        assert!(decode_layer_kind_mapping(&huge_text).is_empty());
+    }
+
+    /// A declaration's kind is written as given: `None` is a plain layer even
+    /// when its name spells out a Layer Type, so a stack read and declared
+    /// back is the stack that was read.
+    #[test]
+    fn a_declared_kind_is_taken_literally() {
+        let declared = [MechanicalLayer {
+            number: 2,
+            name: "Top Component Center".to_string(),
+            kind: None,
+            enabled: false,
+        }];
+        let stack = layer_stack(&declared, &[pair("Courtyard", 15, 16, "")], &[]);
+        assert_eq!(stack[&2].kind, KindSpec::Clear);
+        assert_eq!(stack[&15].kind, KindSpec::Clear);
+        assert_eq!(stack[&16].kind, KindSpec::Clear);
+
+        assert_eq!(default_mech_layer_kind("Top courtyard"), "CourtyardTop");
+        assert_eq!(default_mech_layer_kind("Bottom 3D Body"), "3DBodyBottom");
+        assert_eq!(default_mech_layer_kind("Top Notes"), "");
+        assert_eq!(default_mech_layer_kind("Top Component Terminal"), "");
+        assert_eq!(default_mech_layer_kind("Board Outline"), "");
+    }
+
+    /// Re-declaring the Layer Types a table already holds keeps Altium's bytes,
+    /// signature included: Altium's signature is not ours to recompute.
+    #[test]
+    fn an_unchanged_layer_kind_table_keeps_its_bytes() {
+        let mut altium = encode_layer_kind_mapping(&[(0x3a, 1), (0x3b, 2)]);
+        altium[12..16].copy_from_slice(&0xA903_7FFBu32.to_le_bytes());
+        let merged = merge_layer_kind_mapping(Some(&altium), &[(0x3b, 2)], &[]);
+        assert_eq!(merged, altium);
+
+        let changed = merge_layer_kind_mapping(Some(&altium), &[(0x3b, 3)], &[]);
+        assert_eq!(
+            decode_layer_kind_mapping(&changed),
+            vec![(0x3a, 1), (0x3b, 3)]
+        );
+    }
+
+    /// A layer the table has no `V9_CACHE_LAYER` entry for is named, not
+    /// silently skipped.
+    #[test]
+    fn a_declared_layer_without_a_table_entry_is_reported() {
+        let block = "|V9_CACHE_LAYER0_LAYERID=16908303|V9_CACHE_LAYER0_NAME=Mechanical 15";
+        let stack = layer_stack(&[], &[pair("Courtyard", 15, 16, "CourtyardTop")], &[]);
+        assert_eq!(layers_without_slot(block, &stack), vec![16]);
+    }
+
+    /// A declared name is written in the library's own code page, the one
+    /// `mechanical_layers()` reads it back through, not forced to
+    /// Windows-1252 (where `ł` would be a `?`).
+    #[test]
+    fn a_declared_name_is_written_in_the_library_code_page() {
+        use crate::altium::pcblib::{Footprint, MechanicalLayer, PcbLib};
+
+        let mut lib = PcbLib::new();
+        lib.add(Footprint::new("FP"));
+        lib.metadata.ansi_code_page = Some(1250);
+        lib.set_mechanical_layers(vec![MechanicalLayer {
+            number: 21,
+            name: "Z\u{142}\u{105}cze".to_string(),
+            kind: None,
+            enabled: true,
+        }]);
+        let mut buffer = std::io::Cursor::new(Vec::new());
+        lib.write(&mut buffer).expect("write");
+        buffer.set_position(0);
+        let mut back = PcbLib::read(buffer).expect("read");
+
+        let block = back.metadata.library_params.clone().expect("library data");
+        assert!(
+            block.windows(7).any(|w| w == b"=Z\xB3\xB9cze"),
+            "the name's cp1250 bytes"
+        );
+        back.metadata.ansi_code_page = Some(1250);
+        let layers = back.mechanical_layers();
+        let layer = layers.iter().find(|l| l.number == 21).expect("M21");
+        assert_eq!(layer.name, "Z\u{142}\u{105}cze");
     }
 }

@@ -487,6 +487,17 @@ impl McpServer {
         // height that was written and whether one was auto-created.
         let mut bodies_echo: Vec<Value> = Vec::new();
 
+        // A declared layer stack rides with the library it is saved into. It is
+        // read before the footprints, whose authored alias layers it redirects.
+        let layer_pairs = match parse_layer_pairs(arguments.get("layer_pairs")) {
+            Ok(pairs) => pairs,
+            Err(e) => return ToolCallResult::error(e),
+        };
+        let mechanical_layers = match parse_mechanical_layers(arguments.get("mechanical_layers")) {
+            Ok(layers) => layers,
+            Err(e) => return ToolCallResult::error(e),
+        };
+
         let keys = allowed_keys::PcbLibKeys::new();
         for fp_json in footprints_json {
             let mut footprint = match self.parse_footprint_json(
@@ -631,6 +642,12 @@ impl McpServer {
             } else {
                 false
             };
+            // A primitive authored on an alias layer (`Top Courtyard`) belongs on
+            // the layer this call's pair of that name declares. A read echo is
+            // already on the layers it means, so it keeps them.
+            if !is_read_echo {
+                crate::altium::PcbLib::redirect_pair_aliases(&mut footprint, &layer_pairs);
+            }
             bodies_echo.push(body_3d_summary(&footprint, assumed_height));
 
             silk_warnings.extend(silk_over_pad_warnings(&footprint));
@@ -639,20 +656,25 @@ impl McpServer {
             library.add(footprint);
         }
 
-        // A declared layer stack rides with the library it is saved into.
-        let layer_pairs = match parse_layer_pairs(arguments.get("layer_pairs")) {
-            Ok(pairs) => pairs,
-            Err(e) => return ToolCallResult::error(e),
-        };
-        let mechanical_layers = match parse_mechanical_layers(arguments.get("mechanical_layers")) {
-            Ok(layers) => layers,
-            Err(e) => return ToolCallResult::error(e),
-        };
         if !layer_pairs.is_empty() {
             library.set_layer_pairs(layer_pairs);
         }
         if !mechanical_layers.is_empty() {
             library.set_mechanical_layers(mechanical_layers);
+        }
+        // A library older than Altium's V9 layer stack has no table entry to
+        // carry a declared layer's name; say so rather than report it written.
+        for layer in library.mechanical_layers_without_slot() {
+            silk_warnings.push(json!({
+                "type": "layer_not_in_stack",
+                "layer": layer,
+                "message": format!(
+                    "Mechanical {layer} has no entry in this library's layer table (a library \
+                     saved before Altium's V9 layer stack), so its name, state and Layer Type \
+                     were not written there; open and save the library in Altium to add the \
+                     table, then declare the layer again"
+                ),
+            }));
         }
 
         // Create backup before destructive operation (if file exists)
@@ -3484,6 +3506,51 @@ mod tests {
                     .map(|l| l.name.as_str()),
                 Some("Board Outline")
             );
+        }
+
+        /// Declaring a pair redirects only what the call authors: a footprint
+        /// already in the library, and one passed back from a read, stay on the
+        /// layers they are on.
+        #[test]
+        fn write_pcblib_pairs_leave_existing_and_echoed_footprints_in_place() {
+            use crate::altium::pcblib::{Layer, PcbLib};
+
+            let dir = test_temp_dir();
+            let server = create_test_server(dir.path());
+            let path = dir.path().join("Kept.PcbLib");
+            let footprint = |name: &str| {
+                json!({
+                    "name": name,
+                    "pads": [{ "designator": "1", "x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0 }],
+                    "regions": [{
+                        "layer": "Top Courtyard",
+                        "vertices": [
+                            { "x": -1.0, "y": -1.0 }, { "x": 1.0, "y": -1.0 }, { "x": 1.0, "y": 1.0 }
+                        ]
+                    }],
+                })
+            };
+            let r = server.call_write_pcblib(&json!({
+                "filepath": path.to_string_lossy(),
+                "footprints": [footprint("OLD")],
+            }));
+            assert!(!r.is_error, "{}", get_result_text(&r));
+
+            let mut echo = footprint("ECHO");
+            echo["primitive_order"] = json!(["Pad", "Region"]);
+            let r = server.call_write_pcblib(&json!({
+                "filepath": path.to_string_lossy(),
+                "append": true,
+                "layer_pairs": [{ "name": "Courtyard", "top_layer": 15, "bottom_layer": 16 }],
+                "footprints": [footprint("NEW"), echo],
+            }));
+            assert!(!r.is_error, "{}", get_result_text(&r));
+
+            let lib = PcbLib::open(&path).expect("reopen");
+            let layer = |name: &str| lib.get(name).expect(name).regions[0].layer;
+            assert_eq!(layer("NEW"), Layer::Mechanical15);
+            assert_eq!(layer("OLD"), Layer::TopCourtyard);
+            assert_eq!(layer("ECHO"), Layer::TopCourtyard);
         }
 
         /// `write_pcblib` in append mode reports the stack the file actually

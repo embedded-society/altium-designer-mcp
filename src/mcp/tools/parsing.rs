@@ -3828,19 +3828,21 @@ fn parse_mech_number(json: &Value, field: &str) -> Option<u8> {
 ///
 /// A friendly name (`Courtyard`, `Assembly`) becomes the `{Type}Top` form; a
 /// raw `MECHKIND` string is kept as given, on the side it names; `N/A` and an
-/// empty value mean no Layer Type. `None` from `input` falls back to the name.
-fn layer_kind_token(input: Option<&str>, name: &str, context: &str) -> Result<String, String> {
+/// empty value mean no Layer Type. With no `input`, the Layer Type is the
+/// one `side_name` (the layer's display name, `Top Courtyard`) spells out, if
+/// any.
+fn layer_kind_token(input: Option<&str>, side_name: &str, context: &str) -> Result<String, String> {
     use crate::altium::pcblib::{parse_mechkind_parts, LayerKind};
 
-    let Some(raw) = input.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(default_kind_from_name(name));
+    let Some(raw) = input else {
+        return Ok(crate::altium::pcblib::layer_stack::default_mech_layer_kind(
+            side_name,
+        ));
     };
+    let raw = raw.trim();
     match LayerKind::parse(raw) {
         Some(LayerKind::NoKind) => Ok(String::new()),
         Some(kind) => {
-            if kind == LayerKind::NoKind {
-                return Ok(String::new());
-            }
             let bottom = parse_mechkind_parts(raw).is_some_and(|(_, bottom)| bottom);
             Ok(if bottom {
                 kind.mechkind_bottom()
@@ -3858,27 +3860,22 @@ fn layer_kind_token(input: Option<&str>, name: &str, context: &str) -> Result<St
     }
 }
 
-/// The Layer Type a bare pair name implies: `Courtyard` → `CourtyardTop`,
-/// `3D Body` → `3DBodyTop`; `None` when the name is not a Layer Type.
-fn implied_pair_kind(name: &str) -> Option<String> {
-    use crate::altium::pcblib::LayerKind;
-
-    let raw = name.replace(' ', "");
-    LayerKind::parse(&raw)
-        .filter(|kind| *kind != LayerKind::NoKind)
-        .map(|kind| kind.mechkind_top().to_string())
-}
-
-/// The Layer Type a side-prefixed display name implies: `Top Courtyard` → `CourtyardTop`,
-/// `Bottom Courtyard` → `CourtyardBottom`, anything else → none.
-fn default_kind_from_name(name: &str) -> String {
-    name.strip_prefix("Top ")
-        .map(|rest| format!("{}Top", rest.replace(' ', "")))
-        .or_else(|| {
-            name.strip_prefix("Bottom ")
-                .map(|rest| format!("{}Bottom", rest.replace(' ', "")))
-        })
-        .unwrap_or_default()
+/// A pair's or mechanical layer's display name, trimmed.
+///
+/// The name lands in `/Library/Data` between the `|` separators of its record,
+/// so a `|` would end the name early and turn the rest into a key of its own.
+fn stack_name(name: &str, context: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(format!("{context}: 'name' cannot be empty"));
+    }
+    if name.contains('|') {
+        return Err(format!(
+            "{context}: 'name' '{name}' contains '|', the separator of Altium's record \
+             format, which cannot hold it"
+        ));
+    }
+    Ok(name.to_string())
 }
 
 /// The Component Layer Pairs a `write_pcblib` call declares.
@@ -3898,10 +3895,7 @@ pub fn parse_layer_pairs(
         let Some(name) = entry.get("name").and_then(Value::as_str) else {
             return Err(format!("{context}: missing required field 'name'"));
         };
-        let name = name.trim().to_string();
-        if name.is_empty() {
-            return Err(format!("{context}: 'name' cannot be empty"));
-        }
+        let name = stack_name(name, &context)?;
         let Some(top_layer) = parse_mech_number(entry, "top_layer") else {
             return Err(format!(
                 "{context}: 'top_layer' must be a mechanical layer number 1-32"
@@ -3917,12 +3911,13 @@ pub fn parse_layer_pairs(
                 "{context}: 'top_layer' and 'bottom_layer' must differ"
             ));
         }
-        let kind = layer_kind_token(entry.get("kind").and_then(Value::as_str), &name, &context)?;
-        let kind = if kind.is_empty() {
-            implied_pair_kind(&name).unwrap_or_default()
-        } else {
-            kind
-        };
+        // A pair's Layer Type is its top side's, so `Courtyard` implies
+        // `CourtyardTop` the way a layer named `Top Courtyard` does.
+        let kind = layer_kind_token(
+            entry.get("kind").and_then(Value::as_str),
+            &format!("Top {name}"),
+            &context,
+        )?;
         // Two pairs on one mechanical layer would leave Altium showing whichever
         // it read last; a pair named twice is the same mistake spelled differently.
         if let Some(earlier) = out.iter().position(|seen: &LayerPair| {
@@ -3973,10 +3968,7 @@ pub fn parse_mechanical_layers(
         let Some(name) = entry.get("name").and_then(Value::as_str) else {
             return Err(format!("{context}: missing required field 'name'"));
         };
-        let name = name.trim().to_string();
-        if name.is_empty() {
-            return Err(format!("{context}: 'name' cannot be empty"));
-        }
+        let name = stack_name(name, &context)?;
         let Some(number) = parse_mech_number(entry, "layer_number") else {
             return Err(format!(
                 "{context}: 'layer_number' must be a mechanical layer number 1-32"
@@ -6074,6 +6066,46 @@ mod tests {
 
     /// A misspelled key is a typo to refuse, not to ignore: `bottom_layers`
     /// would otherwise silently write a pair on the wrong layers.
+    /// `N/A` means no Layer Type even where the name implies one, and a name
+    /// that only looks side-prefixed (`Top Notes`) implies none.
+    #[test]
+    fn an_explicit_no_kind_wins_over_the_name() {
+        let layers = super::parse_mechanical_layers(Some(&json!([
+            { "name": "Top Courtyard", "layer_number": 15, "kind": "N/A" },
+            { "name": "Top Notes", "layer_number": 16 },
+            { "name": "Bottom courtyard", "layer_number": 17 },
+        ])))
+        .expect("valid layers");
+        assert_eq!(layers[0].kind, None);
+        assert_eq!(layers[1].kind, None);
+        assert_eq!(layers[2].kind.as_deref(), Some("CourtyardBottom"));
+
+        let pairs = super::parse_layer_pairs(Some(&json!([
+            { "name": "Courtyard", "top_layer": 15, "bottom_layer": 16, "kind": "N/A" },
+        ])))
+        .expect("valid pair");
+        assert_eq!(pairs[0].kind, "");
+    }
+
+    /// A `|` in a name would end it in `/Library/Data` and start a key of its
+    /// own, so it is refused rather than written.
+    #[test]
+    fn stack_names_refuse_a_pipe() {
+        let err = super::parse_layer_pairs(Some(&json!([{
+            "name": "Courtyard|INJECTED=1", "top_layer": 15, "bottom_layer": 16,
+        }])))
+        .unwrap_err();
+        assert!(err.starts_with("layer_pairs[0]:"), "{err}");
+        assert!(err.contains("contains '|'"), "{err}");
+
+        let err = super::parse_mechanical_layers(Some(&json!([{
+            "name": "Board|Outline", "layer_number": 21,
+        }])))
+        .unwrap_err();
+        assert!(err.starts_with("mechanical_layers[0]:"), "{err}");
+        assert!(err.contains("contains '|'"), "{err}");
+    }
+
     #[test]
     fn parse_layer_pairs_refuses_an_unknown_key() {
         let err = super::parse_layer_pairs(Some(&json!([{

@@ -1013,9 +1013,9 @@ impl PcbLib {
     ///
     /// A pair writes both sides' layers (named `Top <pair>` / `Bottom <pair>`
     /// and enabled) plus its `LayerKindMapping` entries, so Altium shows it as
-    /// a Layer Type rather than a plain `Mechanical N`. Primitives on an alias
-    /// layer (`Top Courtyard`, …) are redirected onto the pair before writing.
-    /// A pair already carried under the same name, or on either of the same
+    /// a Layer Type rather than a plain `Mechanical N`. The footprints' layers
+    /// are left as they are; [`Self::redirect_pair_aliases`] moves a footprint
+    /// being authored onto the pairs. A pair already carried under the same name, or on either of the same
     /// layers, is replaced; every other carried pair survives untouched.
     pub fn set_layer_pairs(&mut self, pairs: Vec<LayerPair>) {
         self.layer_pairs = pairs;
@@ -1041,6 +1041,26 @@ impl PcbLib {
         )
     }
 
+    /// The declared mechanical layers (pair sides included) that the library's
+    /// layer table has no entry for, so a save cannot write their name, state
+    /// or Layer Type there. Empty for a library built in memory, whose template
+    /// table carries every mechanical layer.
+    #[must_use]
+    pub fn mechanical_layers_without_slot(&self) -> Vec<u8> {
+        let Some(block) = self.metadata.library_params.as_deref() else {
+            return Vec::new();
+        };
+        if self.mechanical_layers.is_empty() && self.layer_pairs.is_empty() {
+            return Vec::new();
+        }
+        let stack = layer_stack::layer_stack(
+            &self.mechanical_layers,
+            &self.layer_pairs,
+            &self.existing_layer_pairs,
+        );
+        layer_stack::layers_without_slot(&crate::altium::decode_windows1252(block), &stack)
+    }
+
     /// The mechanical layers this library will declare on save when set
     /// explicitly.
     #[must_use]
@@ -1048,19 +1068,21 @@ impl PcbLib {
         &self.mechanical_layers
     }
 
-    /// A copy of `footprint` with every primitive on an alias layer moved to
-    /// the declared pair's layer; a footprint with no resolutions is returned
-    /// as its own `Cow::Borrowed`, so an untouched library writes exactly what
-    /// it read.
-    fn resolve_footprint_layers<'a>(
-        footprint: &'a Footprint,
-        resolutions: &[(Layer, Layer, u8, u8)],
-    ) -> std::borrow::Cow<'a, Footprint> {
+    /// Moves every primitive of `footprint` that sits on the alias layer of one
+    /// of `pairs` (`Top Courtyard`, `Bottom Assembly`, …) onto that pair's own
+    /// layer, so a courtyard authored for a library whose Courtyard pair is
+    /// M15/M16 lands there instead of on Mechanical 4.
+    ///
+    /// This is for primitives being authored. A footprint read from a file is
+    /// already on the layers it means — the alias names are this crate's
+    /// fixed names for Mechanical 2–7 — so it is never passed through here.
+    pub fn redirect_pair_aliases(footprint: &mut Footprint, pairs: &[LayerPair]) {
+        let resolutions = layer_stack::pair_alias_resolutions(pairs);
         if resolutions.is_empty() {
-            return std::borrow::Cow::Borrowed(footprint);
+            return;
         }
-        let resolve = |layer: Layer| layer_stack::resolve_layer(layer, resolutions);
-        let mut fp = footprint.clone();
+        let resolve = |layer: Layer| layer_stack::resolve_layer(layer, &resolutions);
+        let fp = footprint;
         for pad in &mut fp.pads {
             pad.layer = resolve(pad.layer);
         }
@@ -1082,7 +1104,6 @@ impl PcbLib {
         for body in &mut fp.component_bodies {
             body.layer = resolve(body.layer);
         }
-        std::borrow::Cow::Owned(fp)
     }
 
     /// Opens a `PcbLib` from a file path.

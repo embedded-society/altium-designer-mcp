@@ -47,6 +47,28 @@ impl PcbLib {
                     message,
                 })?;
         }
+        // A declared layer or pair name lands between the separators of
+        // `/Library/Data`, where a `|` would start a key of its own.
+        let stack_names = self
+            .layer_pairs
+            .iter()
+            .map(|pair| pair.name.as_str())
+            .chain(
+                self.mechanical_layers
+                    .iter()
+                    .map(|layer| layer.name.as_str()),
+            );
+        for name in stack_names {
+            if name.contains('|') {
+                return Err(AltiumError::InvalidParameter {
+                    name: "name".to_string(),
+                    message: format!(
+                        "layer name '{name}' contains '|', the separator of Altium's \
+                         record format, which cannot hold it"
+                    ),
+                });
+            }
+        }
 
         // Convert model_3d references to ComponentBody + EmbeddedModel before writing
         self.prepare_3d_models_for_writing()?;
@@ -136,13 +158,9 @@ impl PcbLib {
         // Write embedded 3D models if present (under /Library/Models/)
         self.write_models(&mut cfb)?;
 
-        // Write each footprint using its OLE-safe name. A layer a declared pair
-        // owns replaces the alias the primitive was authored on, so courtyard
-        // primitives land on the pair's layer instead of Altium's default M4.
-        let resolutions = super::layer_stack::pair_alias_resolutions(&self.layer_pairs);
+        // Write each footprint using its OLE-safe name
         for (footprint, ole_name) in self.footprints.iter().zip(ole_names.iter()) {
-            let resolved = Self::resolve_footprint_layers(footprint, &resolutions);
-            Self::write_footprint(&mut cfb, resolved.as_ref(), ole_name)?;
+            Self::write_footprint(&mut cfb, footprint, ole_name)?;
         }
 
         // Write the root FileVersionInfo metadata storage: as read, else
@@ -719,11 +737,18 @@ impl PcbLib {
         if self.mechanical_layers.is_empty() && self.layer_pairs.is_empty() {
             return stored;
         }
-        let stack = super::layer_stack::layer_stack(
+        let mut stack = super::layer_stack::layer_stack(
             &self.mechanical_layers,
             &self.layer_pairs,
             &self.existing_layer_pairs,
         );
+        // The block is edited as wire text (one char per byte), so a declared
+        // name goes in as its bytes in the library's code page — the page
+        // `mechanical_layers()` reads it back through.
+        let encoding = self.ansi_encoding();
+        for name in stack.values_mut().filter_map(|spec| spec.name.as_mut()) {
+            *name = crate::altium::to_ansi_wire_text(name, encoding);
+        }
         let text = crate::altium::decode_windows1252(&stored);
         let rewritten = super::layer_stack::write_stack_into_params(
             &text,
@@ -839,7 +864,6 @@ impl PcbLib {
     /// - `/{ole_name}/PrimitiveGuids/Data` - GUIDs for each primitive
     /// - `/{ole_name}/UniqueIDPrimitiveInformation/Header` - UID record count (if applicable)
     /// - `/{ole_name}/UniqueIDPrimitiveInformation/Data` - UID data (if applicable)
-    #[allow(clippy::unused_self)] // Method for consistency with other write methods
     fn write_footprint<F: std::io::Read + std::io::Write + std::io::Seek>(
         cfb: &mut cfb::CompoundFile<F>,
         footprint: &Footprint,
