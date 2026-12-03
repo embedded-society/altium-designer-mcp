@@ -5,13 +5,15 @@
 
 use serde_json::Value;
 
+/// The committed template, embedded at compile time so the test reads nothing
+/// at run time.
+const MANIFEST: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/.github/release-assets/mcpb-manifest.json"
+));
+
 fn manifest() -> Value {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/.github/release-assets/mcpb-manifest.json"
-    );
-    let text = std::fs::read_to_string(path).expect("read mcpb-manifest.json");
-    serde_json::from_str(&text).expect("mcpb-manifest.json is valid JSON")
+    serde_json::from_str(MANIFEST).expect("mcpb-manifest.json is valid JSON")
 }
 
 /// The template mirrors Cargo.toml: same name, description, licence and
