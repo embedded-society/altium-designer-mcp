@@ -291,9 +291,13 @@ mod tests {
     fn shipped_example_config_parses_and_validates() {
         // Guards config/example-config.json against drift from the Config schema
         // (deny_unknown_fields would otherwise let the docs and code diverge).
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/config/example-config.json");
-        let text = std::fs::read_to_string(path).expect("read example config");
-        let config: Config = serde_json::from_str(&text).expect("parse example config");
+        // Embedded at compile time: the test checks the committed file, so it
+        // reads nothing at run time.
+        let text = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/config/example-config.json"
+        ));
+        let config: Config = serde_json::from_str(text).expect("parse example config");
         config.validate().expect("validate example config");
     }
 }
