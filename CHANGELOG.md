@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-06
+
+Footprints can now follow a library's own mechanical layer conventions. The new
+`get_layer_pairs` tool reads the layer stack, and `write_pcblib` can declare the top and
+bottom layers for assembly, courtyard and 3D body primitives. Thanks to @GorelkinAE
+for contributing layer-pair support in #616.
+
 ### Added
 
 - **Component layer pairs can be authored.** A `.PcbLib`'s layer stack records which two
@@ -30,8 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so a library Altium wrote still comes back byte for byte.
 - **`get_layer_pairs`.** Reads a library's pairs and mechanical layers as the library
   declares them, rather than under this crate's fixed names, so a layer's conventions can be
-  seen before a footprint is written into it. `write_pcblib`'s result reports the same: the
-  stack the file ends up with, including in append mode the pairs it did not touch.
+  seen before a footprint is written into it. `write_pcblib` returns all resulting pairs,
+  including existing pairs preserved on append. Its `mechanical_layers` list contains the
+  standalone layers declared in that call.
 - **Layer Types beyond the pairs.** `Board`, `Fab Notes`, `Assembly Notes`, `V-Cut`,
   `Route Tool Path`, `Sheet`, legacy `Dimensions` and `Component Terminal` can be declared on
   a standalone mechanical layer, each with the numeric kind Altium stores for it. `Component
