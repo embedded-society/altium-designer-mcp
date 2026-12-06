@@ -524,8 +524,9 @@ Windows-1252.
 
 When a footprint name is recorded in both ANSI and Unicode, the server can use the pair
 to detect the library's code page. It uses that encoding to read the names and preserve
-their original bytes on save. If the names supply no evidence, it uses the configured or
-system code page.
+their original bytes on save. If the names supply no evidence, it uses `ansi_code_page`
+when configured. The default is the system code page on Windows and Windows-1252 on Linux
+and macOS.
 
 Two cases are worth knowing:
 
