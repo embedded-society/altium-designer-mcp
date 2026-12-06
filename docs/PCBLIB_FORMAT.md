@@ -148,9 +148,9 @@ names are ANSI forms: the machine's code page, `?` for a unit it cannot hold
 Beyond those, the block is the library's whole board configuration: `LAYER_V8_{n}NAME`,
 `…MECHKIND` and `…MECHENABLED` per mechanical layer, `V9_CACHE_LAYER{n}_*` and
 `V9_STACK_LAYER{n}_*` for the stack, `LAYERSET{n}LAYERS` for the layer sets, plus the view
-state. Almost none of it is modelled, and the names in it are a designer's choice
-(`Mechanical 15 = Assembly Top`), so a library read from disk has its block replayed
-byte-for-byte on write — only `FILENAME`, `DATE` and `TIME` are rewritten. A library built
+state. The names belong to the library designer (`Mechanical 15 = Assembly Top`).
+When saving a library read from disk, the writer reuses the saved block, updates `FILENAME`,
+`DATE` and `TIME`, and applies any explicit layer declarations described below. A library built
 in memory has no block to replay and gets a template stack captured from a real
 Altium-authored library; a synthesised one is rejected with "Catastrophic failure whilst
 loading section Library".
@@ -166,9 +166,8 @@ mislead: there Mechanical 2 is still called `Top Component Center` but is disabl
 no kind. `read_pcblib` reports the enabled layers and any with a kind as
 `mechanical_layers`, and the pairs as `pairs` on `get_layer_pairs`. The legacy
 `LAYER{id}MECHKIND` / `LAYER_V8_{n}MECHKIND` keys and the binary
-`/Library/LayerKindMapping` stream (a count, then legacy layer number and numeric kind code
-pairs) carry the same table; the binary stream is decoded for the pairs and replayed
-otherwise.
+`/Library/LayerKindMapping/Data` stream also record Layer Types. The reader gets the top and
+bottom layer numbers from `MECHPAIR{n}L1/L2` and their names and kinds from the V9 cache.
 
 **Authoring a stack.** `write_pcblib`'s `mechanical_layers` / `layer_pairs` rewrite only
 the entries they name — a layer's `NAME`, `MECHENABLED` and `MECHKIND`, the pair's
@@ -181,10 +180,11 @@ the `&Mechanical Layers` set record, between `LAYERSET5FLIPBOARD` and the next `
 elsewhere the library loads with the layers as plain `Mechanical N`. The
 `LayerKindMapping` entry matters as much: without it Altium falls back to the default names
 and leaves the pair out of the layer-type groups. Its `LAYERID` is `56 + NN` for mechanical
-1-16 and `0x0400_0000 + NN` above, and the stream's signature is a `MurmurHash2`-32
-(seed `0xDEADBEEF`) over the packed entries **in the order Altium stores them**. That order
-is a hash order, not sorted by id: re-sorting an otherwise correct table changes the
-signature, so a rewrite keeps the order it read. `Component Terminal` is the one Layer Type
+1–16 and `0x0400_0000 + NN` above. Altium-authored files can have identical entries with
+different signatures. An unchanged table keeps its original bytes, including the signature.
+When a table changes, the writer keeps surviving entries in their original order, appends new
+ones and computes a MurmurHash2-32 signature (seed `0xDEADBEEF`) over the packed entries.
+`Component Terminal` is the one Layer Type
 Altium shows without a `MECHKIND` token or a table entry — its layer name carries it.
 
 ## Per-Component Streams

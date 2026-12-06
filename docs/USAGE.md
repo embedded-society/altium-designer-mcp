@@ -92,8 +92,8 @@ In ./Passives.PcbLib, widen pad 1 of RESC1608X55N to 1.0 mm and move every
 Top Overlay track of that footprint to Mechanical 13.
 ```
 
-The assistant will use `update_pad`, `update_primitive` or `batch_update` rather than
-rewriting the footprint; the rest of the library is left byte for byte as it was.
+The assistant can use `update_pad`, `update_primitive` or `batch_update` to edit the
+selected footprint in place. The other footprints keep their original primitive data.
 
 ---
 
@@ -198,12 +198,14 @@ Claude Desktop extension, to its **Library folders** setting — and restart the
 
 ### Library won't open in Altium
 
-The files are verified against Altium Designer 24 (the project's golden fixtures are
-AD24-authored, and a corpus of hand-drawn AD24 libraries round-trips byte for byte);
-older versions that read the same library format should work but are untested. The format is
-binary-compatible across platforms, so a library generated on Linux or macOS opens on
-Windows. Check the file was created (non-zero size) and ask the assistant to run
-`validate_library` on it.
+Check the file exists, then ask the assistant to run `validate_library` on it. If Altium
+still refuses to open it, include your Altium version and the error message when reporting
+the problem. Linux, macOS and Windows builds write the same library format.
+
+The round-trip tests compare component data against Altium Designer 24 libraries. The
+fixtures also cover specific features from other versions, including schematic pin functions
+from 26.11.1 and footprint name mappings from 21.0.8.
+[Fixture catalogue](https://github.com/embedded-society/altium-designer-mcp/blob/main/scripts/samples/README.md)
 
 ### Style extraction shows unexpected values
 

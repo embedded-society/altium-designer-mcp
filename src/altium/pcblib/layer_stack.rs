@@ -454,11 +454,9 @@ pub fn layer_kind_cleared(stack: &BTreeMap<u8, MechLayerSpec>) -> Vec<u32> {
 /// entry already there and dropping `cleared`.
 ///
 /// The stream starts `[u32 len][UTF-16LE "1.0\0"][u32 signature][u32 count]`.
-/// Altium writes the entries in a hash order of its own and computes the
-/// signature over that order, so the table is kept in the order it was read:
-/// an id the caller re-declares keeps its slot, and a new id is appended. Only
-/// with no stream to start from (a library built in memory) does the order fall
-/// back to layer id, which is what a fresh table reads as.
+/// A re-declared id keeps its slot, and a new id is appended. When the entries
+/// match the original table, the original stream and its signature survive
+/// byte for byte.
 pub fn merge_layer_kind_mapping(
     existing: Option<&[u8]>,
     entries: &[(u32, u8)],

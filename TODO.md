@@ -54,9 +54,16 @@ record). The specialised worklists stay the single source of truth for their are
 
 ## D. Maintenance & waiting
 
+- [ ] **CVE requests for the October advisories.** Submit the coordination inquiry to
+      [CVE Program General Support](https://mitre.github.io/mitre-cve-roles/other/) about the two
+      requests already filed with GitHub (GHSA-p2qw-h8m7-5x69 and GHSA-9q2r-7gw3-4wvm).
+      Record the response reference. Once IDs are assigned, update the advisories and
+      changelog and close [#579](https://github.com/embedded-society/altium-designer-mcp/issues/579).
 - [ ] **Waiting on others.**
     - #67: if bingran names their AI client, answer with its section of
       `docs/CLIENT_SETUP.md`.
+    - When [pyAltiumLib #5](https://github.com/ChrisHoyer/pyAltiumLib/issues/5) has a released fix,
+      verify that the independent reader parses records following a 3D body.
 
 ## E. v2.0 candidates (breaking)
 

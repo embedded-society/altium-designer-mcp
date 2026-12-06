@@ -9,19 +9,18 @@
 //!
 //! Each entry is 8 bytes (u32 LE layerId + u32 LE kind). `layerId` for a
 //! mechanical layer `N`: `56 + N` when `N <= 16`, else `0x0400_0000 + N`.
-//! The `signature` is MurmurHash2-32 (seed `0xDEADBEEF`, multiplier
+//! For a new or changed table the writer computes MurmurHash2-32 (seed `0xDEADBEEF`, multiplier
 //! `0x5BD1E995`) over a *packed* buffer of 5 bytes per entry (u32 LE layerId +
 //! u8 kind), consumed as `ceil(n/4)` little-endian words with the final partial
 //! word zero-filled (no `MurmurHash2` tail step); an empty table has signature 0.
 //!
-//! The entries are **not sorted**: Altium writes them in a hash order of its
-//! own, and the signature is computed over that order, so re-sorting the same
-//! pairs produces a different signature from the file Altium would have written.
+//! Unchanged tables retain their original bytes. Altium-authored libraries can
+//! store different signatures for the same entries. Updates preserve the order
+//! of surviving entries and append new ones.
 //!
-//! This format and the kind numbers below were confirmed against `AltiumSharp`
-//! (`PcbLibReader.ParseLayerKindMapping` / `PcbLibWriter.WriteLayerKindMapping`),
-//! a corpus of Altium-authored `.PcbLib` / `.PcbDoc` files, and an
-//! Altium-authored library declaring eight pairs across M9-M26.
+//! Sources for the layout include `AltiumSharp` (`PcbLibReader.ParseLayerKindMapping`
+//! and `PcbLibWriter.WriteLayerKindMapping`) and Altium-authored `.PcbLib` and
+//! `.PcbDoc` files, including a library with eight pairs across M9–M26.
 //!
 //! # Layer Type ↔ numeric kind
 //!
@@ -43,7 +42,6 @@
 //! | Glue Points | 19 | 20 |
 //! | Gold Plating | 21 | 22 |
 //! | Value | 23 | 24 |
-//! | Component Terminal | 25 | — |
 //! | 3D Body | 26 | 27 |
 //!
 //! Single-layer Layer Types carry a number with no opposite side:
@@ -58,10 +56,9 @@
 //! | Route Tool Path | 28 |
 //! | Sheet | 29 |
 //!
-//! Every number above was read out of the `LayerKindMapping` stream of an
-//! Altium-authored library declaring eight pairs across M1-M26. Kinds 5-8 and
-//! 19-22 are the only ones still inferred from the Altium Layer Type dropdown
-//! ordering rather than observed.
+//! Altium identifies Component Terminal by the layer name alone. It writes no
+//! numeric kind for it. Kinds 5–8 and 19–22 are inferred from the Layer Type
+//! dropdown order. The other values were observed in Altium-authored libraries.
 //!
 //! # Authoring strings
 //!
@@ -364,10 +361,8 @@ pub fn layer_kind_mapping_signature(entries: &[(u32, u8)]) -> u32 {
 /// Encodes a populated `LayerKindMapping/Data` stream:
 /// `[u32 textLen][UTF-16LE "1.0\0"][u32 signature][u32 count][entries...]`.
 ///
-/// The entries are written in the order given: Altium keeps its own hash order
-/// and computes the signature over it, so sorting would produce a signature
-/// that no longer matches the bytes Altium reads. A caller merging into a table
-/// it read must therefore preserve that order.
+/// The encoder writes and hashes entries in the order supplied. A caller
+/// updating an existing table preserves the order of its surviving entries.
 #[must_use]
 pub fn encode_layer_kind_mapping(entries: &[(u32, u8)]) -> Vec<u8> {
     let text16: Vec<u8> = "1.0\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -556,8 +551,7 @@ mod tests {
             entries.push((id, kind));
             pos += 8;
         }
-        // Altium writes its entries in a hash order of its own and signs that
-        // order, so the encoder must not re-sort them.
+        // The encoded entries retain the caller's order.
         assert_eq!(entries, vec![(72, 12), (71, 11)]);
     }
 

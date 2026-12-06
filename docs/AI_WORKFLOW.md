@@ -71,90 +71,49 @@ Pad dimensions (using manufacturer-recommended values):
 IPC Name: RESC1608X55N
 ```
 
-### 2. AI Constructs Primitives
+### 2. Write the footprint
 
-```json
-{
-    "name": "RESC1608X55N",
-    "description": "Chip resistor, 0603 (1608 metric), IPC-7351B Nominal",
-    "pads": [
-        {
-            "designator": "1",
-            "x": -0.75,
-            "y": 0,
-            "width": 0.9,
-            "height": 0.95,
-            "shape": "rounded_rectangle",
-            "layer": "Top Layer"
-        },
-        {
-            "designator": "2",
-            "x": 0.75,
-            "y": 0,
-            "width": 0.9,
-            "height": 0.95,
-            "shape": "rounded_rectangle",
-            "layer": "Top Layer"
-        }
-    ],
-    "tracks": [
-        { "x1": -0.8, "y1": -0.55, "x2": 0.8, "y2": -0.55, "width": 0.12, "layer": "Top Overlay" },
-        { "x1": -0.8, "y1": 0.55, "x2": 0.8, "y2": 0.55, "width": 0.12, "layer": "Top Overlay" }
-    ],
-    "regions": [
-        {
-            "vertices": [
-                { "x": -1.45, "y": -0.73 },
-                { "x": 1.45, "y": -0.73 },
-                { "x": 1.45, "y": 0.73 },
-                { "x": -1.45, "y": 0.73 }
-            ],
-            "layer": "Top Courtyard"
-        }
-    ]
-}
-```
-
-### 3. AI Calls write_pcblib
-
-**MCP Tool Call:**
+The two pads are centred 1.5 mm apart. The tracks mark the body on Top Overlay, and
+the four vertices bound the courtyard. Use `append: true` to keep existing footprints
+when adding this one.
 
 ```json
 {
     "name": "write_pcblib",
     "arguments": {
         "filepath": "./Passives.PcbLib",
+        "append": true,
         "footprints": [
             {
                 "name": "RESC1608X55N",
-                "description": "Chip resistor, 0603 (1608 metric)",
-                "pads": [...],
-                "tracks": [...],
-                "regions": [...]
+                "description": "Chip resistor, 0603 (1608 metric), IPC-7351B Nominal",
+                "pads": [
+                    { "designator": "1", "x": -0.75, "y": 0, "width": 0.9, "height": 0.95, "shape": "rounded_rectangle", "layer": "Top Layer" },
+                    { "designator": "2", "x": 0.75, "y": 0, "width": 0.9, "height": 0.95, "shape": "rounded_rectangle", "layer": "Top Layer" }
+                ],
+                "tracks": [
+                    { "x1": -0.8, "y1": -0.55, "x2": 0.8, "y2": -0.55, "width": 0.12, "layer": "Top Overlay" },
+                    { "x1": -0.8, "y1": 0.55, "x2": 0.8, "y2": 0.55, "width": 0.12, "layer": "Top Overlay" }
+                ],
+                "regions": [
+                    {
+                        "layer": "Top Courtyard",
+                        "vertices": [
+                            { "x": -1.45, "y": -0.73 }, { "x": 1.45, "y": -0.73 },
+                            { "x": 1.45, "y": 0.73 }, { "x": -1.45, "y": 0.73 }
+                        ]
+                    }
+                ]
             }
         ]
     }
 }
 ```
 
-**Response:**
+Check that `footprint_names` includes `RESC1608X55N`. The `bodies` entry for the footprint
+reports its 3D-body source. Review any `warnings` about silkscreen crossing pads.
 
-```json
-{
-    "status": "success",
-    "filepath": "./Passives.PcbLib",
-    "footprint_count": 1,
-    "footprint_names": ["RESC1608X55N"],
-    "warnings": [],
-    "bodies": []
-}
-```
-
-(`warnings` carries non-blocking silkscreen-over-pad findings; `bodies` echoes
-each footprint's 3D-body height and source so an assumed height can be
-corrected.)
-
-### 4. AI Verifies the Result
+### 3. Read back the footprint
 
 **MCP Tool Call:**
 
@@ -241,29 +200,13 @@ regeneration.
 
 ## Working with Large Libraries
 
-For libraries with many components, use pagination to avoid output limits:
+Use `list_components` to page through names. For a 200-footprint library, a call with
+`limit: 50` and `offset: 0` returns the first 50 names and `has_more: true`.
 
-```text
-┌─────────────────────────────────────────────────────────────────────────────┐
-│ LARGE LIBRARY WORKFLOW                                                       │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                             │
-│  1. LIST COMPONENTS (with optional pagination)                              │
-│     AI calls: list_components { filepath, limit: 50, offset: 0 }            │
-│     Returns: { components: [...], total_count: 200, has_more: true }        │
-│                                                                             │
-│  2. FETCH SPECIFIC COMPONENTS                                               │
-│     AI calls: read_pcblib { filepath, component_name: "RESC0603..." }       │
-│     Returns: Single footprint with full details                             │
-│                                                                             │
-│  3. OR PAGINATE THROUGH ALL DETAILS                                         │
-│     AI calls: read_pcblib { filepath, limit: 5, offset: 0 }                 │
-│     Response includes: has_more: true, total_count: 50                      │
-│     AI calls: read_pcblib { filepath, limit: 5, offset: 5 }                 │
-│     ... continues until has_more: false                                     │
-│                                                                             │
-└─────────────────────────────────────────────────────────────────────────────┘
-```
+To inspect one footprint, pass its full name (for example `RESC1608X55N`) as
+`component_name` to `read_pcblib`. To inspect the whole library in groups of five, omit
+`component_name`, set `limit` to 5, and increase `offset` by `returned_count` after
+each call until `has_more` is false.
 
 ---
 
@@ -313,9 +256,10 @@ tool — full details in **[docs/TOOLS.md](TOOLS.md)**.
 | Import / export | `import_library`, `export_library` |
 | Backups | `list_backups`, `restore_backup` |
 
-**Every mutating operation creates a timestamped backup first**, and most editing and
-maintenance tools accept `dry_run: true` to preview changes without writing (see
-[README § Automatic Backups](../README.md#automatic-backups) for the exact lists).
+Editing tools such as `update_pad` back up an existing library before changing it. Creating
+a library has no previous file to back up, and `write_libpkg` writes its project file
+without a backup. See [Automatic Backups](../README.md#automatic-backups) for the tools
+that make backups and those that support `dry_run: true`.
 
 ## Tips for AI Assistants
 

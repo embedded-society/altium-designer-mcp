@@ -404,14 +404,16 @@ Claude Desktop extension starts it. Configuration file location:
 
 ## STEP Model Integration
 
-STEP models are **attached**, not generated. The tool links existing STEP files to footprints.
+Attach an existing STEP model to a footprint with `step_model`. By default the server embeds
+the STEP file. Set `embed` to `false` to keep an external file reference. The `x_offset`
+and `y_offset` fields place the model relative to the footprint origin, in millimetres.
 
 ```json
 {
     "step_model": {
         "filepath": "./3d-models/0603.step",
-        "x_offset": 0,
-        "y_offset": 0,
+        "x_offset": 1.725,
+        "y_offset": -0.5,
         "z_offset": 0,
         "rotation": 0
     }
@@ -440,13 +442,15 @@ Embedding a model in the source library is the reliable way to keep 3D data thro
 
 ### Extracting Embedded Models
 
-Use `extract_step_model` to extract embedded STEP data from a library:
+Use `extract_step_model` with `mode: "list"` to find the stored model names. To write one
+model to disk, pass its name and a destination inside an allowed directory.
 
 ```json
 {
     "name": "extract_step_model",
     "arguments": {
         "filepath": "./MyLibrary.PcbLib",
+        "model": "0603.step",
         "output_path": "./extracted_model.step"
     }
 }
@@ -458,8 +462,8 @@ For parametric 3D model generation, a dedicated mechanical MCP server is planned
 
 ## Automatic Backups
 
-Before any destructive operation (delete, update, merge, batch update), the server automatically
-creates a timestamped backup of the target file. Backups use the format:
+The operations listed below make a timestamped backup before changing an existing target
+library. For example, a backup of `MyLibrary.PcbLib` might be named
 
 ```text
 MyLibrary.PcbLib.20260125_143022.bak
@@ -488,7 +492,7 @@ session's changes. Older backups are automatically removed to prevent unbounded 
 - `repair_library`
 - `manage_schlib_parameters`
 - `manage_schlib_footprints`
-- `write_pcblib` / `write_schlib` (when overwriting)
+- `write_pcblib` / `write_schlib` (when appending to or replacing an existing library)
 - `import_library` (when overwriting)
 - `restore_backup` (the current file, before the chosen backup replaces it)
 
@@ -518,10 +522,11 @@ Korean, Central European, Cyrillic, Greek, Turkish, Baltic, Hebrew, Arabic, Viet
 Thai Windows therefore reads as mojibake (`£¨0402` for `（0402`) in a tool that assumes
 Windows-1252.
 
-This server works out the library's code page from the footprints whose real name is
-recorded twice — once as those bytes, once in Unicode — reads every name through it, and
-writes it back unchanged, so a rewrite stays byte-identical. Nothing needs configuring to
-read or edit such a library.
+When a footprint name is recorded in both ANSI and Unicode, the server can use the pair
+to detect the library's code page. It uses that encoding to read the names and preserve
+their original bytes on save. If the names supply no evidence, it uses `ansi_code_page`
+when configured. The default is the system code page on Windows and Windows-1252 on Linux
+and macOS.
 
 Two cases are worth knowing:
 
@@ -538,10 +543,9 @@ Two cases are worth knowing:
 
 ### Long Component Names
 
-Component names longer than 31 characters are supported. The OLE Compound File format limits
-storage names to 31 characters, so longer names are automatically truncated internally while
-the full name is preserved in component parameters. This is handled transparently — you can
-use any length component name and it will be preserved on read/write roundtrips.
+OLE storage names are limited to 31 UTF-16 code units. For a longer component name the
+server writes a shorter storage name and keeps the full name in the component parameters.
+A `.PcbLib` footprint name must also fit in the format's 255-byte name field.
 
 ---
 
