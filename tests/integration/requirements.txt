@@ -8,5 +8,5 @@
 #   pip install -r tests/integration/requirements.txt
 #
 # Then: python tests/integration/test_altium_readability.py
-pyaltiumlib==0.6.1
+pyaltiumlib==0.7.2
 olefile==0.47
