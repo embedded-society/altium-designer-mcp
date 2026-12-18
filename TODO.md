@@ -62,8 +62,6 @@ record). The specialised worklists stay the single source of truth for their are
 - [ ] **Waiting on others.**
     - #67: if bingran names their AI client, answer with its section of
       `docs/CLIENT_SETUP.md`.
-    - When [pyAltiumLib #5](https://github.com/ChrisHoyer/pyAltiumLib/issues/5) has a released fix,
-      verify that the independent reader parses records following a 3D body.
 
 ## E. v2.0 candidates (breaking)
 

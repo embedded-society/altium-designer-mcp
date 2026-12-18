@@ -31,6 +31,7 @@ import os
 import shutil
 import sys
 import tempfile
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from mcp_client import McpTestClient, find_binary  # noqa: E402
@@ -239,6 +240,12 @@ def main():
     pcb, sch, empty_pcb, empty_sch = _generate(binary, out)
 
     board = Scoreboard()
+    # In this Altium library, two 3D bodies sit between two text records.
+    # Older readers consumed the rest of the stream after the first body (#617).
+    sample = Path(__file__).resolve().parents[2] / "scripts/samples/manual/wide.PcbLib"
+    _, records, _ = _read_with_pyaltiumlib(str(sample))
+    board.check("pcblib:records_after_3d_body", records.get("WIDE") == 4,
+                f"expected four records in WIDE, got {records.get('WIDE')}")
     run(board, "pcblib", pcb, "RESC1005X40N",
         ["FileVersionInfo", "Library/ComponentParamsTOC",
          "Library/LayerKindMapping", "Library/PadViaLibrary"])
