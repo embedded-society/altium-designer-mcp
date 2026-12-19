@@ -9,6 +9,8 @@ record). The specialised worklists stay the single source of truth for their are
 
 ## B. After v1.0.0
 
+- [ ] **Support standalone Pad Via Template Libraries (`.PvLib`).** Read and write
+      reusable pad and via templates.
 - [ ] **OAuth for the HTTP transport**, so claude.ai in the browser and ChatGPT can
       connect: they reach only public HTTPS servers and authenticate with OAuth or not at
       all, while `--http` takes a static bearer token (`docs/CLIENT_SETUP.md` § Web-only
