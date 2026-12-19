@@ -9,21 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-19
+
+This patch restores `update_component` in Claude Desktop and fixes two problems
+with how `write_pcblib` saves pad shapes and text alignment.
+
 ### Fixed
 
-- **`update_component` is usable from Claude Desktop again.** Its input schema inlined both the
-  `write_pcblib` footprint and the `write_schlib` symbol schemas, about 107 KB of JSON, and Claude
-  Desktop leaves out any local tool whose schema is over 64 KiB, reporting a problem with the
-  connector instead. `tools/list` now advertises `footprint` and `symbol` as plain objects that
-  point at those two schemas. Calls are still checked against the full ones, and a test keeps
-  every advertised schema under the limit. Thanks to @ggoldsteinDS for reporting #624 and contributing the fix in #625.
-- Appending a footprint preserves the corner radii of untouched Top-Middle-Bottom
-  pads. Altium Designer 26.12.2 stores their rounding in a block that earlier
-  versions of the server discarded, changing the copper shape. Thanks to
-  @Smotritsky78 for the sample library and diagnosis in #630.
-- Altium now honours the justification of new and realigned PCB text. The reader
-  reports the effective anchor when alignment is disabled, and the writer preserves
-  untouched text records. Thanks to @kipman725 for the byte comparison in #629.
+- **Rounded pads keep their shape.** Appending a footprint could turn rounded
+  rectangles into round pads in other footprints in the same library. The writer
+  now preserves the corner radii that Altium Designer 26.12.2 stores in
+  Top-Middle-Bottom pad stacks. Thanks to @Smotritsky78 for the sample library
+  and diagnosis in #630.
+- **Claude Desktop lists `update_component` again.** In v1.5.0 the tool's input
+  schema took up about 107 KB, exceeding Claude Desktop's 64 KiB limit.
+  `tools/list` now refers to the footprint and symbol schemas of `write_pcblib`
+  and `write_schlib`. The server still checks each call against the full schemas.
+  Thanks to @ggoldsteinDS for reporting #624 and contributing the fix in #625.
+- **Altium honours the alignment of new and realigned PCB text.** The reader
+  reports the effective anchor when alignment is disabled. The writer leaves
+  existing text records intact unless you edit them. Thanks to @kipman725 for
+  the byte comparison in #629.
 
 ## [1.5.0] - 2026-12-06
 
