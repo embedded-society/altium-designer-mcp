@@ -38,15 +38,9 @@ pub enum StrokeFont {
 }
 
 /// Text justification (alignment). Shared with `SchLib`; the canonical
-/// definition is [`crate::altium::TextJustification`]. A `PcbLib` text's
-/// text-box anchor defaults to `BottomLeft`, which encodes to the geometry
-/// template's justification byte (`0x03` = Altium `LeftBottom`) at offset 132 —
-/// so a from-scratch text stays byte-identical. This matches `AltiumSharp`'s
-/// `PcbText.Justification` default.
+/// definition is [`crate::altium::TextJustification`].
 pub use crate::altium::TextJustification;
 
-/// Default text-box justification for a from-scratch `PcbLib` text: `BottomLeft`,
-/// which the writer encodes to the template's `0x03` byte at geometry offset 132.
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde requires &T
 const fn is_zero_barcode_kind(v: &u8) -> bool {
     *v == 0
@@ -161,9 +155,8 @@ pub struct Text {
         serialize_with = "crate::altium::serde_round::option::serialize"
     )]
     pub stroke_width: Option<f64>,
-    /// Text-box justification / anchor (Altium `InvertedRectJustification`,
-    /// geometry offset 132). Defaults to `BottomLeft`, which reproduces the
-    /// template byte `0x03`.
+    /// Text anchor at offset 132. Altium uses `BottomLeft` when the flag
+    /// at offset 240 is clear.
     #[serde(default = "default_justification")]
     pub justification: TextJustification,
     /// Whether the text is drawn as inverted (knockout) — a filled bar with the
@@ -501,8 +494,7 @@ mod tests {
     #[test]
     fn omitted_text_fields_fall_back_to_the_template_defaults() {
         // A caller-supplied text carries only the five required fields. The
-        // omitted font and justification must land on the values that reproduce
-        // the geometry template byte-for-byte: "Arial" and BottomLeft (0x03).
+        // omitted font and justification use the defaults.
         let json = serde_json::json!({
             "x": 1.0,
             "y": 2.0,

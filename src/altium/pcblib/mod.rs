@@ -2632,7 +2632,6 @@ mod tests {
                 is_comment: false,
                 is_designator: false,
                 font_name: "Arial".to_string(),
-                // BottomLeft is the from-scratch default; it encodes to the template's 0x03.
                 justification: TextJustification::BottomLeft,
                 is_inverted: false,
                 inverted_border: None,
@@ -2663,10 +2662,8 @@ mod tests {
             "default is_designator must stay template 0x00"
         );
         assert_eq!(geom[44], 0x00, "default bold must stay template 0x00");
-        assert_eq!(
-            geom[132], 0x03,
-            "default justification must stay template 0x03"
-        );
+        assert_eq!(geom[132], 1, "bottom-left anchor");
+        assert_eq!(geom[240], 1, "anchor enabled");
         // Font-name field (46-109): "Arial" UTF-16 LE + zero fill, exactly the template.
         let mut expected_font = [0u8; 64];
         expected_font[..10]

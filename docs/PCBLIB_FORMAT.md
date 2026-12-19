@@ -380,7 +380,7 @@ Every sub-block is length-prefixed:
 | Primitive | Reader minimum | Writer output | Notes |
 |-----------|----------------|---------------|-------|
 | Pad geometry (Block 4) | 52 bytes | 202 bytes | Altium rejects pads with a shorter main block |
-| Pad size/shape (Block 5) | — | 0, 651 or 320/576 bytes | See [Pad](#pad-0x02) |
+| Pad size/shape (Block 5) | — | 0, 320, 576 or 636 + 15 bytes per entry | See [Pad](#pad-0x02) |
 | Track | 33 bytes | 49 bytes | Extended tail from offset 33 |
 | Arc | 45 bytes | 60 bytes | Extended tail from offset 45 |
 | Text geometry | 25 bytes | 252 bytes | Fixed `TEXT_SR1_TEMPLATE` layout |
@@ -699,24 +699,24 @@ which writes all three states and reports what Altium makes of each.
 | 1 | Round / Oval | An oval pad is a Round pad with width ≠ height |
 | 2 | Rectangular | Sharp corners |
 | 3 | Octagonal | 8-sided |
-| 9 | RoundedRectangle | Written directly as id 9; requires the 651-byte Block 5 for the corner radius |
+| 9 | RoundedRectangle | The geometry can hold id 1. Block 5 stores the radius and the full shape id. |
 
-> **Note:** For backwards compatibility with older files the reader also promotes a shape-1 pad
-> whose Block 5 corner radius is 1-99% to RoundedRectangle.
+A radius of 1–99% identifies a rounded rectangle even when the geometry says Round.
+For a radius of 100%, the reader checks the flag at 531 and shape id 9 at 532.
 
 **Stack modes (@62):**
 
 | ID | Mode | Description |
 |----|------|-------------|
-| 0 | Simple | All layers mirror top layer settings; Block 5 empty |
-| 1 | TopMiddleBottom | Independent top / middle / bottom sizes+shapes, carried in the MAIN block (@29-44, @50-51); Block 5 empty |
+| 0 | Simple | All layers share the top settings. Block 5 can carry hole and corner details. |
+| 1 | TopMiddleBottom | The geometry holds three sizes and shapes (@21-44, @49-51). Block 5 can also carry three layer entries. |
 | 2 | FullStack | Complete per-layer customisation, carried in Block 5 |
 
 **Block 5 — size/shape block.** Three forms are written:
 
 1. **Empty block** (`block_len = 0`) — plain Simple / TopMiddleBottom pads.
-2. **Canonical 651-byte size/shape block** — a Simple pad with a non-round hole or an explicit
-   corner radius. Layout:
+2. **Size/shape block** — a 596-byte body followed by a variable-length tail.
+   The table shows the 651-byte form with a single entry.
 
    | Offset | Size | Field |
    |--------|------|-------|
@@ -735,11 +735,11 @@ which writes all three states and reports what Altium makes of each.
    | 596-627 | 32 | Reserved (zeros) — full-stack tail starts here |
    | 628-631 | 4 | Tail entry count (i32; we write 1) |
    | 632-635 | 4 | Tail entry stride (i32 = 15) |
-   | 636-650 | 15 | One 15-byte entry: layer code (4=top signal), 3 flag bytes, shape id, size X (i32), size Y (i32), corner radius % (fixed 50), trailing 0 |
+   | 636-650 | 15 | One 15-byte entry: layer code (4=top signal), 3 flag bytes, shape id, size X (i32), size Y (i32), corner radius % (defaults to 50), trailing 0 |
 
-   Altium NEVER emits a bare 596-byte block — every non-empty size/shape block in a golden
-   `.PcbLib` is 651 (one tail entry) or 696 (four) bytes; an under-length block makes Altium
-   reject the pad. Multi-entry tails (count > 1) are currently unmodelled.
+   Altium Designer 26.12.2 writes three entries for a TopMiddleBottom rounded rectangle,
+   giving 681 bytes in total. The writer preserves the original block while the dimensions,
+   shapes and other fields used to build it are unchanged. A plain pad can have an empty block.
 
 3. **Legacy per-layer block (320 or 576 bytes)** — written for FullStack pads and still accepted
    on read:
@@ -850,18 +850,22 @@ Text has 2 blocks:
 | 161-224 | 64 | Barcode font name (UTF-16LE, null-terminated) | yes (barcode only) |
 | 225 | 1 | Barcode show-text flag (u8 bool) | yes (barcode only) |
 | 226-229 | 4 | V7 layer id (u32, derived from layer) | yes (write) |
-| 230-251 | 22 | Frame / snapping / snap-point fields | unmodelled (template) |
+| 230-239 | 10 | Frame and snapping fields | template / replay |
+| 240 | 1 | Enable the justification at 132 | 1 for new or realigned text |
+| 241-247 | 7 | Other snapping fields | template / replay |
+| 248-251 | 4 | Cached offset | zero for new or realigned text |
 
-**Text-box justification (@132)** — Altium encodes this column-major, 1-based (0 = manual):
+**Text justification (@132)** runs from bottom to top in each column.
 
 | ID | Position | ID | Position | ID | Position |
 |----|----------|----|----------|----|----------|
-| 1 | Top Left | 4 | Top Centre | 7 | Top Right |
+| 1 | Bottom Left | 4 | Bottom Centre | 7 | Bottom Right |
 | 2 | Middle Left | 5 | Middle Centre | 8 | Middle Right |
-| 3 | Bottom Left | 6 | Bottom Centre | 9 | Bottom Right |
+| 3 | Top Left | 6 | Top Centre | 9 | Top Right |
 
-The from-scratch default `BottomLeft` encodes to `0x03` (the template byte); ids 0 and 3 both
-decode to BottomLeft.
+When byte 240 is zero, Altium ignores byte 132 and uses bottom left. The reader reports
+that effective position. A save preserves the original anchor, flag and cached offset
+unless the alignment changes. Short records without the flag use the anchor byte.
 
 **Text kinds (@160):**
 
