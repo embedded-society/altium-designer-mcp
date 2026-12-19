@@ -596,6 +596,43 @@ impl McpServer {
         })
     }
 
+    /// The definitions `tools/list` serves: [`Self::get_tool_definitions`],
+    /// except that `update_component` advertises its `footprint` and `symbol`
+    /// as plain objects. Inlined, they are the schemas `write_pcblib` and
+    /// `write_schlib` already publish for one entry, together over 100 KB of
+    /// JSON. Claude Desktop leaves out any local tool whose input schema
+    /// serialises to more than 64 KiB, so inlined, the tool cannot be called
+    /// from there at all. Each property points at its twin instead. Calls are still checked against the full schemas:
+    /// [`Self::check_tool_arguments`] and [`Self::canonicalise_tool_arguments`]
+    /// read [`Self::tool_schemas`], not this list, and `docs/TOOLS.md` is still
+    /// generated from the full definitions.
+    fn advertised_tool_definitions() -> Vec<ToolDefinition> {
+        let mut tools = Self::get_tool_definitions();
+        for tool in tools.iter_mut().filter(|t| t.name == "update_component") {
+            for (key, twin) in [
+                ("footprint", "write_pcblib's footprints items"),
+                ("symbol", "write_schlib's symbols items"),
+            ] {
+                if let Some(prop) = tool.input_schema["properties"].get_mut(key) {
+                    let caption = prop
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    *prop = json!({
+                        "type": "object",
+                        "description": format!(
+                            "{caption}. Its fields are exactly those of {twin} (same names, \
+                             types and defaults); the server checks the object against that \
+                             full schema."
+                        ),
+                    });
+                }
+            }
+        }
+        tools
+    }
+
     /// Refuses a call whose arguments the tool's schema does not describe:
     /// an argument name the schema does not document — a typo (`dryrun`,
     /// `compnent_name`) every handler would otherwise ignore, silently taking
@@ -1175,7 +1212,7 @@ impl McpServer {
     fn handle_tools_list(&self, req: &JsonRpcRequest) -> Result<JsonRpcResponse, JsonRpcError> {
         self.require_running(&req.id)?;
 
-        let tools = Self::get_tool_definitions();
+        let tools = Self::advertised_tool_definitions();
 
         let result = json!({
             "tools": tools,
@@ -3783,6 +3820,56 @@ mod tests {
                 checked > 100,
                 "the golden samples were read: {checked} components"
             );
+        }
+
+        /// Largest input schema, in bytes of compact JSON, a tool may
+        /// advertise: Claude Desktop leaves out any local tool past it
+        /// (see [`McpServer::advertised_tool_definitions`]).
+        const MAX_ADVERTISED_SCHEMA_BYTES: usize = 64 * 1024;
+
+        #[test]
+        fn every_advertised_schema_fits_claude_desktop() {
+            let dir = test_temp_dir();
+            let server = running_server(dir.path());
+            let resp = server.handle_tools_list(&req("tools/list", None)).unwrap();
+            let tools = resp.result["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), McpServer::get_tool_definitions().len());
+            for tool in tools {
+                let bytes = serde_json::to_vec(&tool["inputSchema"]).unwrap().len();
+                assert!(
+                    bytes <= MAX_ADVERTISED_SCHEMA_BYTES,
+                    "{}: input schema is {bytes} bytes, over {}",
+                    tool["name"],
+                    MAX_ADVERTISED_SCHEMA_BYTES
+                );
+            }
+        }
+
+        #[test]
+        fn update_component_is_advertised_slim_but_checked_in_full() {
+            let tools = McpServer::advertised_tool_definitions();
+            let update = tools.iter().find(|t| t.name == "update_component").unwrap();
+            for (key, twin) in [("footprint", "write_pcblib"), ("symbol", "write_schlib")] {
+                let prop = &update.input_schema["properties"][key];
+                assert_eq!(prop["type"], "object");
+                assert!(prop.get("properties").is_none(), "{key} is inlined");
+                assert!(prop["description"].as_str().unwrap().contains(twin));
+            }
+            // The full schema still guards the call: a wrong type deep inside
+            // the footprint is refused before any handler runs.
+            let err = McpServer::check_tool_arguments(
+                "update_component",
+                &json!({
+                    "filepath": "X.PcbLib",
+                    "component_name": "X",
+                    "footprint": {
+                        "name": "X",
+                        "pads": [{"designator": "1", "x": 0, "y": 0, "width": "1.5", "height": 1}]
+                    }
+                }),
+            )
+            .unwrap_err();
+            assert!(err.contains("footprint.pads[0].width"), "{err}");
         }
 
         #[test]
