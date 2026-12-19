@@ -289,7 +289,7 @@ pub struct Pad {
         with = "crate::altium::base64_opt"
     )]
     pub raw_tail: Option<Vec<u8>>,
-    /// The size/shape block (Block 5) of a simple pad exactly as read, and
+    /// The size/shape block (Block 5) of a `Simple` or `TopMiddleBottom` pad as read, and
     /// [`Self::raw_size_shape_basis`], the fingerprint of the block the
     /// writer would build for the pad as read. While the pad still builds
     /// that block — nothing it is made from was edited — the block goes back

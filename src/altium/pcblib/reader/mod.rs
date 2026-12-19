@@ -48,6 +48,17 @@ pub use models::{parse_embedded_models, parse_model_data_stream, parse_model_hea
 use parsers::*;
 pub use parsers::{model_index_name, parse_mil_value};
 
+/// Altium ignores the stored anchor when the justification flag is clear.
+/// Older, shorter records only carry the anchor byte.
+pub(super) fn text_justification(block: &[u8]) -> TextJustification {
+    if block.get(240) == Some(&0) {
+        return TextJustification::BottomLeft;
+    }
+    block.get(132).map_or(TextJustification::BottomLeft, |&id| {
+        pcb_justification_from_id(id)
+    })
+}
+
 /// Result type for internal parse functions.
 ///
 /// Returns the parsed primitive along with the new offset on success,

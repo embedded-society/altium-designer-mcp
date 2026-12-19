@@ -259,13 +259,11 @@ pub(super) fn parse_pad(data: &[u8], offset: usize) -> ParseResult<Pad> {
         .filter(|&t| t != i32::MAX)
         .map(to_mm);
 
-    // Parse per-layer data when stack mode is not Simple
-    // Per-layer data format:
-    // - 32 size entries (width, height as i32 pairs) = 256 bytes
-    // - 32 shape entries (1 byte each) = 32 bytes
-    // - 32 corner radius percentages (1 byte each) = 32 bytes
-    // - 32 offset entries (x, y as i32 pairs) = 256 bytes (optional)
-    // Total: 320 bytes minimum, 576 bytes with offsets
+    // Simple and TopMiddleBottom pads can both carry the canonical
+    // size/shape block. FullStack uses a different per-layer layout.
+    let size_shape =
+        per_layer_data.filter(|d| stack_mode != PadStackMode::FullStack && d.len() >= 596);
+    let radius = size_shape.map(|d| d[564]).filter(|r| (1..=100).contains(r));
     let (
         corner_radius_percent,
         per_layer_sizes,
@@ -273,25 +271,19 @@ pub(super) fn parse_pad(data: &[u8], offset: usize) -> ParseResult<Pad> {
         per_layer_corner_radii,
         per_layer_offsets,
     ) = if stack_mode == PadStackMode::Simple {
-        // Corner radius from the size/shape block: offset 564 in the canonical
-        // 596-byte layout, or offset 288 in the legacy block (back-compat).
-        let corner_radius = per_layer_data.and_then(|data| {
-            let radius = if data.len() >= 596 {
-                data[564]
-            } else if data.len() > 288 {
-                data[288]
-            } else {
-                return None;
-            };
-            (radius > 0 && radius <= 100).then_some(radius)
-        });
+        // Older simple pads store the radius at 288.
+        let corner_radius = if size_shape.is_some() {
+            radius
+        } else {
+            per_layer_data
+                .and_then(|d| d.get(288))
+                .copied()
+                .filter(|r| (1..=100).contains(r))
+        };
         (corner_radius, None, None, None, None)
     } else if stack_mode == PadStackMode::TopMiddleBottom {
-        // For a TopMiddleBottom (LocalStack) pad the top/mid/bottom sizes and
-        // shapes live in the MAIN geometry block (Block 5 is empty); they are
-        // NOT in the 32-entry per-layer block. Surface them as a 3-entry
-        // [top, mid, bottom] vector (mirrors AltiumSharp's Size/Shape Top/Mid/Bottom).
-        // Top X/Y @21/25 are already decoded as width/height; mid @29/33, bot @37/41.
+        // The three sizes and shape ids live in the geometry block even
+        // when Altium also writes a size/shape block for the corner radii.
         let mid_x = read_i32(geometry, 29).map_or(width, to_mm);
         let mid_y = read_i32(geometry, 33).map_or(height, to_mm);
         let bot_x = read_i32(geometry, 37).map_or(width, to_mm);
@@ -303,7 +295,7 @@ pub(super) fn parse_pad(data: &[u8], offset: usize) -> ParseResult<Pad> {
         let bot_shape = geometry.get(51).map_or(shape, |&b| pad_shape_from_id(b));
         let shapes = vec![shape, mid_shape, bot_shape];
 
-        (None, Some(sizes), Some(shapes), None, None)
+        (radius, Some(sizes), Some(shapes), None, None)
     } else {
         parse_per_layer_data(per_layer_data)
     };
@@ -313,8 +305,7 @@ pub(super) fn parse_pad(data: &[u8], offset: usize) -> ParseResult<Pad> {
     // A size/shape block's has-rounded-rect byte @531 says so outright: Altium
     // sets it, with 9 in the shape table @532, on a 100% rounded rectangle,
     // whose radius alone reads as round.
-    let flagged_rounded = stack_mode == PadStackMode::Simple
-        && per_layer_data.is_some_and(|d| d.len() >= 596 && d[531] == 1 && d[532] == 9);
+    let flagged_rounded = size_shape.is_some_and(|d| d[531] == 1 && d[532] == 9);
     let adjusted_shape = if shape == PadShape::Round
         && (corner_radius_percent.is_some_and(|r| r > 0 && r < 100) || flagged_rounded)
     {
@@ -374,14 +365,11 @@ pub(super) fn parse_pad(data: &[u8], offset: usize) -> ParseResult<Pad> {
         identity_guid,
         identity_guid_b,
     };
-    // A simple pad's size/shape block as read, with the fingerprint of the
-    // one the writer builds for the pad as read (see `Pad::raw_size_shape_block`).
+    // Keep Altium's layer entries while the fields they describe are unchanged.
     let mut pad = pad;
-    if let Some(block) = per_layer_data.filter(|d| d.len() >= 596) {
-        if pad.stack_mode == PadStackMode::Simple {
-            pad.raw_size_shape_basis = Some(crate::altium::pcblib::writer::size_shape_basis(&pad));
-            pad.raw_size_shape_block = Some(block.to_vec());
-        }
+    if let Some(block) = size_shape {
+        pad.raw_size_shape_basis = Some(crate::altium::pcblib::writer::size_shape_basis(&pad));
+        pad.raw_size_shape_block = Some(block.to_vec());
     }
 
     Ok((pad, current))
@@ -921,13 +909,7 @@ pub(super) fn parse_text(
     // default to "Arial" (the template font).
     let font_name = read_text_font_name(geometry_block);
 
-    // Text-box justification - offset 132 (Altium column-major encoding). Absent
-    // blocks default to `BottomLeft` (the template's 0x03 anchor).
-    let justification = geometry_block
-        .get(132)
-        .map_or(TextJustification::BottomLeft, |&b| {
-            pcb_justification_from_id(b)
-        });
+    let justification = super::text_justification(geometry_block);
 
     // Inverted (knockout) text-box descriptor.
     //   @110 IsInverted (bool), @111 InvertedBorder (i32 coord),
@@ -1080,23 +1062,18 @@ fn read_text_font_name(block: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
-/// Converts an Altium PCB text-box justification byte (offset 132) to a
-/// [`TextJustification`]. The inverse of the writer's `pcb_justification_to_id`:
-/// Altium's column-major (1-based) encoding is mapped back onto the shared 3x3
-/// grid. The template's `0x03` (= Altium `LeftBottom`) round-trips to the default
-/// `BottomLeft` anchor; the manual byte `0` (no member in the shared grid) also
-/// decodes to `BottomLeft`.
-const fn pcb_justification_from_id(id: u8) -> TextJustification {
+/// Altium numbers each column from bottom to top. Manual and unknown
+/// anchors use the bottom-left default.
+pub(super) const fn pcb_justification_from_id(id: u8) -> TextJustification {
     match id {
-        1 => TextJustification::TopLeft,
         2 => TextJustification::MiddleLeft,
-        4 => TextJustification::TopCenter,
+        3 => TextJustification::TopLeft,
+        4 => TextJustification::BottomCenter,
         5 => TextJustification::MiddleCenter,
-        6 => TextJustification::BottomCenter,
-        7 => TextJustification::TopRight,
+        6 => TextJustification::TopCenter,
+        7 => TextJustification::BottomRight,
         8 => TextJustification::MiddleRight,
-        9 => TextJustification::BottomRight,
-        // 3 (LeftBottom, the template default) and 0 (manual) → BottomLeft.
+        9 => TextJustification::TopRight,
         _ => TextJustification::BottomLeft,
     }
 }
@@ -2877,20 +2854,40 @@ mod tests {
         // text box — silkscreen printed straight over a pad, which the fab will
         // happily manufacture.
         for (id, expected) in [
-            (1_u8, TextJustification::TopLeft),
+            (1_u8, TextJustification::BottomLeft),
             (2, TextJustification::MiddleLeft),
-            (3, TextJustification::BottomLeft),
-            (4, TextJustification::TopCenter),
+            (3, TextJustification::TopLeft),
+            (4, TextJustification::BottomCenter),
             (5, TextJustification::MiddleCenter),
-            (6, TextJustification::BottomCenter),
-            (7, TextJustification::TopRight),
+            (6, TextJustification::TopCenter),
+            (7, TextJustification::BottomRight),
             (8, TextJustification::MiddleRight),
-            (9, TextJustification::BottomRight),
+            (9, TextJustification::TopRight),
             (0, TextJustification::BottomLeft), // manual: no member in the grid
             (0xFF, TextJustification::BottomLeft), // corrupt byte
         ] {
             assert_eq!(pcb_justification_from_id(id), expected, "anchor id {id}");
         }
+    }
+
+    #[test]
+    fn disabled_text_anchor_survives_until_the_alignment_is_edited() {
+        let mut geometry = text_geometry(252);
+        geometry[132] = 5;
+        geometry[248..252].copy_from_slice(&(-749_488_i32).to_le_bytes());
+        let (mut text, _) = parse_text(&block(&geometry), 0, None).unwrap();
+        assert_eq!(text.justification, TextJustification::BottomLeft);
+        let saved = crate::altium::pcblib::writer::encode_text_geometry(&text, None);
+        assert_eq!(saved[132], 5);
+        assert_eq!(&saved[240..], &geometry[240..]);
+
+        text.justification = TextJustification::MiddleCenter;
+        let edited = crate::altium::pcblib::writer::encode_text_geometry(&text, None);
+        assert_eq!(edited[132], 5);
+        assert_eq!(edited[240], 1);
+        assert_eq!(&edited[248..252], &[0; 4]);
+        let (back, _) = parse_text(&block(&edited), 0, None).unwrap();
+        assert_eq!(back.justification, TextJustification::MiddleCenter);
     }
 
     #[test]

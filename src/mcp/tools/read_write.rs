@@ -562,9 +562,6 @@ impl McpServer {
                     is_comment: false,
                     is_designator: false,
                     font_name: "Arial".to_string(),
-                    // BottomLeft = the template's 0x03 anchor: the writer now honours
-                    // @132, so keep the auto-designator on the template default to stay
-                    // byte-identical (and oracle-safe).
                     justification: TextJustification::BottomLeft,
                     is_inverted: false,
                     inverted_border: None,

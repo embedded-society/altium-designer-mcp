@@ -12,11 +12,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **`update_component` is usable from Claude Desktop again.** Its input schema inlined both the
-  `write_pcblib` footprint and the `write_schlib` symbol schemas, about 98 KB of JSON, and Claude
+  `write_pcblib` footprint and the `write_schlib` symbol schemas, about 107 KB of JSON, and Claude
   Desktop leaves out any local tool whose schema is over 64 KiB, reporting a problem with the
   connector instead. `tools/list` now advertises `footprint` and `symbol` as plain objects that
-  point at those two schemas; calls are still checked against the full ones, and a test keeps
-  every advertised schema under the limit.
+  point at those two schemas. Calls are still checked against the full ones, and a test keeps
+  every advertised schema under the limit. Thanks to @ggoldsteinDS for reporting #624 and contributing the fix in #625.
+- Appending a footprint preserves the corner radii of untouched Top-Middle-Bottom
+  pads. Altium Designer 26.12.2 stores their rounding in a block that earlier
+  versions of the server discarded, changing the copper shape. Thanks to
+  @Smotritsky78 for the sample library and diagnosis in #630.
+- Altium now honours the justification of new and realigned PCB text. The reader
+  reports the effective anchor when alignment is disabled, and the writer preserves
+  untouched text records. Thanks to @kipman725 for the byte comparison in #629.
 
 ## [1.5.0] - 2026-12-06
 

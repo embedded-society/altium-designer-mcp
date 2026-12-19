@@ -581,16 +581,8 @@ fn encode_pad(data: &mut Vec<u8>, pad: &Pad) -> crate::altium::error::AltiumResu
     let geometry = encode_pad_geometry(pad);
     write_block(data, &geometry);
 
-    // Block 5: the size/shape block. Three cases:
-    //  - genuine per-layer (full-stack) data  -> legacy per-layer block;
-    //  - a non-round hole or an explicit corner radius on a simple pad
-    //    -> the canonical 596-byte size/shape block (carries hole type @262 and
-    //       the rounded-rect corner radius @564, which the main block cannot);
-    //  - otherwise (plain simple/TopMiddleBottom pad) -> EMPTY block (matches Altium).
-    //
-    // Only FullStack emits the 32-entry per-layer block. A TopMiddleBottom pad
-    // carries its top/mid/bottom sizes+shapes in the MAIN geometry block (see
-    // `encode_pad_geometry`) and keeps Block 5 empty, matching the golden.
+    // FullStack has its own layout. Simple and TopMiddleBottom pads can
+    // have an empty block or a size/shape block with a variable-length tail.
     let needs_per_layer_data = pad.stack_mode == PadStackMode::FullStack;
     // A rounded rectangle NEEDS the block even with a default radius: the
     // geometry byte @49 stores 1 (Round) for it — the golden's rounded-rect
@@ -600,11 +592,9 @@ fn encode_pad(data: &mut Vec<u8>, pad: &Pad) -> crate::altium::error::AltiumResu
         || pad.corner_radius_percent.is_some()
         || pad.shape == PadShape::RoundedRectangle;
 
-    // A simple pad's block as read, while the pad still builds the block it
-    // was read with.
-    let replay = (pad.stack_mode == PadStackMode::Simple)
-        .then_some(())
-        .and(pad.raw_size_shape_block.as_ref())
+    let replay = pad
+        .raw_size_shape_block
+        .as_ref()
         .filter(|_| pad.raw_size_shape_basis.as_deref() == Some(size_shape_basis(pad).as_str()));
 
     if needs_per_layer_data {
@@ -620,16 +610,21 @@ fn encode_pad(data: &mut Vec<u8>, pad: &Pad) -> crate::altium::error::AltiumResu
     Ok(())
 }
 
-/// The fingerprint of the size/shape block the writer builds for `pad` (see
-/// `Pad::raw_size_shape_block`): FNV-1a over the block's bytes, as 16 hex
-/// digits.
+/// Fingerprint of the canonical size/shape block and any three-layer stack
+/// geometry it depends on. See [`Pad::raw_size_shape_block`].
 #[must_use]
 pub fn size_shape_basis(pad: &Pad) -> String {
-    let hash = encode_pad_size_shape_block(pad)
-        .iter()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-        });
+    let mut basis = encode_pad_size_shape_block(pad);
+    if pad.stack_mode == PadStackMode::TopMiddleBottom {
+        // The three-entry tail duplicates the stack dimensions and shapes.
+        // An edit to any slot must invalidate it, even if the top pad is unchanged.
+        let geometry = encode_pad_geometry(pad);
+        basis.extend_from_slice(&geometry[21..45]);
+        basis.extend_from_slice(&geometry[49..52]);
+    }
+    let hash = basis.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
     format!("{hash:016x}")
 }
 
@@ -698,13 +693,9 @@ fn encode_pad_size_shape_block(pad: &Pad) -> Vec<u8> {
     }
     debug_assert_eq!(b.len(), 596);
 
-    // Full-stack tail. Altium NEVER emits a bare 596-byte size/shape block — every
-    // non-empty block in a golden .PcbLib is 651 (one entry) or 696 (four). It is
-    // `[32 reserved][i32 count][i32 stride=15]` then `count × 15`-byte entries; a
-    // 596-byte block is under-length and Altium rejects the pad (issue #68/#113
-    // class). We emit the single-entry (count=1) form; the multi-entry full-stack
-    // form (PadStackMode::FullStack) is deferred. The entry's corner byte is a fixed
-    // `50` in every golden (not the body radius), and layer code 4 = top signal.
+    // Altium appends 32 reserved bytes, a count, a stride and 15-byte
+    // entries. A new block gets one entry. Replay preserves longer tails,
+    // including the three entries on a TopMiddleBottom pad (#630).
     b.extend_from_slice(&[0u8; 32]); // 596-627: reserved
     write_i32(&mut b, 1); // 628-631: entry count
     write_i32(&mut b, 15); // 632-635: entry stride
@@ -906,7 +897,7 @@ fn encode_pad_geometry(pad: &Pad) -> Vec<u8> {
     // Size top/middle/bottom (X, Y) - offsets 21-44.
     //
     // For a TopMiddleBottom (LocalStack) pad the mid/bottom sizes and shapes
-    // live in THIS main block (Block 5 stays empty), so we pull the distinct
+    // live in this main block, so we pull the distinct
     // mid/bottom values from `per_layer_sizes`/`per_layer_shapes` ([top, mid,
     // bottom]). For Simple/FullStack pads all three slots are the top size and
     // shape (FullStack carries its per-layer data in Block 5 instead).
@@ -1193,23 +1184,18 @@ fn encode_font_name_field(dst: &mut [u8], name: &str) {
     dst[i..i + 2].copy_from_slice(&[0, 0]);
 }
 
-/// Converts a [`TextJustification`] to the Altium PCB text-box justification byte
-/// (geometry offset 132). Altium encodes this column-major (1-based):
-/// `LeftTop=1, LeftCenter=2, LeftBottom=3, CenterTop=4, CenterCenter=5,
-/// CenterBottom=6, RightTop=7, RightCenter=8, RightBottom=9`. The shared 3x3 grid
-/// maps onto it cell-for-cell, so the field's from-scratch default (`BottomLeft`
-/// = `LeftBottom`) yields `0x03`, matching the template.
+/// PCB text anchors run from bottom to top in each column (#629).
 const fn pcb_justification_to_id(j: TextJustification) -> u8 {
     match j {
-        TextJustification::TopLeft => 1,
+        TextJustification::BottomLeft => 1,
         TextJustification::MiddleLeft => 2,
-        TextJustification::BottomLeft => 3,
-        TextJustification::TopCenter => 4,
+        TextJustification::TopLeft => 3,
+        TextJustification::BottomCenter => 4,
         TextJustification::MiddleCenter => 5,
-        TextJustification::BottomCenter => 6,
-        TextJustification::TopRight => 7,
+        TextJustification::TopCenter => 6,
+        TextJustification::BottomRight => 7,
         TextJustification::MiddleRight => 8,
-        TextJustification::BottomRight => 9,
+        TextJustification::TopRight => 9,
     }
 }
 
@@ -1375,11 +1361,11 @@ pub fn encode_text_geometry(text: &Text, wide_index: Option<u32>) -> Vec<u8> {
     // Base = the block as read when its length matches the template layout the
     // overlays assume, so AD's cached render metrics (bytes we do not model)
     // round-trip; else the template.
-    let mut block = text
+    let original = text
         .raw_geometry
         .as_deref()
-        .and_then(|raw| <[u8; TEXT_SR1_TEMPLATE.len()]>::try_from(raw).ok())
-        .unwrap_or(TEXT_SR1_TEMPLATE);
+        .and_then(|raw| <&[u8; TEXT_SR1_TEMPLATE.len()]>::try_from(raw).ok());
+    let mut block = original.copied().unwrap_or(TEXT_SR1_TEMPLATE);
 
     // i32 at 115: the entry number, or -1 for "no entry".
     let index_field: i32 = wide_index.and_then(|i| i32::try_from(i).ok()).unwrap_or(-1);
@@ -1458,10 +1444,13 @@ pub fn encode_text_geometry(text: &Text, wide_index: Option<u32>) -> Vec<u8> {
     // zero fill — byte-identical to the "Arial\0…" template for a from-scratch text.
     encode_font_name_field(&mut block[46..110], &text.font_name);
 
-    // Text-box justification (offset 132). The from-scratch default `BottomLeft`
-    // encodes to 0x03 (the template byte at offset 132); other anchors map onto
-    // Altium's column-major text-box encoding.
-    block[132] = pcb_justification_to_id(text.justification);
+    // Preserve the stored anchor and cached offset on an untouched text.
+    // Altium needs the flag at 240 to honour a new or edited anchor (#629).
+    if original.is_none_or(|raw| super::reader::text_justification(raw) != text.justification) {
+        block[132] = pcb_justification_to_id(text.justification);
+        block[240] = 1;
+        block[248..252].fill(0);
+    }
 
     // Barcode block (offsets verified by diffing two authored barcodes). Each field
     // is written only when set, so a plain text — and a barcode that does not
@@ -3252,6 +3241,33 @@ mod tests {
     }
 
     #[test]
+    fn top_middle_bottom_pad_preserves_its_three_entry_block() {
+        // Pad record from Smotritsky78's Altium 26.12.2 sample in #630.
+        let original = include_bytes!("../../../scripts/samples/manual/PAD_TMB.bin");
+        let (mut pad, end) = super::super::reader::parse_pad_for_test(original).unwrap();
+        assert_eq!(end, original.len());
+        assert_eq!(pad.stack_mode, PadStackMode::TopMiddleBottom);
+        assert_eq!(pad.shape, PadShape::RoundedRectangle);
+        assert_eq!(pad.corner_radius_percent, Some(50));
+        assert_eq!(pad.raw_size_shape_block.as_ref().unwrap().len(), 681);
+
+        let mut bytes = Vec::new();
+        encode_pad(&mut bytes, &pad).unwrap();
+        assert_eq!(bytes, original.as_slice());
+
+        pad.per_layer_sizes.as_mut().unwrap()[1].0 += 0.1;
+        assert_ne!(pad.raw_size_shape_basis, Some(size_shape_basis(&pad)));
+
+        // A 100% rounded rectangle is identified by the shape table alone.
+        let mut full_radius = *original;
+        let start = full_radius.len() - 681;
+        full_radius[start + 564..start + 596].fill(100);
+        let (back, _) = super::super::reader::parse_pad_for_test(&full_radius).unwrap();
+        assert_eq!(back.shape, PadShape::RoundedRectangle);
+        assert_eq!(back.corner_radius_percent, Some(100));
+    }
+
+    #[test]
     fn a_fully_rounded_rectangle_reads_back_as_one() {
         // Altium marks a 100% rounded rectangle in the size/shape block
         // (@531 = 1, 9 in the table @532); its radius alone reads as round.
@@ -4073,32 +4089,24 @@ mod tests {
 
     #[test]
     fn pcb_justification_ids_are_column_major() {
-        // Altium numbers the 3x3 anchor grid down each column, 1-based:
-        // LeftTop=1..LeftBottom=3, CenterTop=4..CenterBottom=6, RightTop=7..=9.
+        let mut text = Text::new(0.0, 0.0, ".Designator", 0.45, Layer::TopOverlay);
         for (justification, want) in [
-            (TextJustification::TopLeft, 1),
+            (TextJustification::BottomLeft, 1),
             (TextJustification::MiddleLeft, 2),
-            (TextJustification::BottomLeft, 3),
-            (TextJustification::TopCenter, 4),
+            (TextJustification::TopLeft, 3),
+            (TextJustification::BottomCenter, 4),
             (TextJustification::MiddleCenter, 5),
-            (TextJustification::BottomCenter, 6),
-            (TextJustification::TopRight, 7),
+            (TextJustification::TopCenter, 6),
+            (TextJustification::BottomRight, 7),
             (TextJustification::MiddleRight, 8),
-            (TextJustification::BottomRight, 9),
+            (TextJustification::TopRight, 9),
         ] {
-            assert_eq!(
-                pcb_justification_to_id(justification),
-                want,
-                "{justification:?} must encode as {want}"
-            );
+            text.justification = justification;
+            let block = encode_text_geometry(&text, None);
+            assert_eq!(block[132], want, "{justification:?}");
+            assert_eq!(block[240], 1);
+            assert_eq!(&block[248..252], &[0; 4]);
         }
-        // The from-scratch default must stay byte-identical to the geometry
-        // template's justification byte at offset 132.
-        assert_eq!(
-            pcb_justification_to_id(TextJustification::BottomLeft),
-            0x03,
-            "the default anchor must match the template byte"
-        );
     }
 
     #[test]
