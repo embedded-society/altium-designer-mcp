@@ -198,6 +198,10 @@ impl PcbLib {
         // this save (declared now or read with it), not on the fixed
         // Mechanical 6. `redirect_pair_aliases` ran before the body existed.
         let resolutions = self.alias_resolutions();
+        let top_body = super::layer_stack::resolve_layer(Layer::Top3DBody, &resolutions);
+        let m6_is_bottom = resolutions
+            .iter()
+            .any(|&(top, _, _, bottom)| top == Layer::Top3DBody && bottom == 6);
 
         for footprint in &mut self.footprints {
             let Some(ref model_3d) = footprint.model_3d else {
@@ -275,12 +279,13 @@ impl PcbLib {
 
             self.models
                 .push(EmbeddedModel::new(&guid, &filename, step_data));
-            // Through the pairs either way: a body an earlier, unfixed write
-            // left on Mechanical 6 moves onto the library's 3D Body pair too.
-            let layer = super::layer_stack::resolve_layer(
-                replaced_layer.unwrap_or(Layer::Top3DBody),
-                &resolutions,
-            );
+            // Read-back aliases name physical layers. Resolving M4 as Top
+            // Courtyard again could move a correctly placed body. Only repair
+            // the old M6 fallback when M6 is not the bottom of the 3D pair.
+            let layer = match replaced_layer {
+                Some(layer) if layer != Layer::Top3DBody || m6_is_bottom => layer,
+                _ => top_body,
+            };
             footprint
                 .component_bodies
                 .push(Self::embedded_body(model_3d, guid, filename, layer));

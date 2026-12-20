@@ -4613,6 +4613,57 @@ mod tests {
             }
         }
 
+        /// Replacing the STEP file must not reinterpret a physical M2 or M4
+        /// as a request to move the body to Assembly or Courtyard (#638).
+        #[test]
+        fn reembedding_step_preserves_the_physical_body_layer() {
+            use crate::altium::pcblib::{Layer, PcbLib};
+
+            let dir = test_temp_dir();
+            let server = create_test_server(dir.path());
+            let model = step_file(dir.path());
+            let step = json!({ "filepath": model, "embed": true });
+            for (top, bottom, existing, expected) in [
+                (4, 5, None, Layer::TopCourtyard),
+                (2, 3, None, Layer::TopAssembly),
+                // M6 is either a misplaced legacy embed or a valid bottom layer.
+                (13, 14, Some("Top 3D Body"), Layer::Mechanical13),
+                (13, 6, Some("Top 3D Body"), Layer::Top3DBody),
+            ] {
+                let path = dir.path().join(format!("Body{top}-{bottom}.PcbLib"));
+                let write = server.call_write_pcblib(&json!({
+                    "filepath": path,
+                    "layer_pairs": [
+                        { "name": "Assembly", "top_layer": 11, "bottom_layer": 12 },
+                        { "name": "Courtyard", "top_layer": 15, "bottom_layer": 16 },
+                        { "name": "3D Body", "top_layer": top, "bottom_layer": bottom }
+                    ],
+                    "footprints": [{ "name": "FP", "pads": [pad("1")], "step_model": step }]
+                }));
+                assert!(!write.is_error, "{}", get_result_text(&write));
+                let read = server.call_get_component(&json!({
+                    "filepath": path, "component_name": "FP"
+                }));
+                assert!(!read.is_error, "{}", get_result_text(&read));
+                let mut fp = parse_result_json(&read)["component"].take();
+                if let Some(layer) = existing {
+                    fp["component_bodies"][0]["layer"] = json!(layer);
+                }
+                fp["step_model"] = step.clone();
+                let old_id = fp["component_bodies"][0]["model_id"].as_str().unwrap();
+                let update = server.call_update_component(&json!({
+                    "filepath": path, "component_name": "FP", "footprint": fp
+                }));
+                assert!(!update.is_error, "{}", get_result_text(&update));
+                let lib = PcbLib::open(&path).unwrap();
+                let bodies = &lib.get("FP").unwrap().component_bodies;
+                assert_eq!(bodies.len(), 1);
+                assert_ne!(bodies[0].model_id, old_id);
+                assert_eq!(bodies[0].layer, expected, "3D Body pair M{top}/M{bottom}");
+                assert_eq!(bodies[0].v7_layer, None);
+            }
+        }
+
         /// A template pair the call does not replace stays a pair, Layer Type
         /// and all, while a footprint has primitives on it: only the template
         /// pairs the declaration replaces (and unused ones) are released.

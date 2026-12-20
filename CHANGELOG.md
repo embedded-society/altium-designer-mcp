@@ -16,9 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `layer_pairs` put the 3D Body pair elsewhere. It now goes to the 3D Body
   pair, as tracks on `Top Assembly` and `Top Courtyard` already did. Appending
   without repeating `layer_pairs` now uses the pairs the library already
-  carries for those alias layers too, and re-embedding a model moves a body
-  left on Mechanical 6 onto the pair. Thanks to @Smotritsky78 for the
-  diagnosis in #635.
+  carries for those alias layers too. Re-embedding a model keeps its physical
+  layer, including when the library uses Mechanical 2 or 4 for 3D bodies.
+  A model left on Mechanical 6 by an earlier version moves to the top of
+  the 3D Body pair unless Mechanical 6 belongs to that pair. Thanks to
+  @Smotritsky78 for the diagnosis in #635 and @kipman725 for the fix in #638.
 - **A new library no longer keeps the template's layer types.** When
   `write_pcblib` creates a library and declares `layer_pairs`, Mechanical 1
   and the template's Assembly, Courtyard and 3D Body layers (Mechanical 2-7)
