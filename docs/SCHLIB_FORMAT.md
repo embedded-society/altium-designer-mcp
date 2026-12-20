@@ -721,7 +721,7 @@ id as stored, so a value this table does not name round-trips unchanged.
 | `IsNotAccesible` | bool | Emit only when `T` (the golden tags every ellipse) |
 | `Location.X` / `Location.Y` | coord | Centre |
 | `Radius` | coord | X radius |
-| `SecondaryRadius` | coord | Y radius; defaults to `Radius` when absent (circle) |
+| `SecondaryRadius` (+ `_Frac`) | coord | Y radius. A missing integer or fractional part is zero. Circles store equal X and Y radii. |
 | `LineWidth` | int | Border width index |
 | `Color` / `AreaColor` | int | Border / fill colour (BGR; omit at 0) |
 | `IsSolid` | bool | Filled; emit only when `T` |
@@ -940,7 +940,8 @@ Read-side defaults when properties are absent:
 | `IndexInSheet` | positional | Shared 0-based content counter; slot 0 omitted; `-1` on header/system records |
 | `LineWidth` | 1 | Except TextFrame (0) |
 | `Color` / `AreaColor` | 0 (black) | Absent colour keys read as 0 on every record (Altium omits zero colours) |
-| `SecondaryRadius` | = `Radius` | Ellipse, EllipticalArc |
+| `SecondaryRadius` | 0 | Ellipse (a zero Y radius is flat) |
+| `SecondaryRadius` | = `Radius` | EllipticalArc |
 | `PartCount` | stored − 1 | No floor at 1 |
 | Booleans | false | Only `=T` is ever written |
 

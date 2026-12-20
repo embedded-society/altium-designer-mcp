@@ -26,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   layers. A template layer that a footprint uses stays enabled, and a
   template pair that the call does not replace stays a pair while a footprint
   uses it (#635).
+- Appending a symbol with `write_schlib` no longer turns flat ellipses in other
+  symbols into visible circles. The reader also preserves a vertical radius
+  stored only in `SecondaryRadius_Frac`. Thanks to @Smotritsky78 for the
+  Altium 26.12.2 example and proposed fix in #636.
 
 ## [1.5.1] - 2026-12-19
 
