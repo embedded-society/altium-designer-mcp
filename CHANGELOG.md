@@ -9,27 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.2] - 2026-12-20
+
+This patch fixes STEP model placement in footprint libraries with custom layer
+pairs. It also prevents extra circles from appearing in existing schematic
+symbols when you append a new symbol.
+
 ### Fixed
 
-- **An embedded STEP model follows the library's 3D Body pair.** A
-  `step_model` body was always written to Mechanical 6, even when
-  `layer_pairs` put the 3D Body pair elsewhere. It now goes to the 3D Body
-  pair, as tracks on `Top Assembly` and `Top Courtyard` already did. Appending
-  without repeating `layer_pairs` now uses the pairs the library already
-  carries for those alias layers too. Re-embedding a model keeps its physical
-  layer, including when the library uses Mechanical 2 or 4 for 3D bodies.
-  A model left on Mechanical 6 by an earlier version moves to the top of
-  the 3D Body pair unless Mechanical 6 belongs to that pair. Thanks to
-  @Smotritsky78 for the diagnosis in #635 and @kipman725 for the fix in #638.
-- **A new library no longer keeps the template's layer types.** When
-  `write_pcblib` creates a library and declares `layer_pairs`, Mechanical 1
-  and the template's Assembly, Courtyard and 3D Body layers (Mechanical 2-7)
-  become plain, disabled layers with no Layer Type, so no Layer Type is on two
-  layers. A template layer that a footprint uses stays enabled, and a
-  template pair that the call does not replace stays a pair while a footprint
-  uses it (#635).
-- Appending a symbol with `write_schlib` no longer turns flat ellipses in other
-  symbols into visible circles. The reader also preserves a vertical radius
+- **Embedded STEP models follow the library's 3D Body pair.** When you append
+  a footprint, `write_pcblib` now uses the library's Assembly, Courtyard and
+  3D Body pairs even if you omit `layer_pairs`. Re-embedding a model keeps
+  its physical layer. If an earlier version left the model on Mechanical 6
+  outside the 3D Body pair, re-embedding moves it to the pair's top layer.
+  Thanks to @Smotritsky78 for the diagnosis in #635 and @kipman725 for the
+  fix in #638.
+- **New libraries avoid duplicate mechanical layer types.** When you declare
+  `layer_pairs` in a new `.PcbLib`, `write_pcblib` clears the layer types
+  from superseded template layers and disables unused template layers on
+  Mechanical 1–7. A layer in use stays enabled, and a template pair in use
+  stays paired unless you replace it (#635).
+- **Flat ellipses stay flat.** Appending a symbol with `write_schlib` could
+  turn a flat ellipse in an untouched symbol into a visible circle. The
+  reader now treats a missing vertical radius as zero and preserves a radius
   stored only in `SecondaryRadius_Frac`. Thanks to @Smotritsky78 for the
   Altium 26.12.2 example and proposed fix in #636.
 
