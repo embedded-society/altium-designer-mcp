@@ -704,6 +704,24 @@ which writes all three states and reports what Altium makes of each.
 A radius of 1–99% identifies a rounded rectangle even when the geometry says Round.
 For a radius of 100%, the reader checks the flag at 531 and shape id 9 at 532.
 
+**Custom copper and openings**
+
+In the [Altium 26.12.2 sample](../scripts/samples/manual/test_pads.PcbLib)
+the pad stays a round 1 mil anchor. The copper is a same-layer region
+with a one-based `PADINDEX`. Keep the record in the region list. A free
+region merely touching a pad does not establish a link.
+
+The indices in the following streams are zero-based primitive positions.
+
+- Rule and manual examples have a region `TYPE=Mask` record in
+  `ExtendedPrimitiveInformation/Data`. The rule example stores zero manual
+  offsets there. The pad itself holds the expansion modes.
+- The custom example stores both expansions as −999989999 internal units
+  on the pad. `CustomMaskShapes` names the paste and solder layers.
+  `SharedUnion` links the pad to one solder and two paste regions.
+  Both streams start with a little-endian record count followed by
+  length-prefixed, NUL-terminated parameter strings.
+
 **Stack modes (@62):**
 
 | ID | Mode | Description |

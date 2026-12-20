@@ -599,7 +599,7 @@ impl McpServer {
             ));
         };
 
-        let result = json!({
+        let mut result = json!({
             "status": "success",
             "filepath": filepath,
             "component_name": component_name,
@@ -608,6 +608,7 @@ impl McpServer {
             "component": footprint,
             "message": format!("Retrieved footprint '{}' from '{}'", component_name, filepath),
         });
+        super::custom_pad::describe(footprint, &mut result["component"]);
 
         ToolCallResult::text(serde_json::to_string_pretty(&result).unwrap())
     }

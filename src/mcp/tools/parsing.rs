@@ -1247,7 +1247,7 @@ impl McpServer {
         if let Some(pads) = fp_json.get("pads").and_then(Value::as_array) {
             for (i, pad_json) in pads.iter().enumerate() {
                 Self::refuse_unknown(pad_json, &keys.pad)?;
-                match Self::parse_pad(pad_json) {
+                match super::custom_pad::parse_anchor(pad_json) {
                     Ok(pad) => footprint.add_pad(pad),
                     Err(e) => {
                         return Err(ToolCallResult::error_with_context(
@@ -1585,6 +1585,7 @@ impl McpServer {
         // writes back every key Altium put there.
         footprint.additional_parameters = Self::parse_additional_parameters(fp_json);
         footprint.param_key_order = Self::parse_key_order(fp_json);
+        super::custom_pad::apply_all(&mut footprint, fp_json).map_err(ToolCallResult::error)?;
 
         // Out-of-range or non-finite geometry would saturate in from_mm() on
         // save; refused here so both tools report it the same way.

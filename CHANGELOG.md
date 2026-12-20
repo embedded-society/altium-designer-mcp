@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Custom SMD pads.** `write_pcblib` and `update_pad` can give one pad a
+  polygonal copper outline, including cut-outs and separate mask and paste
+  openings. Supply vertices, link a copper region or copy a closed path of
+  tracks and arcs. Reading, rendering and pad overlap checks use the linked
+  copper outline. Thanks to @kipman725 for the request and Altium examples
+  in #637.
+
 ## [1.5.2] - 2026-12-20
 
 This patch fixes STEP model placement in footprint libraries with custom layer

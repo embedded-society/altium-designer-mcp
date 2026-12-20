@@ -308,9 +308,10 @@ impl McpServer {
                             "height": { "type": "number", "description": "Pad height in mm" },
                             "shape": {
                                 "type": "string",
-                                "enum": ["rectangle", "rounded_rectangle", "round", "circle", "oval", "octagonal"],
+                                "enum": ["rectangle", "rounded_rectangle", "round", "circle", "oval", "octagonal", "custom"],
                                 "description": "Pad shape. Omitting this field yields rounded_rectangle, which suits chip/QFN lands but is WRONG for BGA/CSP: circular NSMD BGA lands must set \"round\" explicitly. rectangle is conventional for pin 1; round/circle are equivalent and used for both BGA lands and through-hole pads; also oval, octagonal. Matching is case-insensitive and ignores '_'/'-'."
                             },
+                            "custom_shape": custom_shape_schema(),
                             "layer": { "type": "string", "description": "Layer name: Top Layer, Bottom Layer, Multi-Layer (default for SMD)" },
                             "hole_size": { "type": "number", "description": "Hole diameter for through-hole pads (mm)" },
                             "is_plated": { "type": "boolean", "description": "Whether the hole is plated. Altium stores this for every pad (SMD included). Default: true" },
@@ -2483,7 +2484,9 @@ impl McpServer {
                      the entire component. Find pad by designator and apply only the specified updates. \
                      On a stacked pad (stack_mode other than simple) a width/height/shape change also \
                      reaches the per-layer tables: layers that shared the old primary value follow it, \
-                     layers with their own value keep it, and the response reports how many followed."
+                     layers with their own value keep it, and the response reports how many followed. \
+                     For a custom SMD pad supply custom_shape with an outline in footprint coordinates, \
+                     a region_index or an ordered closed path of tracks and arcs. Source paths are copied."
                         .to_string(),
                 ),
                 input_schema: json!({
@@ -2509,7 +2512,8 @@ impl McpServer {
                                 "y": { "type": "number", "description": "New Y position in mm" },
                                 "width": { "type": "number", "description": "New width in mm" },
                                 "height": { "type": "number", "description": "New height in mm" },
-                                "shape": { "type": "string", "enum": ["rectangle", "rounded_rectangle", "round", "circle", "oval", "octagonal"], "description": "New pad shape. Same vocabulary as write_pcblib: rectangle, rounded_rectangle, round/circle, oval, octagonal. Matching is case-insensitive and ignores '_'/'-'." },
+                                "shape": { "type": "string", "enum": ["rectangle", "rounded_rectangle", "round", "circle", "oval", "octagonal", "custom"], "description": "New pad shape. Supply custom_shape for a custom pad." },
+                                "custom_shape": custom_shape_schema(),
                                 "rotation": { "type": "number", "description": "New rotation in degrees" },
                                 "hole_size": { "type": "number", "description": "New hole diameter for through-hole pads" }
                             }
@@ -2594,6 +2598,28 @@ impl McpServer {
             },
         ]
     }
+}
+
+/// Shared by the pad in `write_pcblib` and the updates in `update_pad`.
+fn custom_shape_schema() -> serde_json::Value {
+    let contour = json!({"type":"array","minItems":3,"items":{
+        "type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"]
+    }});
+    let holes = json!({"type":"array","items":contour});
+    let openings = json!({"type":"array","minItems":1,"items":{
+        "type":"object","properties":{"outline":contour,"holes":holes,"arc_resolution":{"type":"number"}},"required":["outline"]
+    }});
+    json!({
+        "type":"object",
+        "description":"Custom SMD copper in footprint coordinates (mm). Supply outline and optional holes, a same-layer copper region_index, or a closed path of track/arc indices. Indices start at zero. The pad is a 1 mil round anchor at x,y. For custom openings supply both solder_mask and paste_mask arrays of polygons. Keep the region_index on readback.",
+        "properties":{
+            "outline":contour,"holes":holes,"region_index":{"type":"integer","minimum":0},
+            "path":{"type":"array","items":{"type":"object","properties":{
+                "track":{"type":"integer","minimum":0},"arc":{"type":"integer","minimum":0},"reverse":{"type":"boolean"}
+            }}},
+            "solder_mask":openings,"paste_mask":openings
+        }
+    })
 }
 
 /// The `polygon_connect` object of a pad or via (`owner`) in `write_pcblib`.

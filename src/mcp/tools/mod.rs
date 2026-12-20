@@ -9,6 +9,7 @@ mod allowed_keys;
 mod batch;
 mod compare;
 mod components;
+mod custom_pad;
 mod diff;
 mod library_ops;
 mod maintenance;

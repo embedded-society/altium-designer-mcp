@@ -77,6 +77,15 @@ rename the component by pasting the name, paste the description, place one pin
 and add a parameter `Value` with the word. Save ONCE as `i18n5.SchLib` and never re-open
 it in Altium (see the load+save warning above).
 
+### `manual/test_pads.PcbLib`
+
+[@kipman725 supplied this file for #637](https://github.com/embedded-society/altium-designer-mcp/issues/637#issuecomment-7886068960)
+and explicitly allowed redistribution as a fixture. Drawn from scratch in
+Altium Designer 26.12.2 (Build 9), it compares a rectangular pad with three
+L-shaped pads using rule-based, manual and custom mask and paste openings.
+The custom example has two separate paste windows. Preserve the space in
+`L-PAD -MAN` and the opposite winding of its copper outline.
+
 ### `manual/identifier.PcbLib`
 
 One footprint, `BODY_IDENT`, with two extruded 3D bodies authored in the AD24 UI

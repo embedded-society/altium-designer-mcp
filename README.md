@@ -210,6 +210,7 @@ The `shape` property on pads controls the copper shape. Use this to indicate pin
 | Round | `"round"` or `"circle"` | Circular pads, default for through-hole (both values are equivalent) |
 | Oval | `"oval"` | Oblong pads for constrained spaces |
 | Octagonal | `"octagonal"` | Eight-sided pads (chamfered corners) |
+| Custom | `"custom"` | [Polygonal SMD lands](docs/USAGE.md#custom-pad-shapes) with a single pad designator |
 
 **Example — marking pin 1 with a rectangular pad:**
 
