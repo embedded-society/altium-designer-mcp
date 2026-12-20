@@ -4859,6 +4859,43 @@ END-ISO-10303-21;
         }
 
         #[test]
+        fn write_schlib_append_preserves_ellipse_radii_in_untouched_symbols() {
+            let dir = test_temp_dir();
+            let server = create_test_server(dir.path());
+            let path = dir.path().join("Ellipses.SchLib");
+            let mut original = symbol("Original");
+            original["ellipses"] = json!([
+                { "x": 0, "y": 0, "radius_x": 5, "radius_y": 0, "filled": true },
+                { "x": 10, "y": 0, "radius_x": 5, "radius_y": 0.5 },
+                { "x": 20, "y": 0, "radius_x": 5, "radius_y": 5 }
+            ]);
+            let write = server.call_write_schlib(&json!({
+                "filepath": path, "symbols": [original],
+            }));
+            assert!(!write.is_error, "{}", get_result_text(&write));
+
+            // Compare the stored records as well as reading them back. A shared
+            // reader/writer assumption about circles could hide a changed shape.
+            let data = || {
+                let mut file = cfb::open(&path).unwrap();
+                crate::altium::read_stream_opt(&mut file, "Original/Data").unwrap()
+            };
+            let before = data();
+            let append = server.call_write_schlib(&json!({
+                "filepath": path, "append": true, "symbols": [symbol("Added")],
+            }));
+            assert!(!append.is_error, "{}", get_result_text(&append));
+            let lib = crate::altium::SchLib::open(&path).unwrap();
+            assert!(lib.get("Added").is_some());
+            let ellipses = &lib.get("Original").unwrap().ellipses;
+            assert_eq!(ellipses.len(), 3);
+            for (ellipse, expected) in ellipses.iter().zip([0.0, 0.5, 5.0]) {
+                assert!((ellipse.radius_y - expected).abs() < f64::EPSILON);
+            }
+            assert_eq!(data(), before);
+        }
+
+        #[test]
         fn write_schlib_append_rejects_a_name_already_in_the_library() {
             let dir = test_temp_dir();
             let server = create_test_server(dir.path());
