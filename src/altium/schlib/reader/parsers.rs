@@ -460,12 +460,9 @@ pub(super) fn parse_ellipse(props: &HashMap<String, String>) -> Option<Ellipse> 
     let x = crate::altium::schlib::coord::read(props, "location.x");
     let y = crate::altium::schlib::coord::read(props, "location.y");
     let radius_x = crate::altium::schlib::coord::read(props, "radius");
-    // Secondary radius, defaults to radius for circles
-    let radius_y = if props.contains_key("secondaryradius") {
-        crate::altium::schlib::coord::read(props, "secondaryradius")
-    } else {
-        radius_x
-    };
+    // RECORD=8 omits zero coordinate parts. A missing Y radius is flat (#636),
+    // and a sub-unit radius can have just a SecondaryRadius_Frac field.
+    let radius_y = crate::altium::schlib::coord::read(props, "secondaryradius");
 
     let line_width = props
         .get("linewidth")
@@ -1286,14 +1283,12 @@ mod tests {
         assert!(parse_polygon(&record(7, most + 1)).is_none());
     }
 
-    /// An ellipse without `SecondaryRadius` is a circle: the secondary radius
-    /// defaults to the primary, as Altium omits the key for circles.
     #[test]
-    fn an_ellipse_without_a_secondary_radius_reads_as_a_circle() {
+    fn an_ellipse_without_a_secondary_radius_is_flat() {
         let props = HashMap::from([("radius".to_string(), "5".to_string())]);
         let ellipse = parse_ellipse(&props).expect("a radius-only ellipse parses");
         assert!((ellipse.radius_x - 5.0).abs() < f64::EPSILON);
-        assert!((ellipse.radius_y - 5.0).abs() < f64::EPSILON);
+        assert!(ellipse.radius_y.abs() < f64::EPSILON);
     }
 
     /// An elliptical arc without `SecondaryRadius` is circular: the secondary
