@@ -497,6 +497,17 @@ impl McpServer {
             Ok(layers) => layers,
             Err(e) => return ToolCallResult::error(e),
         };
+        if !layer_pairs.is_empty() {
+            library.set_layer_pairs(layer_pairs);
+        }
+        if !mechanical_layers.is_empty() {
+            library.set_mechanical_layers(mechanical_layers);
+        }
+        // The pairs an authored alias layer resolves through: those this call
+        // declares and those the library already carries, so a courtyard or
+        // 3D body appended to a library whose pairs sit on M13-M16 lands there
+        // without the call having to declare them again.
+        let alias_pairs = library.resulting_layer_pairs();
 
         let keys = allowed_keys::PcbLibKeys::new();
         for fp_json in footprints_json {
@@ -640,10 +651,10 @@ impl McpServer {
                 false
             };
             // A primitive authored on an alias layer (`Top Courtyard`) belongs on
-            // the layer this call's pair of that name declares. A read echo is
+            // the layer of the library's pair of that name. A read echo is
             // already on the layers it means, so it keeps them.
             if !is_read_echo {
-                crate::altium::PcbLib::redirect_pair_aliases(&mut footprint, &layer_pairs);
+                crate::altium::PcbLib::redirect_pair_aliases(&mut footprint, &alias_pairs);
             }
             bodies_echo.push(body_3d_summary(&footprint, assumed_height));
 
@@ -653,12 +664,6 @@ impl McpServer {
             library.add(footprint);
         }
 
-        if !layer_pairs.is_empty() {
-            library.set_layer_pairs(layer_pairs);
-        }
-        if !mechanical_layers.is_empty() {
-            library.set_mechanical_layers(mechanical_layers);
-        }
         // A library older than Altium's V9 layer stack has no table entry to
         // carry a declared layer's name; say so rather than report it written.
         for layer in library.mechanical_layers_without_slot() {
@@ -4477,6 +4482,211 @@ mod tests {
             let body = &parse_result_json(&external)["bodies"][0];
             assert_eq!(body["source"], "step-external");
             assert_eq!(body["model"], "3D_Models/elsewhere.step");
+        }
+
+        /// The layer pairs the issue's reproduction declares: Assembly on
+        /// M9/M10, 3D Body on M13/M14, Courtyard on M15/M16.
+        fn issue_635_pairs() -> Value {
+            json!([
+                { "name": "Assembly", "top_layer": 9, "bottom_layer": 10 },
+                { "name": "3D Body", "top_layer": 13, "bottom_layer": 14 },
+                { "name": "Courtyard", "top_layer": 15, "bottom_layer": 16 },
+            ])
+        }
+
+        /// A minimal STEP file the embed can read.
+        fn step_file(dir: &std::path::Path) -> std::path::PathBuf {
+            let model = dir.join("body.step");
+            std::fs::write(
+                &model,
+                b"ISO-10303-21;\nHEADER;\nENDSEC;\nEND-ISO-10303-21;\n",
+            )
+            .unwrap();
+            model
+        }
+
+        /// Each Layer Type of `lib` with the layers that carry it, so a type
+        /// left on two layers shows up as a list of two.
+        fn layers_by_kind(
+            lib: &crate::altium::PcbLib,
+        ) -> std::collections::BTreeMap<String, Vec<u8>> {
+            let mut kinds = std::collections::BTreeMap::<String, Vec<u8>>::new();
+            for layer in lib.mechanical_layers() {
+                if let Some(kind) = layer.kind {
+                    kinds.entry(kind).or_default().push(layer.number);
+                }
+            }
+            kinds
+        }
+
+        /// #635: an embedded STEP body follows the 3D Body pair the call
+        /// declares, as the alias-layer tracks do, and a new library hands
+        /// the template's Mechanical 1-7 back as plain, disabled layers
+        /// instead of leaving each Layer Type on two layers.
+        #[test]
+        fn new_library_with_pairs_puts_the_step_body_on_its_pair_and_releases_m1_to_m7() {
+            use crate::altium::pcblib::Layer;
+            use crate::altium::PcbLib;
+
+            let dir = test_temp_dir();
+            let server = create_test_server(dir.path());
+            let model = step_file(dir.path());
+            let lib_path = dir.path().join("Issue635.PcbLib");
+            let r = server.call_write_pcblib(&json!({
+                "filepath": lib_path.to_string_lossy(),
+                "layer_pairs": issue_635_pairs(),
+                "footprints": [{
+                    "name": "FP",
+                    "pads": [pad("1")],
+                    "tracks": [
+                        { "x1": -1.0, "y1": 1.0, "x2": 1.0, "y2": 1.0, "width": 0.1, "layer": "Top Assembly" },
+                        { "x1": -1.0, "y1": 2.0, "x2": 1.0, "y2": 2.0, "width": 0.1, "layer": "Top Courtyard" },
+                    ],
+                    "step_model": { "filepath": model.to_string_lossy(), "embed": true },
+                }],
+            }));
+            assert!(!r.is_error, "{}", get_result_text(&r));
+
+            let lib = PcbLib::open(&lib_path).unwrap();
+            let fp = lib.get("FP").expect("footprint");
+            assert_eq!(fp.tracks[0].layer, Layer::Mechanical9);
+            assert_eq!(fp.tracks[1].layer, Layer::Mechanical15);
+            assert_eq!(fp.component_bodies.len(), 1);
+            assert_eq!(fp.component_bodies[0].layer, Layer::Mechanical13);
+
+            let layers = lib.mechanical_layers();
+            for n in 1..=7u8 {
+                let layer = layers.iter().find(|l| l.number == n).expect("layer");
+                assert_eq!(layer.name, format!("Mechanical {n}"), "M{n} name");
+                assert_eq!(layer.kind, None, "M{n} keeps no Layer Type");
+                assert!(!layer.enabled, "M{n} is disabled");
+            }
+            for (kind, numbers) in layers_by_kind(&lib) {
+                assert_eq!(numbers.len(), 1, "{kind} is on {numbers:?}");
+            }
+            let pairs: Vec<(u8, u8)> = lib
+                .layer_pairs()
+                .iter()
+                .map(|p| (p.top_layer, p.bottom_layer))
+                .collect();
+            assert_eq!(pairs, vec![(9, 10), (13, 14), (15, 16)]);
+        }
+
+        /// An append that does not repeat `layer_pairs` still puts what it
+        /// authors on the alias layers, the STEP body included, onto the pairs
+        /// the library carries.
+        #[test]
+        fn append_without_pairs_follows_the_pairs_the_library_carries() {
+            use crate::altium::pcblib::Layer;
+            use crate::altium::PcbLib;
+
+            let dir = test_temp_dir();
+            let server = create_test_server(dir.path());
+            let model = step_file(dir.path());
+            let lib_path = dir.path().join("Carried.PcbLib");
+            let r = server.call_write_pcblib(&json!({
+                "filepath": lib_path.to_string_lossy(),
+                "layer_pairs": issue_635_pairs(),
+                "footprints": [footprint("A")],
+            }));
+            assert!(!r.is_error, "{}", get_result_text(&r));
+
+            let r = server.call_write_pcblib(&json!({
+                "filepath": lib_path.to_string_lossy(),
+                "append": true,
+                "footprints": [{
+                    "name": "B",
+                    "pads": [pad("1")],
+                    "tracks": [{ "x1": -1.0, "y1": 2.0, "x2": 1.0, "y2": 2.0, "width": 0.1, "layer": "Top Courtyard" }],
+                    "step_model": { "filepath": model.to_string_lossy(), "embed": true },
+                }],
+            }));
+            assert!(!r.is_error, "{}", get_result_text(&r));
+
+            let lib = PcbLib::open(&lib_path).unwrap();
+            let fp = lib.get("B").expect("footprint");
+            assert_eq!(fp.tracks[0].layer, Layer::Mechanical15);
+            assert_eq!(fp.component_bodies[0].layer, Layer::Mechanical13);
+            assert_eq!(lib.layer_pairs().len(), 3);
+            for (kind, numbers) in layers_by_kind(&lib) {
+                assert_eq!(numbers.len(), 1, "{kind} is on {numbers:?}");
+            }
+        }
+
+        /// A template pair the call does not replace stays a pair, Layer Type
+        /// and all, while a footprint has primitives on it: only the template
+        /// pairs the declaration replaces (and unused ones) are released.
+        #[test]
+        fn new_library_keeps_a_template_pair_its_footprints_use() {
+            use crate::altium::pcblib::Layer;
+            use crate::altium::PcbLib;
+
+            let dir = test_temp_dir();
+            let server = create_test_server(dir.path());
+            let model = step_file(dir.path());
+            let lib_path = dir.path().join("Partial.PcbLib");
+            let r = server.call_write_pcblib(&json!({
+                "filepath": lib_path.to_string_lossy(),
+                "layer_pairs": [{ "name": "Courtyard", "top_layer": 15, "bottom_layer": 16 }],
+                "footprints": [{
+                    "name": "FP",
+                    "pads": [pad("1")],
+                    "tracks": [{ "x1": -1.0, "y1": 1.0, "x2": 1.0, "y2": 1.0, "width": 0.1, "layer": "Top Assembly" }],
+                    "step_model": { "filepath": model.to_string_lossy(), "embed": true },
+                }],
+            }));
+            assert!(!r.is_error, "{}", get_result_text(&r));
+            let reported: Vec<(String, u64)> = parse_result_json(&r)["layer_pairs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| {
+                    (
+                        p["name"].as_str().unwrap().to_string(),
+                        p["top_layer"].as_u64().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                reported,
+                vec![
+                    ("Assembly".to_string(), 2),
+                    ("3D Body".to_string(), 6),
+                    ("Courtyard".to_string(), 15),
+                ]
+            );
+
+            let lib = PcbLib::open(&lib_path).unwrap();
+            let fp = lib.get("FP").expect("footprint");
+            // No Assembly or 3D Body pair declared: both stay on the template's.
+            assert_eq!(fp.tracks[0].layer, Layer::TopAssembly);
+            assert_eq!(fp.component_bodies[0].layer, Layer::Top3DBody);
+
+            let pairs: Vec<(String, u8, u8)> = lib
+                .layer_pairs()
+                .into_iter()
+                .map(|p| (p.name, p.top_layer, p.bottom_layer))
+                .collect();
+            assert_eq!(
+                pairs,
+                vec![
+                    ("Assembly".to_string(), 2, 3),
+                    ("3D Body".to_string(), 6, 7),
+                    ("Courtyard".to_string(), 15, 16),
+                ]
+            );
+            let layers = lib.mechanical_layers();
+            let layer = |n: u8| layers.iter().find(|l| l.number == n).expect("layer");
+            assert_eq!(layer(2).kind.as_deref(), Some("AssemblyTop"));
+            assert!(layer(2).enabled);
+            for n in [1, 4, 5] {
+                assert_eq!(layer(n).name, format!("Mechanical {n}"));
+                assert_eq!(layer(n).kind, None);
+                assert!(!layer(n).enabled, "M{n} is disabled");
+            }
+            for (kind, numbers) in layers_by_kind(&lib) {
+                assert_eq!(numbers.len(), 1, "{kind} is on {numbers:?}");
+            }
         }
 
         /// A STEP model's x/y offsets place its body (MODEL.2D.X / MODEL.2D.Y),

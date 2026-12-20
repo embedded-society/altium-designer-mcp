@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **An embedded STEP model follows the library's 3D Body pair.** A
+  `step_model` body was always written to Mechanical 6, even when
+  `layer_pairs` put the 3D Body pair elsewhere. It now goes to the 3D Body
+  pair, as tracks on `Top Assembly` and `Top Courtyard` already did. Appending
+  without repeating `layer_pairs` now uses the pairs the library already
+  carries for those alias layers too, and re-embedding a model moves a body
+  left on Mechanical 6 onto the pair. Thanks to @Smotritsky78 for the
+  diagnosis in #635.
+- **A new library no longer keeps the template's layer types.** When
+  `write_pcblib` creates a library and declares `layer_pairs`, Mechanical 1
+  and the template's Assembly, Courtyard and 3D Body layers (Mechanical 2-7)
+  become plain, disabled layers with no Layer Type, so no Layer Type is on two
+  layers. A template layer that a footprint uses stays enabled, and a
+  template pair that the call does not replace stays a pair while a footprint
+  uses it (#635).
+
 ## [1.5.1] - 2026-12-19
 
 This patch restores `update_component` in Claude Desktop and fixes two problems

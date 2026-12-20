@@ -193,6 +193,12 @@ impl PcbLib {
     fn prepare_3d_models_for_writing(&mut self) -> AltiumResult<()> {
         use uuid::Uuid;
 
+        // A body made here is authored like any other primitive on an alias
+        // layer, so it belongs on the 3D Body pair the library carries after
+        // this save (declared now or read with it), not on the fixed
+        // Mechanical 6. `redirect_pair_aliases` ran before the body existed.
+        let resolutions = self.alias_resolutions();
+
         for footprint in &mut self.footprints {
             let Some(ref model_3d) = footprint.model_3d else {
                 continue;
@@ -213,6 +219,8 @@ impl PcbLib {
             let is_explicit_path = path.parent().is_some_and(|p| !p.as_os_str().is_empty());
             let file_present = path.exists() && path.is_file();
 
+            // A re-embed puts the new body where the one it replaces was.
+            let mut replaced_layer = None;
             match (has_bodies, is_explicit_path, file_present) {
                 // New footprint whose STEP file is missing — the path is required.
                 (false, _, false) => {
@@ -241,6 +249,11 @@ impl PcbLib {
                 // they referenced, so the latter don't linger in self.models as
                 // orphans, which would bloat the library on every save.
                 (true, true, true) => {
+                    replaced_layer = footprint
+                        .component_bodies
+                        .iter()
+                        .find(|body| body.embedded)
+                        .map(|body| body.layer);
                     Self::drop_stale_bodies(
                         &footprint.name.clone(),
                         &mut footprint.component_bodies,
@@ -262,51 +275,15 @@ impl PcbLib {
 
             self.models
                 .push(EmbeddedModel::new(&guid, &filename, step_data));
-            footprint.component_bodies.push(ComponentBody {
-                model_id: guid,
-                identifier: String::new(),
-                texture_center_x: None,
-                texture_center_y: None,
-                texture_size_x: None,
-                texture_size_y: None,
-                texture_rotation: None,
-                raw_layer_id: None,
-                v7_layer: None,
-                model_name: filename,
-                embedded: true,
-                rotation_x: 0.0,
-                rotation_y: 0.0,
-                rotation_z: model_3d.rotation,
-                z_offset: model_3d.z_offset,
-                overall_height: 0.0, // Could be calculated from STEP, but not implemented
-                standoff_height: 0.0,
-                cavity_height: 0.0,
-                layer: Layer::Top3DBody,
-                outline: Vec::new(), // Synthesised from the footprint extent on write
-                unique_id: None,
-                guid: None,
-                model_checksum: 0, // Fresh embed; Altium computes the real checksum on save.
-                name: " ".to_string(),
-                kind: 0,
-                sub_poly_index: -1,
-                union_index: 0,
-                is_shape_based: false,
-                body_projection: 0,
-                body_color_3d: 8_421_504,
-                body_opacity_3d: 1.0,
-                model_2d_rotation: 0.0,
-                // The model's offset from the footprint origin.
-                model_2d_x: model_3d.x_offset,
-                model_2d_y: model_3d.y_offset,
-                net_index: 0xFFFF,
-                polygon_index: 0xFFFF,
-                component_index: -1,
-                additional_parameters: Vec::new(),
-                flags: crate::altium::pcblib::PcbFlags::empty(),
-                model_type: None,
-                mil_values_as_read: Vec::new(),
-                param_key_order: Vec::new(),
-            });
+            // Through the pairs either way: a body an earlier, unfixed write
+            // left on Mechanical 6 moves onto the library's 3D Body pair too.
+            let layer = super::layer_stack::resolve_layer(
+                replaced_layer.unwrap_or(Layer::Top3DBody),
+                &resolutions,
+            );
+            footprint
+                .component_bodies
+                .push(Self::embedded_body(model_3d, guid, filename, layer));
 
             tracing::debug!(
                 footprint = %footprint.name,
@@ -316,6 +293,60 @@ impl PcbLib {
         }
 
         Ok(())
+    }
+
+    /// The `ComponentBody` for a freshly embedded `model_3d` on `layer`.
+    fn embedded_body(
+        model_3d: &super::Model3D,
+        guid: String,
+        filename: String,
+        layer: Layer,
+    ) -> ComponentBody {
+        ComponentBody {
+            model_id: guid,
+            identifier: String::new(),
+            texture_center_x: None,
+            texture_center_y: None,
+            texture_size_x: None,
+            texture_size_y: None,
+            texture_rotation: None,
+            raw_layer_id: None,
+            v7_layer: None,
+            model_name: filename,
+            embedded: true,
+            rotation_x: 0.0,
+            rotation_y: 0.0,
+            rotation_z: model_3d.rotation,
+            z_offset: model_3d.z_offset,
+            overall_height: 0.0, // Could be calculated from STEP, but not implemented
+            standoff_height: 0.0,
+            cavity_height: 0.0,
+            layer,
+            outline: Vec::new(), // Synthesised from the footprint extent on write
+            unique_id: None,
+            guid: None,
+            model_checksum: 0, // Fresh embed; Altium computes the real checksum on save.
+            name: " ".to_string(),
+            kind: 0,
+            sub_poly_index: -1,
+            union_index: 0,
+            is_shape_based: false,
+            body_projection: 0,
+            body_color_3d: 8_421_504,
+            body_opacity_3d: 1.0,
+            model_2d_rotation: 0.0,
+            // The model's offset from the footprint origin.
+            model_2d_x: model_3d.x_offset,
+            model_2d_y: model_3d.y_offset,
+            net_index: 0xFFFF,
+            polygon_index: 0xFFFF,
+            component_index: -1,
+            additional_parameters: Vec::new(),
+            flags: crate::altium::pcblib::PcbFlags::empty(),
+            model_type: None,
+            mil_values_as_read: Vec::new(),
+            param_key_order: Vec::new(),
+        }
     }
 
     /// Generates OLE-safe names for all footprints.
@@ -606,11 +637,7 @@ impl PcbLib {
         // A layer that left the pair that gave it a type has that type removed.
         // With nothing declared the stream is written exactly as read: a
         // library Altium wrote must come back byte for byte.
-        let stack = super::layer_stack::layer_stack(
-            &self.mechanical_layers,
-            &self.layer_pairs,
-            &self.existing_layer_pairs,
-        );
+        let stack = self.stack_overrides();
         let entries = super::layer_stack::layer_kind_entries(&stack);
         let cleared = super::layer_stack::layer_kind_cleared(&stack);
         let lkm = if entries.is_empty() && cleared.is_empty() {
@@ -738,11 +765,10 @@ impl PcbLib {
         if self.mechanical_layers.is_empty() && self.layer_pairs.is_empty() {
             return stored;
         }
-        let mut stack = super::layer_stack::layer_stack(
-            &self.mechanical_layers,
-            &self.layer_pairs,
-            &self.existing_layer_pairs,
-        );
+        // A library built in memory that declares pairs also hands the
+        // template's own Assembly / Courtyard / 3D Body layers (and
+        // Mechanical 1) back as plain, disabled layers: see `stack_overrides`.
+        let mut stack = self.stack_overrides();
         // The block is edited as wire text (one char per byte), so a declared
         // name goes in as its bytes in the library's code page — the page
         // `mechanical_layers()` reads it back through.
@@ -755,7 +781,7 @@ impl PcbLib {
             &text,
             &stack,
             &self.resulting_layer_pairs(),
-            &self.existing_layer_pairs,
+            &self.carried_layer_pairs(),
         );
         crate::altium::encode_windows1252(&rewritten)
     }

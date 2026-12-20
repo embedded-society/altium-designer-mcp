@@ -47,6 +47,7 @@ mod write_io;
 mod writer;
 
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub use primitives::{
     Arc, ComponentBody, DrillLayerPairType, EmbeddedModel, Fill, HoleShape, Layer,
@@ -1037,8 +1038,71 @@ impl PcbLib {
         layer_stack::resulting_pairs(
             &self.layer_pairs,
             &self.mechanical_layers,
-            &self.existing_layer_pairs,
+            &self.carried_layer_pairs(),
         )
+    }
+
+    /// The pairs the library carries going into this save: the ones it was
+    /// read with, or for a library built in memory the template pairs that
+    /// survive the declaration (see [`layer_stack::template_stack`]).
+    pub(crate) fn carried_layer_pairs(&self) -> Vec<LayerPair> {
+        if self.metadata.library_params.is_some() {
+            return self.existing_layer_pairs.clone();
+        }
+        self.template_stack().0
+    }
+
+    /// The mechanical-layer entries this save overrides: the declared stack
+    /// (see [`layer_stack::layer_stack`]) and, for a library built in memory
+    /// that declares pairs, the template layers those pairs release. A
+    /// declaration wins over a released layer.
+    pub(crate) fn stack_overrides(&self) -> BTreeMap<u8, layer_stack::MechLayerSpec> {
+        let (carried, mut stack) = if self.metadata.library_params.is_some() {
+            (self.existing_layer_pairs.clone(), BTreeMap::new())
+        } else {
+            self.template_stack()
+        };
+        stack.extend(layer_stack::layer_stack(
+            &self.mechanical_layers,
+            &self.layer_pairs,
+            &carried,
+        ));
+        stack
+    }
+
+    /// [`layer_stack::template_stack`] for this library's declaration and the
+    /// layers its footprints use.
+    fn template_stack(&self) -> (Vec<LayerPair>, BTreeMap<u8, layer_stack::MechLayerSpec>) {
+        layer_stack::template_stack(
+            &self.layer_pairs,
+            &self.mechanical_layers,
+            &self.used_mechanical_layers(),
+        )
+    }
+
+    /// The mechanical layer numbers the footprints carry primitives on.
+    fn used_mechanical_layers(&self) -> BTreeSet<u8> {
+        self.footprints
+            .iter()
+            .flat_map(|fp| {
+                fp.pads
+                    .iter()
+                    .map(|p| p.layer)
+                    .chain(fp.tracks.iter().map(|t| t.layer))
+                    .chain(fp.arcs.iter().map(|a| a.layer))
+                    .chain(fp.fills.iter().map(|f| f.layer))
+                    .chain(fp.regions.iter().map(|r| r.layer))
+                    .chain(fp.text.iter().map(|t| t.layer))
+                    .chain(fp.component_bodies.iter().map(|b| b.layer))
+            })
+            .filter_map(writer::mechanical_number)
+            .collect()
+    }
+
+    /// The pairs an alias layer (`Top 3D Body`, …) authored in this save
+    /// resolves through: every pair the library carries after the save.
+    fn alias_resolutions(&self) -> Vec<(Layer, Layer, u8, u8)> {
+        layer_stack::moving_alias_resolutions(&self.resulting_layer_pairs())
     }
 
     /// The declared mechanical layers (pair sides included) that the library's
@@ -1077,7 +1141,7 @@ impl PcbLib {
     /// already on the layers it means — the alias names are this crate's
     /// fixed names for Mechanical 2–7 — so it is never passed through here.
     pub fn redirect_pair_aliases(footprint: &mut Footprint, pairs: &[LayerPair]) {
-        let resolutions = layer_stack::pair_alias_resolutions(pairs);
+        let resolutions = layer_stack::moving_alias_resolutions(pairs);
         if resolutions.is_empty() {
             return;
         }

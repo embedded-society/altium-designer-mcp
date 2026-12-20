@@ -226,6 +226,17 @@ pub(super) const fn layer_to_id(layer: Layer) -> u8 {
     }
 }
 
+/// The mechanical layer number (1-32) `layer` is written to, or `None` for a
+/// layer that is not mechanical. The component-pair aliases (`Top Assembly`,
+/// …) are Mechanical 2-7, as [`layer_to_id`] writes them.
+pub(super) const fn mechanical_number(layer: Layer) -> Option<u8> {
+    match layer_to_id(layer) {
+        id @ 57..=72 => Some(id - 56),
+        id @ 186..=201 => Some(id - 169),
+        _ => None,
+    }
+}
+
 /// Converts our `PadShape` enum to the Altium pad shape ID.
 ///
 /// Altium shape ids (`PcbPad`): Round=1, Rectangular=2, Octagonal=3,
