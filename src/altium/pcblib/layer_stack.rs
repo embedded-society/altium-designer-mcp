@@ -523,9 +523,96 @@ pub fn pair_alias_resolutions(pairs: &[LayerPair]) -> Vec<(Layer, Layer, u8, u8)
         .collect()
 }
 
+/// [`pair_alias_resolutions`] without the pairs that sit on their alias's own
+/// layers (a Courtyard pair on Mechanical 4/5): redirecting through those would
+/// only turn `Top Courtyard` into `Mechanical 4`, the same layer under another
+/// name.
+pub fn moving_alias_resolutions(pairs: &[LayerPair]) -> Vec<(Layer, Layer, u8, u8)> {
+    pair_alias_resolutions(pairs)
+        .into_iter()
+        .filter(|&(top, bottom, top_number, bottom_number)| {
+            super::writer::mechanical_number(top) != Some(top_number)
+                || super::writer::mechanical_number(bottom) != Some(bottom_number)
+        })
+        .collect()
+}
+
 /// Directs an alias layer onto the declared pair's layer, leaving others be.
 pub fn resolve_layer(layer: Layer, resolutions: &[(Layer, Layer, u8, u8)]) -> Layer {
     resolve_pair_layer(layer, resolutions)
+}
+
+/// The component layer pairs of the template stack a library built in memory
+/// is given (`assets/library_data_stack.txt`): Assembly on Mechanical 2/3,
+/// Courtyard on 4/5 and 3D Body on 6/7, each side with its Layer Type.
+#[must_use]
+pub fn template_pairs() -> Vec<LayerPair> {
+    [
+        ("Assembly", 2, 3, "AssemblyTop"),
+        ("Courtyard", 4, 5, "CourtyardTop"),
+        ("3D Body", 6, 7, "3DBodyTop"),
+    ]
+    .into_iter()
+    .map(|(name, top_layer, bottom_layer, kind)| LayerPair {
+        name: name.to_string(),
+        top_layer,
+        bottom_layer,
+        kind: kind.to_string(),
+    })
+    .collect()
+}
+
+/// A template layer handed back as a plain `Mechanical N` with no Layer Type,
+/// disabled unless a footprint still has primitives on it.
+fn released_layer(number: u8, used: bool) -> MechLayerSpec {
+    MechLayerSpec {
+        name: Some(format!("Mechanical {number}")),
+        enabled: Some(used),
+        used_by_prims: None,
+        kind: KindSpec::Clear,
+    }
+}
+
+/// What the template stack of a library built in memory becomes once the save
+/// declares `pairs`.
+///
+/// Returns the template pairs the library goes on carrying, and the specs for
+/// the template layers it releases. A declared pair drops the template's
+/// `MECHPAIR` entries, but the template's layers would otherwise keep their
+/// names, Layer Types and enabled state: a library with its Courtyard pair on
+/// Mechanical 15/16 would also show Mechanical 4/5 as Top/Bottom Courtyard,
+/// two layers claiming one Layer Type.
+///
+/// A template pair the declaration does not replace stays a pair while a
+/// footprint has primitives on one of its layers (a `Top Assembly` outline
+/// written with no Assembly pair declared still sits on Mechanical 2). Every
+/// other template pair, and Mechanical 1, is released: renamed `Mechanical N`,
+/// stripped of its Layer Type and disabled, or left enabled where a footprint
+/// still uses it. `used` holds the mechanical layer numbers the footprints
+/// carry primitives on. With no pairs declared the template is kept whole.
+#[must_use]
+pub fn template_stack(
+    pairs: &[LayerPair],
+    declared: &[MechanicalLayer],
+    used: &std::collections::BTreeSet<u8>,
+) -> (Vec<LayerPair>, BTreeMap<u8, MechLayerSpec>) {
+    let mut carried = Vec::new();
+    let mut released = BTreeMap::new();
+    if pairs.is_empty() {
+        return (carried, released);
+    }
+    for pair in template_pairs() {
+        let sides = [pair.top_layer, pair.bottom_layer];
+        if !replaces(pairs, declared, &pair) && sides.iter().any(|side| used.contains(side)) {
+            carried.push(pair);
+        } else {
+            for side in sides {
+                released.insert(side, released_layer(side, used.contains(&side)));
+            }
+        }
+    }
+    released.insert(1, released_layer(1, used.contains(&1)));
+    (carried, released)
 }
 
 /// Conventional `MECHKIND` for a display name: a side prefix becomes the
@@ -588,6 +675,64 @@ mod tests {
             bottom_layer: bottom,
             kind: kind.to_string(),
         }
+    }
+
+    #[test]
+    fn declared_pairs_release_the_template_layers_they_replace() {
+        let pairs = vec![
+            pair("Assembly", 9, 10, "AssemblyTop"),
+            pair("3D Body", 13, 14, "3DBodyTop"),
+            pair("Courtyard", 15, 16, "CourtyardTop"),
+        ];
+        let (carried, released) = template_stack(&pairs, &[], &std::collections::BTreeSet::new());
+        assert!(carried.is_empty());
+        assert_eq!(
+            released.keys().copied().collect::<Vec<_>>(),
+            (1..=7).collect::<Vec<u8>>()
+        );
+        assert_eq!(released[&4], spec("Mechanical 4", false, KindSpec::Clear));
+    }
+
+    #[test]
+    fn a_used_template_pair_that_is_not_replaced_is_carried() {
+        let pairs = vec![pair("Courtyard", 15, 16, "CourtyardTop")];
+        // Mechanical 2 (Top Assembly) and 4 (an explicit Mechanical 4) are used.
+        let used = [2u8, 4].into_iter().collect();
+        let (carried, released) = template_stack(&pairs, &[], &used);
+        assert_eq!(carried, vec![pair("Assembly", 2, 3, "AssemblyTop")]);
+        // Courtyard is replaced, so M4 loses its type but stays enabled for its
+        // primitive; the unused 3D Body pair and M1 are released and disabled.
+        assert_eq!(released[&4], spec("Mechanical 4", true, KindSpec::Clear));
+        assert_eq!(released[&5], spec("Mechanical 5", false, KindSpec::Clear));
+        assert_eq!(released[&6], spec("Mechanical 6", false, KindSpec::Clear));
+        assert_eq!(released[&1], spec("Mechanical 1", false, KindSpec::Clear));
+        assert!(!released.contains_key(&2));
+    }
+
+    #[test]
+    fn no_declared_pairs_keep_the_template_whole() {
+        let used = std::iter::once(2u8).collect();
+        let (carried, released) = template_stack(&[], &[], &used);
+        assert!(carried.is_empty());
+        assert!(released.is_empty());
+    }
+
+    #[test]
+    fn a_pair_on_its_alias_layers_moves_nothing() {
+        let pairs = vec![
+            pair("Courtyard", 4, 5, "CourtyardTop"),
+            pair("3D Body", 13, 14, "3DBodyTop"),
+        ];
+        let resolutions = moving_alias_resolutions(&pairs);
+        assert_eq!(resolutions.len(), 1);
+        assert_eq!(
+            resolve_layer(Layer::TopCourtyard, &resolutions),
+            Layer::TopCourtyard
+        );
+        assert_eq!(
+            resolve_layer(Layer::Top3DBody, &resolutions),
+            Layer::Mechanical13
+        );
     }
 
     #[test]
