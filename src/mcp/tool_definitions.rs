@@ -43,6 +43,7 @@ fn tool_title(name: &str) -> &'static str {
         "merge_libraries" => "Merge libraries",
         "write_libpkg" => "Write a LibPkg project",
         "write_schdoc" => "Write a schematic sheet",
+        "read_schdoc" => "Read a schematic sheet",
         "export_library" => "Export a library",
         "import_library" => "Import a library",
         "validate_library" => "Validate a library",
@@ -1453,7 +1454,44 @@ impl McpServer {
                 }),
             },
             Self::write_schdoc_definition(),
+            Self::read_schdoc_definition(),
         ]
+    }
+
+    /// The `read_schdoc` schema (issue #648).
+    fn read_schdoc_definition() -> ToolDefinition {
+        ToolDefinition {
+            name: "read_schdoc".to_string(),
+            title: None,
+            annotations: None,
+            example: Some(json!({
+                "name": "read_schdoc",
+                "arguments": { "filepath": "./Power.SchDoc" }
+            })),
+            description: Some(
+                "Read a schematic sheet (.SchDoc), one Altium saved or one write_schdoc wrote, \
+                 in the JSON shape write_schdoc takes: sheet settings and parameters, \
+                 components (library name, designator, comment, placement, parameters, \
+                 footprint and, unless include_pins is false, each pin's body_end and tip on \
+                 the sheet), wires, net labels, power ports, ports, junctions, No-ERC markers, \
+                 texts, lines, rectangles and text frames. Objects of other kinds (sheet \
+                 symbols, buses, harnesses, images, …) are counted under other_objects. It \
+                 also returns the nets the geometry makes, unconnected pins and the same \
+                 warnings write_schdoc gives, using Altium's default project options: net \
+                 labels name nets before power ports, ports do not name nets, and nets are \
+                 worked out within this sheet only. To write a sheet back, give each component its \
+                 library_path (reported only when the sheet records one)."
+                    .to_string(),
+            ),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "filepath": { "type": "string", "description": "Path of the .SchDoc to read" },
+                    "include_pins": { "type": "boolean", "description": "List each component's pins (default true); false keeps a large sheet's answer short, nets still listed" }
+                },
+                "required": ["filepath"]
+            }),
+        }
     }
 
     /// The `write_schdoc` schema (issue #648).
@@ -1543,7 +1581,8 @@ impl McpServer {
                                 "mirrored": { "type": "boolean", "description": "Mirror left to right, after rotating" },
                                 "part": { "type": "integer", "minimum": 1, "description": "The unit to place, for multi-unit symbols (default 1)" },
                                 "display_mode": { "type": "integer", "minimum": 0, "description": "Alternate view (default 0, the normal one)" },
-                                "parameters": { "type": "object", "description": "Parameters to set, name: text. One the symbol lacks is added hidden." }
+                                "parameters": { "type": "object", "description": "Parameters to set, name: text. One the symbol lacks is added hidden." },
+                                "text_positions": { "type": "object", "description": "Where to put texts, name: [x, y] (schematic units), e.g. {\"Designator\": [310, 420], \"Comment\": [310, 410]}. A text given here is shown and fixed there; the others are placed beside the body." }
                             },
                             "required": ["library_path", "name", "x", "y"]
                         }
@@ -1591,7 +1630,7 @@ impl McpServer {
                     },
                     "ports": {
                         "type": "array",
-                        "description": "Horizontal ports; a port connects at either end (x, y) and (x + width, y).",
+                        "description": "Ports; a port connects at either end: (x, y) and (x + width, y), or (x, y + width) when vertical. Ports join same-named ports but do not name nets (Altium's default).",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -1600,13 +1639,63 @@ impl McpServer {
                                 "y": { "type": "number", "description": "Y, schematic units" },
                                 "width": { "type": "number", "description": "Length, schematic units (default 50)" },
                                 "io_type": { "type": "string", "description": "unspecified, output, input or bidirectional" },
-                                "arrows": { "type": "string", "description": "none, left, right or left_right (default)" }
+                                "orientation": { "type": "string", "description": "horizontal (default: from x, y to the right) or vertical (from x, y upwards)" },
+                                "arrows": { "type": "string", "description": "For io_type unspecified only (a typed port's arrows follow its I/O type, as Altium draws them). Horizontal: none, left, right or left_right (default). Vertical: none, top, bottom or top_bottom (default)." }
                             },
                             "required": ["name", "x", "y"]
                         }
                     },
                     "junctions": { "type": "array", "description": "Junction dots: join the wires that pass through the point", "items": point("Junction") },
                     "no_erc": { "type": "array", "description": "No-ERC markers, e.g. on a pin tip left unconnected on purpose", "items": point("Marker") },
+                    "lines": {
+                        "type": "array",
+                        "description": "Graphic lines (no electrical meaning)",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "points": { "type": "array", "description": "Vertices [[x, y], ...], at least two, schematic units", "items": { "type": "array", "items": { "type": "number" } } },
+                                "line_width": { "type": "integer", "minimum": 0, "maximum": 3, "description": "0 smallest, 1 small (default), 2 medium, 3 large" },
+                                "color": { "type": "integer", "minimum": 0, "maximum": 16_777_215, "description": "BGR colour (default blue, 16711680)" }
+                            },
+                            "required": ["points"]
+                        }
+                    },
+                    "rectangles": {
+                        "type": "array",
+                        "description": "Graphic rectangles (no electrical meaning)",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "x1": { "type": "number", "description": "One corner X, schematic units" },
+                                "y1": { "type": "number", "description": "One corner Y" },
+                                "x2": { "type": "number", "description": "The opposite corner X" },
+                                "y2": { "type": "number", "description": "The opposite corner Y" },
+                                "line_width": { "type": "integer", "minimum": 0, "maximum": 3, "description": "0 smallest, 1 small (default), 2 medium, 3 large" },
+                                "color": { "type": "integer", "minimum": 0, "maximum": 16_777_215, "description": "BGR border colour (default blue, 16711680)" },
+                                "fill_color": { "type": "integer", "minimum": 0, "maximum": 16_777_215, "description": "BGR fill colour; omit for no fill" }
+                            },
+                            "required": ["x1", "y1", "x2", "y2"]
+                        }
+                    },
+                    "text_frames": {
+                        "type": "array",
+                        "description": "Text frames: notes in a box, several lines",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "x1": { "type": "number", "description": "One corner X, schematic units" },
+                                "y1": { "type": "number", "description": "One corner Y" },
+                                "x2": { "type": "number", "description": "The opposite corner X" },
+                                "y2": { "type": "number", "description": "The opposite corner Y" },
+                                "text": { "type": "string", "description": "Text; \\n starts a new line" },
+                                "border": { "type": "boolean", "description": "Draw the border (default true)" },
+                                "fill_color": { "type": "integer", "minimum": 0, "maximum": 16_777_215, "description": "BGR fill colour; omit for a transparent frame" },
+                                "word_wrap": { "type": "boolean", "description": "Wrap at the right edge (default true)" },
+                                "alignment": { "type": "string", "description": "left (default), center or right" }
+                            },
+                            "required": ["x1", "y1", "x2", "y2", "text"]
+                        }
+                    },
                     "texts": {
                         "type": "array",
                         "description": "Free text, no electrical meaning",

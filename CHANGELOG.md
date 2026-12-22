@@ -13,13 +13,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`write_schdoc` writes schematic sheets (#648).** It places symbols from
   `.SchLib` files (any part and alternate view, turned in quarter turns and
-  mirrored), and draws wires, net labels, power ports, ports, junctions,
-  No-ERC markers and free text on a new `.SchDoc`. The agent gives every
-  coordinate; the response echoes each placed pin's tip and the nets the
-  geometry makes, and warns about dangling wire ends, floating labels,
-  off-grid points and pins left unconnected. A placed symbol carries exactly
-  the records its library stores. `dry_run` reports all this without
-  writing. The format follows AltiumSharp and python-altium.
+  mirrored) and draws wires, net labels, power ports, ports (horizontal or
+  vertical), junctions, No-ERC markers, free text, text frames, lines and
+  rectangles on a new `.SchDoc`. The agent gives every coordinate, and may
+  place a part's designator and parameters itself; otherwise they stack
+  beside the body as Altium lays them out. The response echoes each placed
+  pin's tip and the nets the geometry makes, named as Altium's default
+  project options name them. It warns about dangling wire ends, floating
+  labels, pins that meet with no wire, one-pin nets, off-grid points,
+  several names on one net, unplaced parts of multi-part components and
+  descriptions over 256 characters. A placed symbol carries the records its
+  library stores. `dry_run` reports all this without writing. The format
+  follows AltiumSharp and python-altium; sheets were checked by opening and
+  compiling them in Altium Designer 26.12.
+- **`read_schdoc` reads schematic sheets (#648)**, ones Altium saved as well
+  as ones `write_schdoc` wrote, into the JSON shape `write_schdoc` takes,
+  with each pin's place on the sheet and the nets the geometry makes. Kinds
+  of object it does not write (sheet symbols, buses, harnesses, images) are
+  counted. A sheet read and written back gives the same sheet.
 
 ## [1.5.2] - 2026-12-20
 

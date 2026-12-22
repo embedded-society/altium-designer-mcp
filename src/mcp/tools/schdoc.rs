@@ -10,9 +10,12 @@ use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
-use crate::altium::schdoc::netlist::{self, Input};
+use crate::altium::schdoc::colour as schdoc_colour;
+use crate::altium::schdoc::netlist::{self, Input, Point};
 use crate::altium::schdoc::record::{to_raw, to_units, Raw, RAW_PER_UNIT};
-use crate::altium::schdoc::{Placement, SchDoc, SheetSettings, POWER_STYLES, SHEET_STYLES};
+use crate::altium::schdoc::{
+    Placement, SchDoc, SheetSettings, TextFrame, POWER_STYLES, SHEET_STYLES,
+};
 use crate::altium::schlib::SchLib;
 use crate::mcp::server::{McpServer, ToolCallResult};
 
@@ -41,6 +44,7 @@ pub const COMPONENT_KEYS: &[&str] = &[
     "part",
     "display_mode",
     "parameters",
+    "text_positions",
 ];
 /// Keys of a `wires` item.
 pub const WIRE_KEYS: &[&str] = &["points"];
@@ -49,11 +53,43 @@ pub const NET_LABEL_KEYS: &[&str] = &["text", "x", "y", "rotation"];
 /// Keys of a `power_ports` item.
 pub const POWER_PORT_KEYS: &[&str] = &["net", "x", "y", "style", "direction", "show_net_name"];
 /// Keys of a `ports` item.
-pub const PORT_KEYS: &[&str] = &["name", "x", "y", "width", "io_type", "arrows"];
+pub const PORT_KEYS: &[&str] = &[
+    "name",
+    "x",
+    "y",
+    "width",
+    "io_type",
+    "arrows",
+    "orientation",
+];
 /// Keys of a `junctions` / `no_erc` item.
 pub const POINT_KEYS: &[&str] = &["x", "y"];
 /// Keys of a `texts` item.
 pub const TEXT_KEYS: &[&str] = &["text", "x", "y", "rotation"];
+/// Keys of a `lines` item.
+pub const LINE_KEYS: &[&str] = &["points", "line_width", "color"];
+/// Keys of a `rectangles` item.
+pub const RECTANGLE_KEYS: &[&str] = &["x1", "y1", "x2", "y2", "line_width", "color", "fill_color"];
+/// Keys of a `text_frames` item.
+pub const TEXT_FRAME_KEYS: &[&str] = &[
+    "x1",
+    "y1",
+    "x2",
+    "y2",
+    "text",
+    "border",
+    "fill_color",
+    "word_wrap",
+    "alignment",
+];
+/// Text-frame alignments, in Altium's order.
+pub const ALIGNMENTS: &[&str] = &["center", "left", "right"];
+/// Port orientations.
+pub const PORT_ORIENTATIONS: &[&str] = &["horizontal", "vertical"];
+/// Arrow styles of a vertical port, in Altium's order.
+pub const PORT_ARROWS_VERTICAL: &[&str] = &["none", "top", "bottom", "top_bottom"];
+/// The longest description the Altium 365 library importer takes.
+pub const MAX_DESCRIPTION: usize = 256;
 
 /// Port I/O types, in Altium's order.
 pub const PORT_IO_TYPES: &[&str] = &["unspecified", "output", "input", "bidirectional"];
@@ -87,6 +123,58 @@ fn point(item: &Value, what: &str) -> Result<(Raw, Raw), Fail> {
         to_raw(number(item, "x", what)?),
         to_raw(number(item, "y", what)?),
     ))
+}
+
+/// `[[x, y], …]` under `key`, in raw units.
+fn points(item: &Value, key: &str, what: &str) -> Result<Vec<(Raw, Raw)>, Fail> {
+    let list = item
+        .get(key)
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("{what} needs '{key}': [[x, y], …]"))?;
+    list.iter()
+        .map(|p| {
+            let pair = p.as_array().filter(|a| a.len() == 2);
+            pair.and_then(|a| Some((to_raw(a[0].as_f64()?), to_raw(a[1].as_f64()?))))
+                .ok_or_else(|| format!("{what}: each point must be [x, y]"))
+        })
+        .collect()
+}
+
+/// A BGR colour under `key` (as `write_schlib` takes them), if given.
+fn colour(item: &Value, key: &str, what: &str) -> Result<Option<u32>, Fail> {
+    item.get(key).map_or(Ok(None), |v| {
+        v.as_u64()
+            .and_then(|c| u32::try_from(c).ok())
+            .filter(|c| *c <= 0x00FF_FFFF)
+            .map(Some)
+            .ok_or_else(|| format!("{what}: '{key}' must be a BGR colour, 0 to 16777215"))
+    })
+}
+
+/// A line width 0 (smallest) to 3 (large) under `line_width`, default 1.
+fn line_width(item: &Value, what: &str) -> Result<u8, Fail> {
+    item.get("line_width").map_or(Ok(1), |v| {
+        v.as_u64()
+            .filter(|w| *w <= 3)
+            .and_then(|w| u8::try_from(w).ok())
+            .ok_or_else(|| format!("{what}: 'line_width' must be 0, 1, 2 or 3"))
+    })
+}
+
+/// The corners `x1, y1` and `x2, y2`, which must span an area.
+fn corners(item: &Value, what: &str) -> Result<(Point, Point), Fail> {
+    let a = (
+        to_raw(number(item, "x1", what)?),
+        to_raw(number(item, "y1", what)?),
+    );
+    let b = (
+        to_raw(number(item, "x2", what)?),
+        to_raw(number(item, "y2", what)?),
+    );
+    if a.0 == b.0 || a.1 == b.1 {
+        return Err(format!("{what}: the corners must differ in both x and y"));
+    }
+    Ok((a, b))
 }
 
 fn string<'a>(item: &'a Value, key: &str, what: &str) -> Result<&'a str, Fail> {
@@ -144,6 +232,27 @@ fn string_map(value: Option<&Value>, what: &str) -> Result<Vec<(String, String)>
         .collect()
 }
 
+/// `{"Designator": [x, y], "Comment": [x, y], …}`, in raw units.
+fn text_positions(value: Option<&Value>, what: &str) -> Result<Vec<(String, Point)>, Fail> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let Some(object) = value.as_object() else {
+        return Err(format!(
+            "{what}: 'text_positions' must be an object of name: [x, y]"
+        ));
+    };
+    object
+        .iter()
+        .map(|(name, at)| {
+            let pair = at.as_array().filter(|a| a.len() == 2);
+            pair.and_then(|a| Some((to_raw(a[0].as_f64()?), to_raw(a[1].as_f64()?))))
+                .map(|at| (name.clone(), at))
+                .ok_or_else(|| format!("{what}: text_positions '{name}' must be [x, y]"))
+        })
+        .collect()
+}
+
 fn items<'a>(arguments: &'a Value, key: &str) -> Result<&'a [Value], Fail> {
     match arguments.get(key) {
         None => Ok(&[]),
@@ -152,8 +261,19 @@ fn items<'a>(arguments: &'a Value, key: &str) -> Result<&'a [Value], Fail> {
     }
 }
 
-fn units_point((x, y): (Raw, Raw)) -> Value {
-    json!([to_units(x), to_units(y)])
+/// A coordinate in schematic units for a response: a whole number as an
+/// integer, else a decimal.
+pub(super) fn units_number(raw: Raw) -> Value {
+    if raw % RAW_PER_UNIT == 0 {
+        json!(raw / RAW_PER_UNIT)
+    } else {
+        json!(to_units(raw))
+    }
+}
+
+/// A point `[x, y]` in schematic units for a response.
+pub(super) fn units_point((x, y): (Raw, Raw)) -> Value {
+    json!([units_number(x), units_number(y)])
 }
 
 fn sheet_settings(arguments: &Value) -> Result<(SheetSettings, Vec<(String, String)>), Fail> {
@@ -228,6 +348,7 @@ fn build(server: &McpServer, arguments: &Value) -> Result<Built, Fail> {
     let mut components = Vec::new();
     let mut errors = Vec::new();
     let mut libraries: HashMap<String, SchLib> = HashMap::new();
+    let mut notes: Vec<String> = Vec::new();
     // designator -> (library, symbol, parts placed, the symbol's part count)
     let mut designators: BTreeMap<String, (String, String, Vec<u32>, u32)> = BTreeMap::new();
 
@@ -278,6 +399,7 @@ fn build(server: &McpServer, arguments: &Value) -> Result<Built, Fail> {
                 .and_then(Value::as_str)
                 .map(str::to_string),
             parameters: string_map(item.get("parameters"), &what)?,
+            text_positions: text_positions(item.get("text_positions"), &what)?,
             source_library: Path::new(library_path)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -286,6 +408,27 @@ fn build(server: &McpServer, arguments: &Value) -> Result<Built, Fail> {
         let pins = doc
             .place(library, symbol, &placement)
             .map_err(|e| format!("{what}: {e}"))?;
+
+        // Descriptions the Altium 365 importer refuses, once per text.
+        let given = placement
+            .parameters
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("Description"))
+            .map(|(_, v)| v.as_str());
+        for description in [Some(symbol.description.as_str()), given]
+            .into_iter()
+            .flatten()
+        {
+            let length = description.chars().count();
+            let note = format!(
+                "{what} ({}): its description is {length} characters, over the \
+                 {MAX_DESCRIPTION} the Altium 365 importer takes",
+                symbol.name
+            );
+            if length > MAX_DESCRIPTION && !notes.contains(&note) {
+                notes.push(note);
+            }
+        }
 
         let shown = designator
             .clone()
@@ -405,12 +548,34 @@ fn build(server: &McpServer, arguments: &Value) -> Result<Built, Fail> {
             return Err(format!("{what}: width must be positive"));
         }
         let io = choice(item, "io_type", PORT_IO_TYPES, 0, &what)?;
-        let arrows = choice(item, "arrows", PORT_ARROWS, 3, &what)?;
+        let vertical = choice(item, "orientation", PORT_ORIENTATIONS, 0, &what)? == 1;
+        let arrow_names = if vertical {
+            PORT_ARROWS_VERTICAL
+        } else {
+            PORT_ARROWS
+        };
+        let chosen = choice(item, "arrows", arrow_names, 3, &what)?;
+        // Altium draws a typed port's arrows from its I/O type, and drops
+        // any other style when it saves the sheet.
+        let arrows = if io == 0 {
+            chosen
+        } else {
+            if item.get("arrows").is_some() {
+                notes.push(format!(
+                    "{what}: 'arrows' is ignored on a port with an io_type: Altium draws \
+                     its arrows from the I/O type"
+                ));
+            }
+            0
+        };
         #[allow(clippy::cast_possible_truncation)]
-        doc.add_port(at, name, io as u8, arrows as u8, width);
-        input
-            .ports
-            .push((name.to_string(), [at, (at.0 + width, at.1)]));
+        doc.add_port(at, name, io as u8, arrows as u8, width, vertical);
+        let far_end = if vertical {
+            (at.0, at.1 + width)
+        } else {
+            (at.0 + width, at.1)
+        };
+        input.ports.push((name.to_string(), [at, far_end]));
     }
 
     for (key, junction) in [("junctions", true), ("no_erc", false)] {
@@ -438,9 +603,53 @@ fn build(server: &McpServer, arguments: &Value) -> Result<Built, Fail> {
         );
     }
 
+    for (i, item) in items(arguments, "lines")?.iter().enumerate() {
+        let what = format!("lines[{i}]");
+        check_keys(item, LINE_KEYS, &what)?;
+        let line = points(item, "points", &what)?;
+        if line.windows(2).any(|s| s[0] == s[1]) {
+            return Err(format!("{what}: two consecutive points are the same"));
+        }
+        let colour = colour(item, "color", &what)?.unwrap_or(schdoc_colour::GRAPHIC);
+        doc.add_line(&line, line_width(item, &what)?, colour)
+            .map_err(|e| format!("{what}: {e}"))?;
+    }
+
+    for (i, item) in items(arguments, "rectangles")?.iter().enumerate() {
+        let what = format!("rectangles[{i}]");
+        check_keys(item, RECTANGLE_KEYS, &what)?;
+        let (a, b) = corners(item, &what)?;
+        let colour = colour(item, "color", &what)?.unwrap_or(schdoc_colour::GRAPHIC);
+        doc.add_rectangle(
+            a,
+            b,
+            line_width(item, &what)?,
+            colour,
+            self::colour(item, "fill_color", &what)?,
+        );
+    }
+
+    for (i, item) in items(arguments, "text_frames")?.iter().enumerate() {
+        let what = format!("text_frames[{i}]");
+        check_keys(item, TEXT_FRAME_KEYS, &what)?;
+        let (a, b) = corners(item, &what)?;
+        let frame = TextFrame {
+            text: string(item, "text", &what)?.to_string(),
+            border: item.get("border").and_then(Value::as_bool).unwrap_or(true),
+            fill: colour(item, "fill_color", &what)?,
+            word_wrap: item
+                .get("word_wrap")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            #[allow(clippy::cast_possible_truncation)]
+            alignment: choice(item, "alignment", ALIGNMENTS, 1, &what)? as u8,
+        };
+        doc.add_text_frame(a, b, &frame);
+    }
+
     // Parts of a multi-part component left off the sheet; Altium's compile
     // warns of the same ("has unused sub-part(s)").
-    let mut warnings = Vec::new();
+    let mut warnings = notes;
     for (designator, (_, symbol, placed, count)) in &designators {
         let unused: Vec<String> = (1..=*count)
             .filter(|part| !placed.contains(part))

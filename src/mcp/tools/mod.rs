@@ -25,6 +25,7 @@ mod query_update;
 mod read_write;
 mod render;
 mod schdoc;
+mod schdoc_read;
 mod schlib_manage;
 mod step;
 #[cfg(test)]

@@ -112,6 +112,10 @@ pub struct Placement {
     pub parameters: Vec<(String, String)>,
     /// The library file the symbol is recorded as placed from.
     pub source_library: String,
+    /// Sheet locations given for the designator (`Designator`) or a
+    /// parameter, by name, in raw units. Each one is shown there and no
+    /// longer positioned by Altium (`NotAutoPosition`).
+    pub text_positions: Vec<(String, (Raw, Raw))>,
 }
 
 /// A pin of a placed component, on the sheet.
@@ -738,14 +742,34 @@ pub fn place(
             moved_to.push(None);
             continue;
         }
+        // Altium keeps a placed part's description in the component
+        // record (ComponentDescription) and drops a Description parameter
+        // when it saves the sheet; leave it out, as Altium would.
+        if record::record_type(&r) == "41" && is_named(&r, "Description") && owner == 0 {
+            moved_to.push(None);
+            continue;
+        }
         let owner_part = record::get_int(&r, "OwnerPartId");
         let shown = (owner_part <= 0 || owner_part == i64::from(part))
             && record::get_int(&r, "OwnerPartDisplayMode") == i64::from(mode);
         if owner == 0 && shown {
             grow_by_record(&mut body, &r);
         }
+        // A text whose place is given is left out of the layout.
+        let text_name = match record::record_type(&r) {
+            "34" => Some("Designator"),
+            "41" => record::get(&r, "Name"),
+            _ => None,
+        };
+        let positioned = text_name.is_some_and(|name| {
+            placement
+                .text_positions
+                .iter()
+                .any(|(given, _)| given.eq_ignore_ascii_case(name))
+        });
         let auto_text = owner == 0
-            && matches!(record::record_type(&r), "34" | "41")
+            && text_name.is_some()
+            && !positioned
             && !record::get_bool(&r, "IsHidden")
             && !record::get_bool(&r, "NotAutoPosition");
         if auto_text {
@@ -788,6 +812,14 @@ pub fn place(
 
     if let Some(body) = body {
         lay_out_texts(&mut group, &auto_texts, body, &t);
+    }
+
+    // A description given sets the component's own.
+    for (i, (name, value)) in placement.parameters.iter().enumerate() {
+        if name.eq_ignore_ascii_case("Description") {
+            record::set_text(&mut group.records[0].0, "ComponentDescription", value);
+            applied[i] = true;
+        }
     }
 
     // A designator for a symbol whose library has none.
@@ -834,6 +866,27 @@ pub fn place(
         record::push_text(&mut r, "Name", name);
         record::push(&mut r, "UniqueID", &crate::util::generate_unique_id());
         group.records.push((r, Some(0)));
+    }
+
+    // Texts at the places given.
+    for (name, at) in &placement.text_positions {
+        let found = group.records.iter_mut().find(|(r, owner)| {
+            *owner == Some(0)
+                && match record::record_type(r) {
+                    "34" => name.eq_ignore_ascii_case("Designator"),
+                    "41" => is_named(r, name),
+                    _ => false,
+                }
+        });
+        let Some((r, _)) = found else {
+            return Err(invalid(format!(
+                "no designator or parameter named '{name}' to position"
+            )));
+        };
+        record::set_coord(r, "Location.X", at.0);
+        record::set_coord(r, "Location.Y", at.1);
+        record::remove(r, "IsHidden");
+        record::set_bool(r, "NotAutoPosition", true);
     }
 
     let placed = symbol

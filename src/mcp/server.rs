@@ -1292,6 +1292,7 @@ impl McpServer {
                 "write_schlib" => self.call_write_schlib(&params.arguments),
                 "write_libpkg" => self.call_write_libpkg(&params.arguments),
                 "write_schdoc" => self.call_write_schdoc(&params.arguments),
+                "read_schdoc" => self.call_read_schdoc(&params.arguments),
                 "list_components" => self.call_list_components(&params.arguments),
                 "extract_style" => self.call_extract_style(&params.arguments),
                 "get_layer_pairs" => self.call_get_layer_pairs(&params.arguments),
@@ -1421,6 +1422,7 @@ mod tests {
         for t in [
             "read_pcblib",
             "read_schlib",
+            "read_schdoc",
             "list_components",
             "get_component",
             "diff_libraries",
@@ -3415,6 +3417,7 @@ mod tests {
             "write_schlib",
             "write_libpkg",
             "write_schdoc",
+            "read_schdoc",
             "list_components",
             "extract_style",
             "get_layer_pairs",

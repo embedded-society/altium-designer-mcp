@@ -104,7 +104,7 @@ standard block as `.mcp.json` at the project root — Claude Code asks each pers
 approve it on first use.
 
 Check: `claude mcp list` shows `altium` with `✔ Connected`; inside a session, `/mcp` lists
-its 36 tools. See [`USAGE.md`](USAGE.md) for worked examples.
+its 37 tools. See [`USAGE.md`](USAGE.md) for worked examples.
 
 ## Claude Desktop
 
@@ -218,7 +218,7 @@ folder trust on first launch.
 
 Cascade panel → **MCPs** icon, or Settings → Cascade → **MCP Servers**; the file is
 `~/.codeium/windsurf/mcp_config.json` and takes the standard block. Cascade caps the
-total at 100 tools across all servers — this server's 36 fit comfortably.
+total at 100 tools across all servers — this server's 37 fit comfortably.
 
 ## Cline
 

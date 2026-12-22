@@ -25,6 +25,7 @@
 
 pub mod netlist;
 pub mod place;
+pub mod read;
 pub mod record;
 
 use std::path::Path;
@@ -252,6 +253,25 @@ pub mod colour {
     pub const NO_ERC: u32 = 0x0000_00FF;
     /// A port's fill: light yellow.
     pub const PORT_FILL: u32 = 0x0080_FFFF;
+    /// Sheet graphics (lines, rectangles): blue.
+    pub const GRAPHIC: u32 = 0x00FF_0000;
+    /// A text frame's or rectangle's fill when none is given: white.
+    pub const FRAME_FILL: u32 = 0x00FF_FFFF;
+}
+
+/// A text frame's text and look.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TextFrame {
+    /// The text; `\n` starts a new line.
+    pub text: String,
+    /// Draw the frame's border.
+    pub border: bool,
+    /// Fill colour (BGR), or `None` for a transparent frame.
+    pub fill: Option<u32>,
+    /// Wrap lines at the frame's right edge.
+    pub word_wrap: bool,
+    /// 0 centre, 1 left, 2 right.
+    pub alignment: u8,
 }
 
 /// A schematic sheet being built.
@@ -439,12 +459,23 @@ impl SchDoc {
         self.add(r);
     }
 
-    /// Adds a horizontal port: its left end at `at`, `width` long (raw
-    /// units), `io_type` 0 unspecified, 1 output, 2 input, 3 bidirectional,
-    /// `style` 0 none, 1 left, 2 right, 3 left and right.
-    pub fn add_port(&mut self, at: (Raw, Raw), name: &str, io_type: u8, style: u8, width: Raw) {
+    /// Adds a port: its left end (or, `vertical`, its bottom end) at `at`,
+    /// `width` long (raw units). `io_type` is 0 unspecified, 1 output, 2
+    /// input, 3 bidirectional. `arrows` is 0 none, 1 left, 2 right, 3 both;
+    /// on a vertical port (Altium's styles 4 to 7) 0 none, 1 top, 2
+    /// bottom, 3 both.
+    pub fn add_port(
+        &mut self,
+        at: (Raw, Raw),
+        name: &str,
+        io_type: u8,
+        arrows: u8,
+        width: Raw,
+        vertical: bool,
+    ) {
         let mut r = record::new_record("18");
         record::push(&mut r, "OwnerPartId", "-1");
+        let style = (arrows % 4) + if vertical { 4 } else { 0 };
         record::push_int(&mut r, "Style", i64::from(style));
         record::push_int(&mut r, "IOType", i64::from(io_type));
         record::push_coord(&mut r, "Width", width);
@@ -470,6 +501,119 @@ impl SchDoc {
         record::push_int(&mut r, "Color", i64::from(colour::WIRE));
         record::push(&mut r, "FontID", "1");
         record::push_text(&mut r, "Text", text);
+        record::push(&mut r, "UniqueID", &crate::util::generate_unique_id());
+        self.add(r);
+    }
+
+    /// Adds a graphic line through `points` (raw units): a line
+    /// (`RECORD=13`) for two points, a polyline (`RECORD=6`) for more.
+    /// `width` is Altium's line width (0 smallest … 3 large).
+    ///
+    /// # Errors
+    ///
+    /// A line with fewer than two points.
+    pub fn add_line(&mut self, points: &[(Raw, Raw)], width: u8, colour: u32) -> AltiumResult<()> {
+        let mut r = match points {
+            [] | [_] => {
+                return Err(AltiumError::InvalidParameter {
+                    name: "line".to_string(),
+                    message: "a line needs at least two points".to_string(),
+                })
+            }
+            [a, b] => {
+                let mut r = record::new_record("13");
+                record::push(&mut r, "OwnerPartId", "-1");
+                record::push_coord(&mut r, "Location.X", a.0);
+                record::push_coord(&mut r, "Location.Y", a.1);
+                record::push_coord(&mut r, "Corner.X", b.0);
+                record::push_coord(&mut r, "Corner.Y", b.1);
+                r
+            }
+            _ => {
+                let mut r = record::new_record("6");
+                record::push(&mut r, "OwnerPartId", "-1");
+                r
+            }
+        };
+        record::push_int(&mut r, "LineWidth", i64::from(width));
+        record::push_int(&mut r, "Color", i64::from(colour));
+        if points.len() > 2 {
+            record::push(&mut r, "LocationCount", &points.len().to_string());
+            for (i, &(x, y)) in points.iter().enumerate() {
+                record::push_coord(&mut r, &format!("X{}", i + 1), x);
+                record::push_coord(&mut r, &format!("Y{}", i + 1), y);
+            }
+        }
+        record::push(&mut r, "UniqueID", &crate::util::generate_unique_id());
+        self.add(r);
+        Ok(())
+    }
+
+    /// Adds a rectangle between corners `a` and `b` (raw units), filled with
+    /// `fill` when given.
+    pub fn add_rectangle(
+        &mut self,
+        a: (Raw, Raw),
+        b: (Raw, Raw),
+        width: u8,
+        colour: u32,
+        fill: Option<u32>,
+    ) {
+        let mut r = record::new_record("14");
+        record::push(&mut r, "OwnerPartId", "-1");
+        record::push_coord(&mut r, "Location.X", a.0.min(b.0));
+        record::push_coord(&mut r, "Location.Y", a.1.min(b.1));
+        record::push_coord(&mut r, "Corner.X", a.0.max(b.0));
+        record::push_coord(&mut r, "Corner.Y", a.1.max(b.1));
+        record::push_int(&mut r, "LineWidth", i64::from(width));
+        record::push_int(&mut r, "Color", i64::from(colour));
+        record::push_int(
+            &mut r,
+            "AreaColor",
+            i64::from(fill.unwrap_or(colour::FRAME_FILL)),
+        );
+        if fill.is_some() {
+            record::push(&mut r, "IsSolid", "T");
+        }
+        record::push(&mut r, "UniqueID", &crate::util::generate_unique_id());
+        self.add(r);
+    }
+
+    /// Adds a text frame (a note box) between corners `a` and `b` (raw
+    /// units). Lines of `text` are split at `\n`; `alignment` is 0 centre,
+    /// 1 left, 2 right.
+    pub fn add_text_frame(&mut self, a: (Raw, Raw), b: (Raw, Raw), frame: &TextFrame) {
+        let mut r = record::new_record("28");
+        record::push(&mut r, "OwnerPartId", "-1");
+        record::push_coord(&mut r, "Location.X", a.0.min(b.0));
+        record::push_coord(&mut r, "Location.Y", a.1.min(b.1));
+        record::push_coord(&mut r, "Corner.X", a.0.max(b.0));
+        record::push_coord(&mut r, "Corner.Y", a.1.max(b.1));
+        record::push(&mut r, "LineWidth", "0");
+        record::push_int(&mut r, "Color", 0);
+        record::push_int(
+            &mut r,
+            "AreaColor",
+            i64::from(frame.fill.unwrap_or(colour::FRAME_FILL)),
+        );
+        record::push_int(&mut r, "TextColor", i64::from(colour::WIRE));
+        record::push(&mut r, "FontID", "1");
+        if frame.fill.is_some() {
+            record::push(&mut r, "IsSolid", "T");
+        }
+        if frame.border {
+            record::push(&mut r, "ShowBorder", "T");
+        }
+        record::push_int(&mut r, "Alignment", i64::from(frame.alignment));
+        if frame.word_wrap {
+            record::push(&mut r, "WordWrap", "T");
+        }
+        record::push(&mut r, "ClipToRect", "T");
+        record::push_text(
+            &mut r,
+            "Text",
+            &frame.text.replace("\r\n", "\n").replace('\n', "~1"),
+        );
         record::push(&mut r, "UniqueID", &crate::util::generate_unique_id());
         self.add(r);
     }

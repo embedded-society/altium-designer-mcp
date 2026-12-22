@@ -11,7 +11,7 @@ Every tool the **altium-designer-mcp** server exposes, rendered from the tool
 definitions served over `tools/list`. Coordinates are millimetres for `.PcbLib`
 footprints and schematic units (10 units = 1 grid square) for `.SchLib` symbols.
 
-_36 tools._
+_37 tools._
 
 ## `read_pcblib`
 
@@ -452,14 +452,46 @@ This creates a new sheet; it does not edit an existing one (overwrite replaces i
 | `dry_run` | boolean | no | Place everything and report pins, nets and warnings without writing the file |
 | `filepath` | string | yes | Path of the .SchDoc to write |
 | `junctions` | array<object> | no | Junction dots: join the wires that pass through the point |
+| `lines` | array<object> | no | Graphic lines (no electrical meaning) |
 | `net_labels` | array<object> | no | Net labels; the label connects at x, y (on a wire or a pin tip). |
 | `no_erc` | array<object> | no | No-ERC markers, e.g. on a pin tip left unconnected on purpose |
 | `overwrite` | boolean | no | Replace an existing file (a timestamped .bak is kept). Default false: an existing file is refused. |
-| `ports` | array<object> | no | Horizontal ports; a port connects at either end (x, y) and (x + width, y). |
+| `ports` | array<object> | no | Ports; a port connects at either end: (x, y) and (x + width, y), or (x, y + width) when vertical. Ports join same-named ports but do not name nets (Altium's default). |
 | `power_ports` | array<object> | no | Power ports; ports of the same net name are one net. |
+| `rectangles` | array<object> | no | Graphic rectangles (no electrical meaning) |
 | `sheet` | object | no | Sheet settings. Default: A4 landscape, 10-unit grids, border and title block on. |
+| `text_frames` | array<object> | no | Text frames: notes in a box, several lines |
 | `texts` | array<object> | no | Free text, no electrical meaning |
 | `wires` | array<object> | no | Wires. A wire connects at its vertices; points must be distinct in sequence. |
+
+## `read_schdoc`
+
+**Read a schematic sheet** — read-only
+
+Read a schematic sheet (.SchDoc), one Altium saved or one write_schdoc wrote, in the JSON shape write_schdoc takes: sheet settings and parameters, components (library
+name, designator, comment, placement, parameters, footprint and, unless include_pins is false, each pin's body_end and tip on the sheet), wires, net labels, power ports,
+ports, junctions, No-ERC markers, texts, lines, rectangles and text frames. Objects of other kinds (sheet symbols, buses, harnesses, images, …) are counted under
+other_objects. It also returns the nets the geometry makes, unconnected pins and the same warnings write_schdoc gives, using Altium's default project options: net labels
+name nets before power ports, ports do not name nets, and nets are worked out within this sheet only. To write a sheet back, give each component its library_path
+(reported only when the sheet records one).
+
+**Example**
+
+```json
+{
+    "arguments": {
+        "filepath": "./Power.SchDoc"
+    },
+    "name": "read_schdoc"
+}
+```
+
+**Parameters**
+
+| Name | Type | Required | Description |
+| --- | --- | --- | --- |
+| `filepath` | string | yes | Path of the .SchDoc to read |
+| `include_pins` | boolean | no | List each component's pins (default true); false keeps a large sheet's answer short, nets still listed |
 
 ## `delete_component`
 

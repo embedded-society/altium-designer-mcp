@@ -291,3 +291,91 @@ fn a_multi_part_component_with_parts_left_off_is_warned_about() {
         "{warnings}"
     );
 }
+
+#[test]
+fn graphics_frames_vertical_ports_and_long_descriptions() {
+    let dir = test_temp_dir();
+    let server = create_test_server(dir.path());
+    let lib = dir.path().join("long.SchLib");
+    let mut library = crate::altium::SchLib::new();
+    let mut symbol = crate::altium::schlib::Symbol::new("LONG");
+    symbol.designator = "U?".to_string();
+    symbol.description = "x".repeat(300);
+    symbol.add_pin(crate::altium::schlib::Pin::new(
+        "A",
+        "1",
+        0,
+        0,
+        10,
+        crate::altium::schlib::PinOrientation::Down,
+    ));
+    library.add(symbol);
+    library.save(&lib).expect("library");
+
+    let path = dir.path().join("objects.SchDoc");
+    let result = server.call_write_schdoc(&json!({
+        "filepath": path.to_str().unwrap(),
+        "components": [
+            { "library_path": lib.to_str().unwrap(), "name": "LONG", "designator": "U1",
+              "x": 100, "y": 200, "text_positions": { "Designator": [120, 210] } }
+        ],
+        "ports": [
+            { "name": "IN", "x": 100, "y": 140, "width": 50, "orientation": "vertical", "arrows": "top" }
+        ],
+        "lines": [ { "points": [[300, 300], [400, 300], [400, 350]], "line_width": 2 } ],
+        "rectangles": [ { "x1": 290, "y1": 290, "x2": 420, "y2": 360, "fill_color": 12_632_256 } ],
+        "text_frames": [ { "x1": 500, "y1": 300, "x2": 700, "y2": 360, "text": "Note\nline two" } ]
+    }));
+    assert!(!result.is_error, "{}", get_result_text(&result));
+    let json = parse_result_json(&result);
+    // The pin's tip (100, 190) is the vertical port's top end (100, 140 + 50).
+    let tip = tip(&json, 0, "1");
+    assert_eq!(tip, (100.0, 190.0));
+    let net = &json["nets"][0];
+    assert_eq!(net["ports"], json!(["IN"]));
+    assert_eq!(net["pins"], json!(["U1.1"]));
+    let warnings = json["warnings"].to_string();
+    assert!(
+        warnings.contains("description is 300 characters"),
+        "{warnings}"
+    );
+
+    // Bad graphics are refused.
+    for bad in [
+        json!({ "lines": [ { "points": [[0, 0]] } ] }),
+        json!({ "rectangles": [ { "x1": 0, "y1": 0, "x2": 0, "y2": 10 } ] }),
+        json!({ "text_frames": [ { "x1": 0, "y1": 0, "x2": 10, "y2": 10, "text": "" } ] }),
+        json!({ "ports": [ { "name": "P", "x": 0, "y": 0, "orientation": "vertical", "arrows": "left" } ] }),
+        json!({ "lines": [ { "points": [[0, 0], [5, 0]], "line_width": 4 } ] }),
+    ] {
+        let mut args = bad.clone();
+        args["filepath"] = json!(dir.path().join("bad.SchDoc").to_str().unwrap());
+        assert!(server.call_write_schdoc(&args).is_error, "accepted {bad}");
+    }
+}
+
+#[test]
+fn a_typed_port_takes_its_arrows_from_its_io_type() {
+    let dir = test_temp_dir();
+    let server = create_test_server(dir.path());
+    let path = dir.path().join("ports.SchDoc");
+    let result = server.call_write_schdoc(&json!({
+        "filepath": path.to_str().unwrap(),
+        "ports": [
+            { "name": "EN", "x": 100, "y": 100, "io_type": "input", "arrows": "right" },
+            { "name": "FREE", "x": 100, "y": 200, "arrows": "left" }
+        ]
+    }));
+    assert!(!result.is_error, "{}", get_result_text(&result));
+    let warnings = parse_result_json(&result)["warnings"].to_string();
+    assert!(
+        warnings.contains("ports[0]: 'arrows' is ignored"),
+        "{warnings}"
+    );
+    assert!(!warnings.contains("ports[1]"), "{warnings}");
+
+    let read = server.call_read_schdoc(&json!({ "filepath": path.to_str().unwrap() }));
+    let ports = parse_result_json(&read)["ports"].clone();
+    assert_eq!(ports[0]["arrows"], "none");
+    assert_eq!(ports[1]["arrows"], "left");
+}

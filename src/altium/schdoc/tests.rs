@@ -292,7 +292,7 @@ fn wires_labels_ports_and_markers_are_written() {
     doc.add_power_port((0, 0), "GND", 4, 3, true);
     doc.add_junction((10 * U, 0));
     doc.add_no_erc((20 * U, 20 * U));
-    doc.add_port((30 * U, 0), "SDA", 3, 3, 50 * U);
+    doc.add_port((30 * U, 0), "SDA", 3, 3, 50 * U, false);
     doc.add_text((0, 40 * U), "note", 0);
     assert!(doc.add_wire(&[(0, 0)]).is_err());
     let records = read_back(&doc);
@@ -465,4 +465,128 @@ fn an_unturned_part_keeps_its_texts_as_stored() {
     let records = read_back(&doc);
     assert_eq!(text_at(&records, "Designator"), (90 * U, 107 * U));
     assert_eq!(text_at(&records, "Value"), (90 * U, 77 * U));
+}
+
+#[test]
+fn lines_rectangles_and_text_frames_are_sheet_objects() {
+    let mut doc = SchDoc::default();
+    doc.add_line(&[(0, 0), (10 * U, 0)], 1, colour::GRAPHIC)
+        .unwrap();
+    doc.add_line(&[(0, 0), (10 * U, 0), (10 * U, 10 * U)], 2, colour::GRAPHIC)
+        .unwrap();
+    assert!(doc.add_line(&[(0, 0)], 1, colour::GRAPHIC).is_err());
+    doc.add_rectangle((50 * U, 40 * U), (20 * U, 10 * U), 0, 0, Some(0x00C0_FFFF));
+    doc.add_text_frame(
+        (100 * U, 100 * U),
+        (200 * U, 150 * U),
+        &TextFrame {
+            text: "first\nsecond".to_string(),
+            border: true,
+            fill: None,
+            word_wrap: true,
+            alignment: 1,
+        },
+    );
+    let records = read_back(&doc);
+
+    let line = of_type(&records, "13")[0].1;
+    assert_eq!(record::get_coord(line, "Corner.X"), 10 * U);
+    assert!(record::get(line, "OwnerIndex").is_none());
+    let polyline = of_type(&records, "6")[0].1;
+    assert_eq!(record::get_int(polyline, "LocationCount"), 3);
+    assert_eq!(record::get_coord(polyline, "Y3"), 10 * U);
+
+    // Corners are stored lowest first.
+    let rectangle = of_type(&records, "14")[0].1;
+    assert_eq!(record::get_coord(rectangle, "Location.X"), 20 * U);
+    assert_eq!(record::get_coord(rectangle, "Corner.Y"), 40 * U);
+    assert!(record::get_bool(rectangle, "IsSolid"));
+
+    let frame = of_type(&records, "28")[0].1;
+    assert_eq!(record::get(frame, "Text"), Some("first~1second"));
+    assert!(record::get_bool(frame, "ShowBorder"));
+    assert!(!record::get_bool(frame, "IsSolid"));
+    assert_eq!(record::get_int(frame, "Alignment"), 1);
+}
+
+#[test]
+fn a_vertical_port_uses_the_vertical_styles() {
+    let mut doc = SchDoc::default();
+    doc.add_port((0, 0), "UP", 2, 1, 50 * U, true);
+    doc.add_port((0, 0), "FLAT", 2, 1, 50 * U, false);
+    let records = read_back(&doc);
+    let ports = of_type(&records, "18");
+    assert_eq!(record::get_int(ports[0].1, "Style"), 5);
+    assert_eq!(record::get_int(ports[1].1, "Style"), 1);
+}
+
+#[test]
+fn a_given_text_position_is_kept_and_shown() {
+    let lib = library(labelled_symbol());
+    let mut doc = SchDoc::default();
+    let mut at = placement(100, 100, 1, false);
+    at.parameters = vec![("Tolerance".to_string(), "1%".to_string())];
+    at.text_positions = vec![
+        ("designator".to_string(), (300 * U, 310 * U)),
+        ("Tolerance".to_string(), (300 * U, 290 * U)),
+    ];
+    doc.place(&lib, lib.get("TWO_PIN").unwrap(), &at).unwrap();
+    let records = read_back(&doc);
+    assert_eq!(text_at(&records, "Designator"), (300 * U, 310 * U));
+    let tolerance = records
+        .iter()
+        .find(|r| record::get(r, "Name") == Some("Tolerance"))
+        .unwrap();
+    assert_eq!(record::get_coord(tolerance, "Location.Y"), 290 * U);
+    assert!(!record::get_bool(tolerance, "IsHidden"));
+    assert!(record::get_bool(tolerance, "NotAutoPosition"));
+    // The texts left to Altium still stack beside the turned body.
+    assert_eq!(text_at(&records, "Comment"), (110 * U, 100 * U));
+
+    let mut missing = placement(0, 0, 0, false);
+    missing.text_positions = vec![("Nope".to_string(), (0, 0))];
+    assert!(doc
+        .place(&lib, lib.get("TWO_PIN").unwrap(), &missing)
+        .is_err());
+}
+
+#[test]
+fn a_description_parameter_becomes_the_component_description() {
+    let mut symbol = two_pin_symbol();
+    symbol.description = "From the library".to_string();
+    symbol.add_parameter(Parameter::new("Description", "From the library"));
+    let lib = library(symbol);
+
+    let mut doc = SchDoc::default();
+    doc.place(
+        &lib,
+        lib.get("TWO_PIN").unwrap(),
+        &placement(0, 0, 0, false),
+    )
+    .unwrap();
+    let records = read_back(&doc);
+    // Altium drops a placed part's Description parameter when it saves.
+    assert!(!records
+        .iter()
+        .any(|r| record::get(r, "Name") == Some("Description")));
+    let component = of_type(&records, "1")[0].1;
+    assert_eq!(
+        record::get(component, "ComponentDescription"),
+        Some("From the library")
+    );
+
+    let mut given = placement(0, 0, 0, false);
+    given.parameters = vec![("Description".to_string(), "Given".to_string())];
+    let mut doc = SchDoc::default();
+    doc.place(&lib, lib.get("TWO_PIN").unwrap(), &given)
+        .unwrap();
+    let records = read_back(&doc);
+    let component = of_type(&records, "1")[0].1;
+    assert_eq!(
+        record::get(component, "ComponentDescription"),
+        Some("Given")
+    );
+    assert!(!records
+        .iter()
+        .any(|r| record::get(r, "Name") == Some("Description")));
 }

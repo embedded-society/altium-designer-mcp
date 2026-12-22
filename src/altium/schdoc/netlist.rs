@@ -19,6 +19,8 @@
 //!   Altium's generated form, as with Altium's default project options:
 //!   "Power Port Names Take Priority" and "Allow Ports to Name Nets" are
 //!   both off.
+//! - Pins whose tips meet are warned about: they join with no wire, which
+//!   usually means overlapping parts.
 //! - A net with one pin is warned about, as Altium's compile reports it,
 //!   unless a No-ERC marker sits on that pin.
 //!
@@ -181,6 +183,23 @@ pub fn compute(input: &Input) -> Netlist {
             } else {
                 port_node.insert(*i, wires + n);
             }
+        }
+    }
+
+    // Pins whose tips meet with no wire: Altium joins them, which is
+    // easy to do by accident when parts overlap.
+    let mut by_tip: BTreeMap<Point, Vec<&str>> = BTreeMap::new();
+    for (reference, _, tip) in &input.pins {
+        by_tip.entry(*tip).or_default().push(reference);
+    }
+    for (tip, pins) in &by_tip {
+        if pins.len() > 1 {
+            warnings.push(format!(
+                "Pins {} meet at {}: Altium joins them directly, with no wire. If \
+                 they belong to different nets, move one",
+                pins.join(" and "),
+                fmt(*tip)
+            ));
         }
     }
 
@@ -496,6 +515,20 @@ mod tests {
         let n = compute(&input);
         assert!(n.warnings.iter().any(|w| w.contains("several names: A, B")));
         assert!(n.warnings.iter().any(|w| w.contains("Net label C")));
+    }
+
+    #[test]
+    fn pins_that_meet_are_warned_about() {
+        let input = Input {
+            pins: vec![pin("R1.2", p(10, 0)), pin("C1.1", p(10, 0))],
+            ..Input::default()
+        };
+        let n = compute(&input);
+        assert_eq!(net(&n, "NetC1_1").pins, vec!["C1.1", "R1.2"]);
+        assert!(n
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("Pins R1.2 and C1.1 meet at (10, 0)")));
     }
 
     #[test]
