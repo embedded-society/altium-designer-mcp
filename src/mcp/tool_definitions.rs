@@ -6,6 +6,7 @@
 
 use serde_json::json;
 
+use crate::altium::schdoc::POWER_STYLES;
 use crate::mcp::server::{McpServer, ToolAnnotations, ToolDefinition};
 use crate::mcp::tools::{accepted, UPDATE_PRIMITIVE_KINDS};
 
@@ -41,6 +42,7 @@ fn tool_title(name: &str) -> &'static str {
         "bulk_rename" => "Rename components by pattern",
         "merge_libraries" => "Merge libraries",
         "write_libpkg" => "Write a LibPkg project",
+        "write_schdoc" => "Write a schematic sheet",
         "export_library" => "Export a library",
         "import_library" => "Import a library",
         "validate_library" => "Validate a library",
@@ -1450,7 +1452,179 @@ impl McpServer {
                     "required": ["filepath", "documents"]
                 }),
             },
+            Self::write_schdoc_definition(),
         ]
+    }
+
+    /// The `write_schdoc` schema (issue #648).
+    #[allow(clippy::too_many_lines)]
+    fn write_schdoc_definition() -> ToolDefinition {
+        let point = |what: &str| {
+            json!({
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number", "description": format!("{what} X, schematic units (10 = 100 mil)") },
+                    "y": { "type": "number", "description": format!("{what} Y, schematic units (10 = 100 mil)") }
+                },
+                "required": ["x", "y"]
+            })
+        };
+        ToolDefinition {
+            name: "write_schdoc".to_string(),
+            title: None,
+            annotations: None,
+            example: Some(json!({
+                "name": "write_schdoc",
+                "arguments": {
+                    "filepath": "./Power.SchDoc",
+                    "sheet": { "size": "A4", "parameters": { "Title": "Power", "Revision": "A" } },
+                    "components": [
+                        { "library_path": "./MyLibrary.SchLib", "name": "RESISTOR", "designator": "R1",
+                          "comment": "10k", "x": 300, "y": 400, "rotation": 90 }
+                    ],
+                    "wires": [ { "points": [[300, 430], [300, 460]] } ],
+                    "power_ports": [
+                        { "net": "VCC", "x": 300, "y": 460, "style": "bar" },
+                        { "net": "GND", "x": 300, "y": 370, "style": "power_ground" }
+                    ],
+                    "net_labels": [ { "text": "SENSE", "x": 310, "y": 430 } ]
+                }
+            })),
+            description: Some(
+                "Write a schematic sheet (.SchDoc): place symbols from .SchLib files and draw \
+                 wires, net labels, power ports, ports, junctions, No-ERC markers and text. The \
+                 agent gives every coordinate, in schematic units (10 = 100 mil, y up, origin at \
+                 the sheet's bottom left). A symbol is placed with its origin at x, y, turned \
+                 anticlockwise by rotation, then mirrored left to right. Altium connects objects \
+                 only where their points meet exactly: end a wire on a pin's tip, put a net \
+                 label or power port on a wire vertex or a pin tip, and add a junction where a \
+                 wire ends on another wire's middle. The response lists every placed pin's \
+                 body_end and tip on the sheet, the nets the geometry makes, unconnected pins \
+                 and warnings (dangling wire ends, floating labels, off-grid points, names in \
+                 conflict). Use dry_run to get pin tips before drawing wires. This creates a new \
+                 sheet; it does not edit an existing one (overwrite replaces it whole, keeping \
+                 a .bak). Compile and run ERC in Altium Designer afterwards."
+                    .to_string(),
+            ),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "filepath": { "type": "string", "description": "Path of the .SchDoc to write" },
+                    "overwrite": { "type": "boolean", "description": "Replace an existing file (a timestamped .bak is kept). Default false: an existing file is refused." },
+                    "dry_run": { "type": "boolean", "description": "Place everything and report pins, nets and warnings without writing the file" },
+                    "sheet": {
+                        "type": "object",
+                        "description": "Sheet settings. Default: A4 landscape, 10-unit grids, border and title block on.",
+                        "properties": {
+                            "size": { "type": "string", "description": "A4, A3, A2, A1, A0, A, B, C, D, E, Letter, Legal, Tabloid, or custom (then width and height)" },
+                            "width": { "type": "number", "description": "Custom sheet width, schematic units" },
+                            "height": { "type": "number", "description": "Custom sheet height, schematic units" },
+                            "orientation": { "type": "string", "description": "landscape (default) or portrait, for standard sizes" },
+                            "snap_grid": { "type": "number", "description": "Snap grid, schematic units (default 10)" },
+                            "visible_grid": { "type": "number", "description": "Visible grid, schematic units (default 10)" },
+                            "border": { "type": "boolean", "description": "Show the border (default true)" },
+                            "title_block": { "type": "boolean", "description": "Show the title block (default true)" },
+                            "parameters": { "type": "object", "description": "Sheet parameters, name: text (Title, Revision, DrawnBy, DocumentNumber, or any other)" }
+                        }
+                    },
+                    "components": {
+                        "type": "array",
+                        "description": "Symbols to place. Each placed unit of a multi-unit part is its own item with the same designator.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "library_path": { "type": "string", "description": "The .SchLib holding the symbol" },
+                                "name": { "type": "string", "description": "The symbol's name in that library" },
+                                "designator": { "type": "string", "description": "Designator, e.g. U1 (default: the library's, e.g. U?)" },
+                                "comment": { "type": "string", "description": "Text of the Comment parameter (default: the library's)" },
+                                "x": { "type": "number", "description": "Sheet X of the symbol's origin, schematic units" },
+                                "y": { "type": "number", "description": "Sheet Y of the symbol's origin, schematic units" },
+                                "rotation": { "type": "number", "description": "0, 90, 180 or 270 degrees anticlockwise" },
+                                "mirrored": { "type": "boolean", "description": "Mirror left to right, after rotating" },
+                                "part": { "type": "integer", "minimum": 1, "description": "The unit to place, for multi-unit symbols (default 1)" },
+                                "display_mode": { "type": "integer", "minimum": 0, "description": "Alternate view (default 0, the normal one)" },
+                                "parameters": { "type": "object", "description": "Parameters to set, name: text. One the symbol lacks is added hidden." }
+                            },
+                            "required": ["library_path", "name", "x", "y"]
+                        }
+                    },
+                    "wires": {
+                        "type": "array",
+                        "description": "Wires. A wire connects at its vertices; points must be distinct in sequence.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "points": { "type": "array", "description": "Vertices [[x, y], ...], at least two, schematic units", "items": { "type": "array", "items": { "type": "number" } } }
+                            },
+                            "required": ["points"]
+                        }
+                    },
+                    "net_labels": {
+                        "type": "array",
+                        "description": "Net labels; the label connects at x, y (on a wire or a pin tip).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "text": { "type": "string", "description": "Net name; a backslash after a character puts a bar over it" },
+                                "x": { "type": "number", "description": "Connection point X, schematic units" },
+                                "y": { "type": "number", "description": "Connection point Y, schematic units" },
+                                "rotation": { "type": "number", "description": "0, 90, 180 or 270" }
+                            },
+                            "required": ["text", "x", "y"]
+                        }
+                    },
+                    "power_ports": {
+                        "type": "array",
+                        "description": "Power ports; ports of the same net name are one net.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "net": { "type": "string", "description": "Net name, e.g. VCC or GND" },
+                                "x": { "type": "number", "description": "Connection point X, schematic units" },
+                                "y": { "type": "number", "description": "Connection point Y, schematic units" },
+                                "style": { "type": "string", "description": format!("One of {POWER_STYLES:?} (default bar)") },
+                                "direction": { "type": "string", "description": "Where the symbol points from the connection: up, down, left, right (default down for grounds, up otherwise)" },
+                                "show_net_name": { "type": "boolean", "description": "Show the net name (default true)" }
+                            },
+                            "required": ["net", "x", "y"]
+                        }
+                    },
+                    "ports": {
+                        "type": "array",
+                        "description": "Horizontal ports; a port connects at either end (x, y) and (x + width, y).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string", "description": "Port name" },
+                                "x": { "type": "number", "description": "Left end X, schematic units" },
+                                "y": { "type": "number", "description": "Y, schematic units" },
+                                "width": { "type": "number", "description": "Length, schematic units (default 50)" },
+                                "io_type": { "type": "string", "description": "unspecified, output, input or bidirectional" },
+                                "arrows": { "type": "string", "description": "none, left, right or left_right (default)" }
+                            },
+                            "required": ["name", "x", "y"]
+                        }
+                    },
+                    "junctions": { "type": "array", "description": "Junction dots: join the wires that pass through the point", "items": point("Junction") },
+                    "no_erc": { "type": "array", "description": "No-ERC markers, e.g. on a pin tip left unconnected on purpose", "items": point("Marker") },
+                    "texts": {
+                        "type": "array",
+                        "description": "Free text, no electrical meaning",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "text": { "type": "string", "description": "Text" },
+                                "x": { "type": "number", "description": "X, schematic units" },
+                                "y": { "type": "number", "description": "Y, schematic units" },
+                                "rotation": { "type": "number", "description": "0, 90, 180 or 270" }
+                            },
+                            "required": ["text", "x", "y"]
+                        }
+                    }
+                },
+                "required": ["filepath"]
+            }),
+        }
     }
 
     /// Tool schemas for the library-management family.

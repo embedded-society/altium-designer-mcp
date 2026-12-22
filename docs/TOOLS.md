@@ -11,7 +11,7 @@ Every tool the **altium-designer-mcp** server exposes, rendered from the tool
 definitions served over `tools/list`. Coordinates are millimetres for `.PcbLib`
 footprints and schematic units (10 units = 1 grid square) for `.SchLib` symbols.
 
-_35 tools._
+_36 tools._
 
 ## `read_pcblib`
 
@@ -368,6 +368,98 @@ operation inside Altium Designer (Project > Compile Integrated Library).
 | --- | --- | --- | --- |
 | `documents` | array<string> | yes | Member document paths (.SchLib / .PcbLib). Each is referenced relative to the .LibPkg location; same-folder files become bare names. |
 | `filepath` | string | yes | Path to the .LibPkg file to create |
+
+## `write_schdoc`
+
+**Write a schematic sheet** — writes files (a backup is taken first)
+
+Write a schematic sheet (.SchDoc): place symbols from .SchLib files and draw wires, net labels, power ports, ports, junctions, No-ERC markers and text. The agent gives
+every coordinate, in schematic units (10 = 100 mil, y up, origin at the sheet's bottom left). A symbol is placed with its origin at x, y, turned anticlockwise by
+rotation, then mirrored left to right. Altium connects objects only where their points meet exactly: end a wire on a pin's tip, put a net label or power port on a wire
+vertex or a pin tip, and add a junction where a wire ends on another wire's middle. The response lists every placed pin's body_end and tip on the sheet, the nets the
+geometry makes, unconnected pins and warnings (dangling wire ends, floating labels, off-grid points, names in conflict). Use dry_run to get pin tips before drawing wires.
+This creates a new sheet; it does not edit an existing one (overwrite replaces it whole, keeping a .bak). Compile and run ERC in Altium Designer afterwards.
+
+**Example**
+
+```json
+{
+    "arguments": {
+        "components": [
+            {
+                "comment": "10k",
+                "designator": "R1",
+                "library_path": "./MyLibrary.SchLib",
+                "name": "RESISTOR",
+                "rotation": 90,
+                "x": 300,
+                "y": 400
+            }
+        ],
+        "filepath": "./Power.SchDoc",
+        "net_labels": [
+            {
+                "text": "SENSE",
+                "x": 310,
+                "y": 430
+            }
+        ],
+        "power_ports": [
+            {
+                "net": "VCC",
+                "style": "bar",
+                "x": 300,
+                "y": 460
+            },
+            {
+                "net": "GND",
+                "style": "power_ground",
+                "x": 300,
+                "y": 370
+            }
+        ],
+        "sheet": {
+            "parameters": {
+                "Revision": "A",
+                "Title": "Power"
+            },
+            "size": "A4"
+        },
+        "wires": [
+            {
+                "points": [
+                    [
+                        300,
+                        430
+                    ],
+                    [
+                        300,
+                        460
+                    ]
+                ]
+            }
+        ]
+    },
+    "name": "write_schdoc"
+}
+```
+
+**Parameters**
+
+| Name | Type | Required | Description |
+| --- | --- | --- | --- |
+| `components` | array<object> | no | Symbols to place. Each placed unit of a multi-unit part is its own item with the same designator. |
+| `dry_run` | boolean | no | Place everything and report pins, nets and warnings without writing the file |
+| `filepath` | string | yes | Path of the .SchDoc to write |
+| `junctions` | array<object> | no | Junction dots: join the wires that pass through the point |
+| `net_labels` | array<object> | no | Net labels; the label connects at x, y (on a wire or a pin tip). |
+| `no_erc` | array<object> | no | No-ERC markers, e.g. on a pin tip left unconnected on purpose |
+| `overwrite` | boolean | no | Replace an existing file (a timestamped .bak is kept). Default false: an existing file is refused. |
+| `ports` | array<object> | no | Horizontal ports; a port connects at either end (x, y) and (x + width, y). |
+| `power_ports` | array<object> | no | Power ports; ports of the same net name are one net. |
+| `sheet` | object | no | Sheet settings. Default: A4 landscape, 10-unit grids, border and title block on. |
+| `texts` | array<object> | no | Free text, no electrical meaning |
+| `wires` | array<object> | no | Wires. A wire connects at its vertices; points must be distinct in sequence. |
 
 ## `delete_component`
 

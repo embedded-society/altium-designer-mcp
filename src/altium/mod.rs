@@ -68,6 +68,7 @@ pub(crate) mod framing;
 pub(crate) mod inflate;
 pub mod libpkg;
 pub mod pcblib;
+pub mod schdoc;
 pub mod schlib;
 pub(crate) mod serde_round;
 pub(crate) mod text;

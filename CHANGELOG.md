@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`write_schdoc` writes schematic sheets (#648).** It places symbols from
+  `.SchLib` files (any part and alternate view, turned in quarter turns and
+  mirrored), and draws wires, net labels, power ports, ports, junctions,
+  No-ERC markers and free text on a new `.SchDoc`. The agent gives every
+  coordinate; the response echoes each placed pin's tip and the nets the
+  geometry makes, and warns about dangling wire ends, floating labels,
+  off-grid points and pins left unconnected. A placed symbol carries exactly
+  the records its library stores. `dry_run` reports all this without
+  writing. The format follows AltiumSharp and python-altium.
+
 ## [1.5.2] - 2026-12-20
 
 This patch fixes STEP model placement in footprint libraries with custom layer

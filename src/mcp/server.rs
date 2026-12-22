@@ -679,6 +679,7 @@ impl McpServer {
             "write_pcblib"
                 | "write_schlib"
                 | "write_libpkg"
+                | "write_schdoc"
                 | "delete_component"
                 | "import_library"
                 | "batch_update"
@@ -1248,6 +1249,7 @@ impl McpServer {
     }
 
     /// Handles the tools/call request.
+    #[allow(clippy::too_many_lines)] // one dispatch arm per tool
     fn handle_tools_call(&self, req: &JsonRpcRequest) -> Result<JsonRpcResponse, JsonRpcError> {
         self.require_running(&req.id)?;
 
@@ -1289,6 +1291,7 @@ impl McpServer {
                 "read_schlib" => self.call_read_schlib(&params.arguments),
                 "write_schlib" => self.call_write_schlib(&params.arguments),
                 "write_libpkg" => self.call_write_libpkg(&params.arguments),
+                "write_schdoc" => self.call_write_schdoc(&params.arguments),
                 "list_components" => self.call_list_components(&params.arguments),
                 "extract_style" => self.call_extract_style(&params.arguments),
                 "get_layer_pairs" => self.call_get_layer_pairs(&params.arguments),
@@ -1401,6 +1404,7 @@ mod tests {
             "write_pcblib",
             "write_schlib",
             "write_libpkg",
+            "write_schdoc",
             "delete_component",
             "import_library",
             "batch_update",
@@ -3410,6 +3414,7 @@ mod tests {
             "read_schlib",
             "write_schlib",
             "write_libpkg",
+            "write_schdoc",
             "list_components",
             "extract_style",
             "get_layer_pairs",

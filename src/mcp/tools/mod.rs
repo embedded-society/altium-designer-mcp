@@ -24,6 +24,7 @@ pub(super) use parsing::accepted;
 mod query_update;
 mod read_write;
 mod render;
+mod schdoc;
 mod schlib_manage;
 mod step;
 #[cfg(test)]

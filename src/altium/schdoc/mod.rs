@@ -1,0 +1,646 @@
+//! Schematic document (`.SchDoc`) writing.
+//!
+//! # File format
+//!
+//! A `.SchDoc` is an OLE compound file with three streams:
+//!
+//! - `FileHeader`: every object of the sheet, as text records framed like a
+//!   `SchLib` data stream (`[u24 length][u8 flags][text + NUL]`). The first
+//!   is the header (`|HEADER=Protel for Windows - Schematic Capture Binary
+//!   File Version 5.0|Weight=<records>|MinorVersion=…|UniqueID=…`); then
+//!   record 0, the sheet (`RECORD=31`: font table, size, grids); then every
+//!   other object, depth first. A child names its owner by its position in
+//!   this list (`OwnerIndex`, counted from the sheet record as 0).
+//! - `Storage`: embedded images; here only its header (`|HEADER=Icon
+//!   storage`), as no image is written.
+//! - `Additional`: harness objects; here only its header.
+//!
+//! Coordinates are in DXP units (10 mil) with `_Frac` companions, y up,
+//! origin at the sheet's bottom left, as in a `SchLib`.
+//!
+//! References: `vadmium/python-altium` `format.md` (record list and fields),
+//! `issus/AltiumSharp` (`OriginalCircuit.Altium` 2.x: `SchDocWriter`,
+//! `SchDocRecords`, `SchComponentPlacement`; key order and the values
+//! Altium gives a new sheet and a placed part). See issue #648.
+
+pub mod netlist;
+pub mod place;
+pub mod record;
+
+use std::path::Path;
+
+pub use place::{FontMap, PlacedPin, Placement, Transform};
+pub use record::{Raw, Record, RAW_PER_UNIT};
+
+use crate::altium::schlib::{SchLib, Symbol};
+use crate::altium::{AltiumError, AltiumResult};
+
+/// The `HEADER` value of a schematic document's `FileHeader` and
+/// `Additional` streams.
+pub const FILE_HEADER: &str = "Protel for Windows - Schematic Capture Binary File Version 5.0";
+
+/// The parameters Altium Designer gives every new sheet, in its order.
+///
+/// They are hidden, with no value (`*`), their names read-only. A title
+/// block shows them; a sheet's own values (Title, Revision, …) take their
+/// place.
+pub const STANDARD_PARAMETERS: &[&str] = &[
+    "CurrentTime",
+    "CurrentDate",
+    "Time",
+    "Date",
+    "DocumentFullPathAndName",
+    "DocumentName",
+    "ModifiedDate",
+    "ApprovedBy",
+    "CheckedBy",
+    "Author",
+    "CompanyName",
+    "DrawnBy",
+    "Engineer",
+    "Organization",
+    "Address1",
+    "Address2",
+    "Address3",
+    "Address4",
+    "Title",
+    "DocumentNumber",
+    "Revision",
+    "SheetNumber",
+    "SheetTotal",
+    "Rule",
+    "ImagePath",
+    "ProjectName",
+    "Application_BuildNumber",
+];
+
+/// A font of the sheet's font table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // the font flags Altium stores
+pub struct Font {
+    /// Face name.
+    pub name: String,
+    /// Size (line spacing, in points as Altium shows it).
+    pub size: i64,
+    /// Rotation (0 or 90).
+    pub rotation: i64,
+    /// Bold.
+    pub bold: bool,
+    /// Italic.
+    pub italic: bool,
+    /// Underlined.
+    pub underline: bool,
+    /// Struck out.
+    pub strikeout: bool,
+}
+
+impl Default for Font {
+    /// Altium's system font: Times New Roman 10.
+    fn default() -> Self {
+        Self {
+            name: "Times New Roman".to_string(),
+            size: 10,
+            rotation: 0,
+            bold: false,
+            italic: false,
+            underline: false,
+            strikeout: false,
+        }
+    }
+}
+
+impl Font {
+    /// A font table (`FontIdCount`, `Size1`, `FontName1`, …) read from a
+    /// header's segments; index 0 is font id 1. A header with no table
+    /// gives the system font alone.
+    #[must_use]
+    pub fn read_table(segments: &[String]) -> Vec<Self> {
+        let pairs: Record = segments
+            .iter()
+            .map(|s| {
+                s.split_once('=').map_or_else(
+                    || (s.clone(), String::new()),
+                    |(k, v)| (k.to_string(), v.to_string()),
+                )
+            })
+            .collect();
+        let count = record::get_int(&pairs, "FontIdCount");
+        if count <= 0 {
+            return vec![Self::default()];
+        }
+        (1..=count)
+            .map(|n| Self {
+                name: record::get(&pairs, &format!("FontName{n}"))
+                    .unwrap_or("Times New Roman")
+                    .to_string(),
+                size: match record::get_int(&pairs, &format!("Size{n}")) {
+                    0 => 10,
+                    size => size,
+                },
+                rotation: record::get_int(&pairs, &format!("Rotation{n}")),
+                bold: record::get_bool(&pairs, &format!("Bold{n}")),
+                italic: record::get_bool(&pairs, &format!("Italic{n}")),
+                underline: record::get_bool(&pairs, &format!("Underline{n}")),
+                strikeout: record::get_bool(&pairs, &format!("StrikeOut{n}")),
+            })
+            .collect()
+    }
+
+    fn push_to(&self, r: &mut Record, n: usize) {
+        record::push(r, &format!("Size{n}"), &self.size.to_string());
+        record::push_int(r, &format!("Rotation{n}"), self.rotation);
+        for (set, key) in [
+            (self.italic, "Italic"),
+            (self.bold, "Bold"),
+            (self.underline, "Underline"),
+            (self.strikeout, "StrikeOut"),
+        ] {
+            if set {
+                record::push(r, &format!("{key}{n}"), "T");
+            }
+        }
+        record::push_text(r, &format!("FontName{n}"), &self.name);
+    }
+}
+
+/// The standard sheet sizes Altium offers (`SheetStyle`), with the drawing
+/// area of each in DXP units, landscape (python-altium `format.md`).
+pub const SHEET_STYLES: &[(&str, i64, i64)] = &[
+    ("A4", 1150, 760),
+    ("A3", 1550, 1110),
+    ("A2", 2230, 1570),
+    ("A1", 3150, 2230),
+    ("A0", 4460, 3150),
+    ("A", 950, 750),
+    ("B", 1500, 950),
+    ("C", 2000, 1500),
+    ("D", 3200, 2000),
+    ("E", 4200, 3200),
+    ("Letter", 1100, 850),
+    ("Legal", 1400, 850),
+    ("Tabloid", 1700, 1100),
+];
+
+/// The sheet's own settings (record 0).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SheetSettings {
+    /// A standard size (index into [`SHEET_STYLES`]), or `None` for custom.
+    pub style: Option<usize>,
+    /// Custom width and height in DXP units (used when `style` is `None`).
+    pub custom_size: (i64, i64),
+    /// Portrait instead of landscape (standard sizes only).
+    pub portrait: bool,
+    /// Snap grid, DXP units.
+    pub snap_grid: i64,
+    /// Visible grid, DXP units.
+    pub visible_grid: i64,
+    /// Border on.
+    pub border: bool,
+    /// Title block on.
+    pub title_block: bool,
+}
+
+impl Default for SheetSettings {
+    /// An A4 landscape sheet with 100 mil grids, border and title block.
+    fn default() -> Self {
+        Self {
+            style: Some(0),
+            custom_size: (1500, 950),
+            portrait: false,
+            snap_grid: 10,
+            visible_grid: 10,
+            border: true,
+            title_block: true,
+        }
+    }
+}
+
+impl SheetSettings {
+    /// The drawing area, width and height in DXP units.
+    #[must_use]
+    pub fn area(&self) -> (i64, i64) {
+        match self.style.and_then(|i| SHEET_STYLES.get(i)) {
+            Some(&(_, w, h)) if self.portrait => (h, w),
+            Some(&(_, w, h)) => (w, h),
+            None => self.custom_size,
+        }
+    }
+}
+
+/// Power-port styles, in Altium's order (its `Style` value).
+pub const POWER_STYLES: &[&str] = &[
+    "circle",
+    "arrow",
+    "bar",
+    "wave",
+    "power_ground",
+    "signal_ground",
+    "earth",
+    "gost_arrow",
+    "gost_power_ground",
+    "gost_earth",
+    "gost_bar",
+];
+
+/// Altium's default colours (BGR), as it gives each new object.
+pub mod colour {
+    /// Wires, net labels, labels and designators: navy.
+    pub const WIRE: u32 = 0x0080_0000;
+    /// Power ports, junctions and ports: dark red.
+    pub const POWER: u32 = 0x0000_0080;
+    /// No-ERC markers: red.
+    pub const NO_ERC: u32 = 0x0000_00FF;
+    /// A port's fill: light yellow.
+    pub const PORT_FILL: u32 = 0x0080_FFFF;
+}
+
+/// A schematic sheet being built.
+#[derive(Debug, Clone)]
+pub struct SchDoc {
+    /// Size, grids, border and title block.
+    pub sheet: SheetSettings,
+    fonts: Vec<Font>,
+    parameters: Vec<(String, String)>,
+    groups: Vec<place::Group>,
+    unique_id: String,
+}
+
+impl Default for SchDoc {
+    fn default() -> Self {
+        Self::new(SheetSettings::default())
+    }
+}
+
+impl SchDoc {
+    /// An empty sheet.
+    #[must_use]
+    pub fn new(sheet: SheetSettings) -> Self {
+        Self {
+            sheet,
+            fonts: vec![Font::default()],
+            parameters: Vec::new(),
+            groups: Vec::new(),
+            unique_id: crate::util::generate_unique_id(),
+        }
+    }
+
+    /// The id of `font` in the sheet's table (1-based), adding it when the
+    /// sheet lacks it.
+    pub fn font_id(&mut self, font: &Font) -> usize {
+        if let Some(i) = self.fonts.iter().position(|f| f == font) {
+            return i + 1;
+        }
+        self.fonts.push(font.clone());
+        self.fonts.len()
+    }
+
+    /// The sheet's font table.
+    #[must_use]
+    pub fn fonts(&self) -> &[Font] {
+        &self.fonts
+    }
+
+    /// Sets a sheet parameter (`Title`, `Revision`, `DrawnBy`, or one of its own).
+    pub fn set_parameter(&mut self, name: &str, value: &str) {
+        if let Some(p) = self
+            .parameters
+            .iter_mut()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        {
+            p.1 = value.to_string();
+        } else {
+            self.parameters.push((name.to_string(), value.to_string()));
+        }
+    }
+
+    /// The number of objects placed on the sheet (components, wires, …).
+    #[must_use]
+    pub const fn object_count(&self) -> usize {
+        self.groups.len()
+    }
+
+    fn add(&mut self, record: Record) {
+        self.groups.push(place::Group {
+            records: vec![(record, None)],
+        });
+    }
+
+    /// Places a symbol of `library`.
+    ///
+    /// # Errors
+    ///
+    /// See [`place::place`].
+    pub fn place(
+        &mut self,
+        library: &SchLib,
+        symbol: &Symbol,
+        placement: &Placement,
+    ) -> AltiumResult<Vec<PlacedPin>> {
+        let table = Font::read_table(library.file_header_segments());
+        let mut fonts: FontMap = vec![0];
+        for font in &table {
+            let id = self.font_id(font);
+            fonts.push(id);
+        }
+        let (group, pins) = place::place(symbol, &fonts, placement)?;
+        self.groups.push(group);
+        Ok(pins)
+    }
+
+    /// Adds a wire through `points` (raw units).
+    ///
+    /// # Errors
+    ///
+    /// A wire with fewer than two points.
+    pub fn add_wire(&mut self, points: &[(Raw, Raw)]) -> AltiumResult<()> {
+        if points.len() < 2 {
+            return Err(AltiumError::InvalidParameter {
+                name: "wire".to_string(),
+                message: "a wire needs at least two points".to_string(),
+            });
+        }
+        let mut r = record::new_record("27");
+        record::push(&mut r, "OwnerPartId", "-1");
+        record::push(&mut r, "LineWidth", "1");
+        record::push_int(&mut r, "Color", i64::from(colour::WIRE));
+        record::push(&mut r, "UniqueID", &crate::util::generate_unique_id());
+        record::push(&mut r, "LocationCount", &points.len().to_string());
+        for (i, &(x, y)) in points.iter().enumerate() {
+            record::push_coord(&mut r, &format!("X{}", i + 1), x);
+            record::push_coord(&mut r, &format!("Y{}", i + 1), y);
+        }
+        self.add(r);
+        Ok(())
+    }
+
+    /// Adds a net label whose text sits at `at` (its connection point),
+    /// `orientation` quarter turns anticlockwise.
+    pub fn add_net_label(&mut self, at: (Raw, Raw), text: &str, orientation: u8) {
+        let mut r = record::new_record("25");
+        record::push(&mut r, "OwnerPartId", "-1");
+        record::push_coord(&mut r, "Location.X", at.0);
+        record::push_coord(&mut r, "Location.Y", at.1);
+        record::push_int(&mut r, "Orientation", i64::from(orientation % 4));
+        record::push_int(&mut r, "Color", i64::from(colour::WIRE));
+        record::push(&mut r, "FontID", "1");
+        record::push_text(&mut r, "Text", text);
+        record::push(&mut r, "UniqueID", &crate::util::generate_unique_id());
+        self.add(r);
+    }
+
+    /// Adds a power port for net `net` at `at`, its symbol pointing
+    /// `orientation` (0 right, 1 up, 2 left, 3 down), in style `style`
+    /// (an index into [`POWER_STYLES`]).
+    pub fn add_power_port(
+        &mut self,
+        at: (Raw, Raw),
+        net: &str,
+        style: usize,
+        orientation: u8,
+        show_net_name: bool,
+    ) {
+        let mut r = record::new_record("17");
+        record::push(&mut r, "OwnerPartId", "-1");
+        record::push_int(&mut r, "Style", i64::try_from(style).unwrap_or(0));
+        record::push(&mut r, "ShowNetName", if show_net_name { "T" } else { "F" });
+        record::push_coord(&mut r, "Location.X", at.0);
+        record::push_coord(&mut r, "Location.Y", at.1);
+        record::push_int(&mut r, "Orientation", i64::from(orientation % 4));
+        record::push_int(&mut r, "Color", i64::from(colour::POWER));
+        record::push(&mut r, "FontID", "1");
+        record::push_text(&mut r, "Text", net);
+        record::push(&mut r, "UniqueID", &crate::util::generate_unique_id());
+        self.add(r);
+    }
+
+    /// Adds a junction at `at`.
+    pub fn add_junction(&mut self, at: (Raw, Raw)) {
+        let mut r = record::new_record("29");
+        record::push(&mut r, "OwnerPartId", "-1");
+        record::push_coord(&mut r, "Location.X", at.0);
+        record::push_coord(&mut r, "Location.Y", at.1);
+        record::push_int(&mut r, "Color", i64::from(colour::POWER));
+        record::push(&mut r, "Locked", "T");
+        record::push(&mut r, "UniqueID", &crate::util::generate_unique_id());
+        self.add(r);
+    }
+
+    /// Adds a No-ERC marker at `at`.
+    pub fn add_no_erc(&mut self, at: (Raw, Raw)) {
+        let mut r = record::new_record("22");
+        record::push(&mut r, "OwnerPartId", "-1");
+        record::push_coord(&mut r, "Location.X", at.0);
+        record::push_coord(&mut r, "Location.Y", at.1);
+        record::push_int(&mut r, "Color", i64::from(colour::NO_ERC));
+        record::push(&mut r, "Symbol", "Thin Cross");
+        record::push(&mut r, "IsActive", "T");
+        record::push(&mut r, "SuppressAll", "T");
+        record::push(&mut r, "UniqueID", &crate::util::generate_unique_id());
+        self.add(r);
+    }
+
+    /// Adds a horizontal port: its left end at `at`, `width` long (raw
+    /// units), `io_type` 0 unspecified, 1 output, 2 input, 3 bidirectional,
+    /// `style` 0 none, 1 left, 2 right, 3 left and right.
+    pub fn add_port(&mut self, at: (Raw, Raw), name: &str, io_type: u8, style: u8, width: Raw) {
+        let mut r = record::new_record("18");
+        record::push(&mut r, "OwnerPartId", "-1");
+        record::push_int(&mut r, "Style", i64::from(style));
+        record::push_int(&mut r, "IOType", i64::from(io_type));
+        record::push_coord(&mut r, "Width", width);
+        record::push_coord(&mut r, "Location.X", at.0);
+        record::push_coord(&mut r, "Location.Y", at.1);
+        record::push_int(&mut r, "Color", i64::from(colour::POWER));
+        record::push(&mut r, "FontID", "1");
+        record::push_int(&mut r, "AreaColor", i64::from(colour::PORT_FILL));
+        record::push_int(&mut r, "TextColor", i64::from(colour::POWER));
+        record::push_text(&mut r, "Name", name);
+        record::push(&mut r, "UniqueID", &crate::util::generate_unique_id());
+        record::push_coord(&mut r, "Height", RAW_PER_UNIT * 10);
+        self.add(r);
+    }
+
+    /// Adds a text label (no electrical meaning) at `at`.
+    pub fn add_text(&mut self, at: (Raw, Raw), text: &str, orientation: u8) {
+        let mut r = record::new_record("4");
+        record::push(&mut r, "OwnerPartId", "-1");
+        record::push_coord(&mut r, "Location.X", at.0);
+        record::push_coord(&mut r, "Location.Y", at.1);
+        record::push_int(&mut r, "Orientation", i64::from(orientation % 4));
+        record::push_int(&mut r, "Color", i64::from(colour::WIRE));
+        record::push(&mut r, "FontID", "1");
+        record::push_text(&mut r, "Text", text);
+        record::push(&mut r, "UniqueID", &crate::util::generate_unique_id());
+        self.add(r);
+    }
+
+    /// The sheet record (`RECORD=31`), in the key order Altium writes it.
+    fn sheet_record(&self) -> Record {
+        let mut r = record::new_record("31");
+        record::push(&mut r, "FontIdCount", &self.fonts.len().to_string());
+        for (i, font) in self.fonts.iter().enumerate() {
+            font.push_to(&mut r, i + 1);
+        }
+        record::push(&mut r, "UseMBCS", "T");
+        record::push(&mut r, "IsBOC", "T");
+        record::push(&mut r, "HotSpotGridOn", "T");
+        record::push(&mut r, "HotSpotGridSize", "4");
+        if let Some(style) = self.sheet.style {
+            record::push_int(&mut r, "SheetStyle", i64::try_from(style).unwrap_or(0));
+            if self.sheet.portrait {
+                record::push(&mut r, "WorkspaceOrientation", "1");
+            }
+        }
+        record::push(&mut r, "SystemFont", "1");
+        if self.sheet.border {
+            record::push(&mut r, "BorderOn", "T");
+        }
+        if self.sheet.title_block {
+            record::push(&mut r, "TitleBlockOn", "T");
+        }
+        record::push(&mut r, "SheetNumberSpaceSize", "12");
+        record::push(&mut r, "AreaColor", "16317695");
+        record::push(&mut r, "SnapGridOn", "T");
+        record::push(&mut r, "SnapGridSize", &self.sheet.snap_grid.to_string());
+        record::push(&mut r, "VisibleGridOn", "T");
+        record::push(
+            &mut r,
+            "VisibleGridSize",
+            &self.sheet.visible_grid.to_string(),
+        );
+        let (cx, cy) = self.sheet.custom_size;
+        record::push(&mut r, "CustomX", &cx.to_string());
+        record::push(&mut r, "CustomY", &cy.to_string());
+        if self.sheet.style.is_none() {
+            record::push(&mut r, "UseCustomSheet", "T");
+        }
+        record::push(&mut r, "CustomXZones", "6");
+        record::push(&mut r, "CustomYZones", "4");
+        record::push(&mut r, "CustomMarginWidth", "20");
+        record::push(&mut r, "Display_Unit", "0");
+        r
+    }
+
+    /// A sheet parameter's record: hidden, read-only name, `*` for no value.
+    fn sheet_parameter(name: &str, value: &str, standard: bool) -> Record {
+        let mut r = record::new_record("41");
+        record::push(&mut r, "OwnerPartId", "-1");
+        record::push(&mut r, "FontID", "1");
+        record::push(&mut r, "IsHidden", "T");
+        record::push_text(&mut r, "Text", if value.is_empty() { "*" } else { value });
+        record::push_text(&mut r, "Name", name);
+        if standard {
+            record::push(&mut r, "ReadOnlyState", "1");
+        }
+        record::push(&mut r, "UniqueID", &crate::util::generate_unique_id());
+        r
+    }
+
+    /// Every record of the sheet after the header, numbered: the sheet
+    /// record, the sheet parameters, then each object with its children.
+    #[must_use]
+    pub fn records(&self) -> Vec<Record> {
+        let mut out = vec![self.sheet_record()];
+        let mut index_in_sheet: i64 = 0;
+        let mut on_sheet = |mut r: Record, out: &mut Vec<Record>| {
+            if index_in_sheet != 0 {
+                record::insert_after_type(&mut r, "IndexInSheet", &index_in_sheet.to_string());
+            }
+            index_in_sheet += 1;
+            out.push(r);
+        };
+
+        for name in STANDARD_PARAMETERS {
+            let value = self
+                .parameters
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map_or("*", |(_, v)| v.as_str());
+            on_sheet(Self::sheet_parameter(name, value, true), &mut out);
+        }
+        for (name, value) in &self.parameters {
+            if !STANDARD_PARAMETERS
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(name))
+            {
+                on_sheet(Self::sheet_parameter(name, value, false), &mut out);
+            }
+        }
+
+        for group in &self.groups {
+            let base = out.len();
+            for (r, owner) in &group.records {
+                match owner {
+                    None => on_sheet(r.clone(), &mut out),
+                    Some(owner) => {
+                        let mut r = r.clone();
+                        record::remove(&mut r, "OwnerIndex");
+                        record::insert_after_type(
+                            &mut r,
+                            "OwnerIndex",
+                            &(base + owner).to_string(),
+                        );
+                        out.push(r);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The `FileHeader` stream: the header record, then [`Self::records`].
+    ///
+    /// # Errors
+    ///
+    /// A record over the format's 16 MiB limit.
+    pub fn encode_file_header(&self) -> AltiumResult<Vec<u8>> {
+        let records = self.records();
+        let mut header = Record::new();
+        record::push(&mut header, "HEADER", FILE_HEADER);
+        record::push(&mut header, "Weight", &records.len().to_string());
+        record::push(&mut header, "MinorVersion", "13");
+        record::push(&mut header, "UniqueID", &self.unique_id);
+
+        let mut data = Vec::new();
+        crate::altium::schlib::writer::write_text_record(&mut data, &record::to_text(&header))?;
+        for r in &records {
+            crate::altium::schlib::writer::write_text_record(&mut data, &record::to_text(r))?;
+        }
+        Ok(data)
+    }
+
+    /// Writes the document to any `Read + Write + Seek`.
+    ///
+    /// # Errors
+    ///
+    /// When a stream cannot be encoded or written.
+    pub fn write<W: std::io::Read + std::io::Write + std::io::Seek>(
+        &self,
+        writer: W,
+    ) -> AltiumResult<()> {
+        use crate::altium::schlib::writer::write_text_record;
+        let mut cfb = crate::altium::create_ole(writer)?;
+        crate::altium::write_stream(&mut cfb, "/FileHeader", &self.encode_file_header()?)?;
+        let mut storage = Vec::new();
+        write_text_record(&mut storage, "|HEADER=Icon storage")?;
+        crate::altium::write_stream(&mut cfb, "/Storage", &storage)?;
+        let mut additional = Vec::new();
+        write_text_record(&mut additional, &format!("|HEADER={FILE_HEADER}"))?;
+        crate::altium::write_stream(&mut cfb, "/Additional", &additional)?;
+        cfb.flush()
+            .map_err(|e| AltiumError::invalid_ole(format!("Failed to flush OLE file: {e}")))?;
+        Ok(())
+    }
+
+    /// Saves the document atomically (a temp file renamed over `path`).
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be written.
+    pub fn save(&self, path: impl AsRef<Path>) -> AltiumResult<()> {
+        crate::altium::save_atomic(path.as_ref(), "schdoc.tmp", |image| self.write(image))
+    }
+}
+
+#[cfg(test)]
+mod tests;

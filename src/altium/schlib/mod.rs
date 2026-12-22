@@ -357,6 +357,13 @@ impl SchLib {
         self.names()
     }
 
+    /// The library's `FileHeader` as read, one segment per `|`-separated
+    /// field (its font table among them); empty for a library built in
+    /// memory. A schematic sheet reads a placed symbol's fonts from it.
+    pub(crate) fn file_header_segments(&self) -> &[String] {
+        &self.file_header
+    }
+
     /// Saves the library to a file.
     ///
     /// Uses atomic write: writes to a temporary file first, then renames on success.

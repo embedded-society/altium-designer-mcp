@@ -110,8 +110,8 @@ read and write the actual `.PcbLib` / `.SchLib` files.
 
 ## MCP Tools
 
-The server exposes **35 tools**, working on both `.PcbLib` (footprints) and
-`.SchLib` (symbols). Every tool's full parameters and examples live in
+The server exposes **36 tools**, working on both `.PcbLib` (footprints) and
+`.SchLib` (symbols), plus `write_schdoc` for schematic sheets (`.SchDoc`). Every tool's full parameters and examples live in
 **[docs/TOOLS.md](docs/TOOLS.md)** — this is the categorised overview.
 
 ### Read & write
@@ -122,6 +122,7 @@ The server exposes **35 tools**, working on both `.PcbLib` (footprints) and
 | [`write_pcblib`](docs/TOOLS.md#write_pcblib) | Write footprints to a `.PcbLib`. |
 | [`read_schlib`](docs/TOOLS.md#read_schlib) | Read symbols from a `.SchLib`. |
 | [`write_schlib`](docs/TOOLS.md#write_schlib) | Write symbols to a `.SchLib`. |
+| [`write_schdoc`](docs/TOOLS.md#write_schdoc) | Write a schematic sheet (`.SchDoc`): place symbols, draw wires, labels and ports. |
 
 ### Inspect & visualise
 
