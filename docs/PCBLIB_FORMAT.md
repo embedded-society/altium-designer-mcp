@@ -1042,6 +1042,17 @@ scripted route writes `0mil` (both round-trip verbatim). A model-backed body (`E
 `MODEL.MODELTYPE=1` plus `MODEL.MODELSOURCE=Undefined` and no `EXTRUDED` range. `ISSHAPEBASED`
 stays `FALSE` throughout.
 
+**A STEP body's outline and height come from the model (#644).** Altium stores the box of the
+model, after `MODEL.3D.ROTZ` and moved by `MODEL.2D.X/Y`, as the body's outline (the hatched
+projection in the PCB editor), and the model's top above the board as `OVERALLHEIGHT`.
+`manual/layer_kinds.PcbLib` shows it: "Resistor 0805.step" is 2.00 x 1.25 x 0.451 mm, and its
+body has the outline +-1.000 x +-0.625 mm (shifted by `MODEL.2D.X/Y` = -0.0013/-0.0005 mil) and
+`OVERALLHEIGHT=17.7559mil`. The writer reads the same box from an embedded STEP file
+(`step_extent.rs`: edge vertices, exact circle and ellipse arc extremes, B-spline control
+points, assembly transforms and the file's length unit). A model it cannot read, and an
+external reference (never read from disk), fall back to the pads' box, each pad turned by its
+rotation. `step_model.outline` overrides the box.
+
 Unmodelled keys captured on read are re-emitted verbatim **at their read position** — the key
 order is carried as `param_key_order`, as for regions, because Altium interleaves them
 (`BODYOVERRIDECOLOR=TRUE` sits right after `BODYOPACITY3D` in a UI-authored body) and writes

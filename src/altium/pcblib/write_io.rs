@@ -271,6 +271,16 @@ impl PcbLib {
             // Embed: read the STEP file, then create the EmbeddedModel +
             // ComponentBody (shared by the fresh-embed and re-embed cases above).
             let step_data = std::fs::read(path).map_err(|e| AltiumError::file_read(path, e))?;
+            // The body's outline and height come from the model (#644), as
+            // Altium itself sets them; `None` falls back to the pads' extent.
+            let extent = super::step_extent::model_extent(&step_data, model_3d.rotation);
+            if extent.is_none() {
+                tracing::debug!(
+                    footprint = %footprint.name,
+                    model = %display_name,
+                    "STEP extent not readable; body outline falls back to the pads"
+                );
+            }
             let guid = format!("{{{}}}", Uuid::new_v4().to_string().to_uppercase());
             let filename = path.file_name().map_or_else(
                 || "model.step".to_string(),
@@ -288,7 +298,7 @@ impl PcbLib {
             };
             footprint
                 .component_bodies
-                .push(Self::embedded_body(model_3d, guid, filename, layer));
+                .push(Self::embedded_body(model_3d, extent, guid, filename, layer));
 
             tracing::debug!(
                 footprint = %footprint.name,
@@ -301,8 +311,13 @@ impl PcbLib {
     }
 
     /// The `ComponentBody` for a freshly embedded `model_3d` on `layer`.
+    ///
+    /// `extent` is the model's box after its rotation (#644): the body's
+    /// outline is that box moved by the model's offset, unless the caller gave
+    /// an outline, and its overall height is the model's top above the board.
     fn embedded_body(
         model_3d: &super::Model3D,
+        extent: Option<super::step_extent::Extent>,
         guid: String,
         filename: String,
         layer: Layer,
@@ -323,11 +338,23 @@ impl PcbLib {
             rotation_y: 0.0,
             rotation_z: model_3d.rotation,
             z_offset: model_3d.z_offset,
-            overall_height: 0.0, // Could be calculated from STEP, but not implemented
+            overall_height: extent.map_or(0.0, |e| (e.max[2] + model_3d.z_offset).max(0.0)),
             standoff_height: 0.0,
             cavity_height: 0.0,
             layer,
-            outline: Vec::new(), // Synthesised from the footprint extent on write
+            outline: if model_3d.outline.len() < 3 {
+                extent.map_or_else(Vec::new, |e| {
+                    let (dx, dy) = (model_3d.x_offset, model_3d.y_offset);
+                    vec![
+                        (e.min[0] + dx, e.max[1] + dy),
+                        (e.min[0] + dx, e.min[1] + dy),
+                        (e.max[0] + dx, e.min[1] + dy),
+                        (e.max[0] + dx, e.max[1] + dy),
+                    ]
+                })
+            } else {
+                model_3d.outline.clone()
+            },
             unique_id: None,
             guid: None,
             model_checksum: 0, // Fresh embed; Altium computes the real checksum on save.
@@ -1260,6 +1287,105 @@ mod tests {
         for read in ["", "today", "2026-10", "1.2.3.4"] {
             assert!(super::date_in_format_of(read, today).is_none(), "{read}");
         }
+    }
+
+    /// A STEP model whose box is (-1, -2, 0)..(3, 4, 5) mm: one straight edge.
+    const BOX_STEP: &str = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n\
+        #1=CARTESIAN_POINT('',(-1.,-2.,0.));\n#2=CARTESIAN_POINT('',(3.,4.,5.));\n\
+        #3=VERTEX_POINT('',#1);\n#4=VERTEX_POINT('',#2);\n#5=EDGE_CURVE('',#3,#4,#6,.T.);\n\
+        #6=LINE('',#1,#7);\n#7=VECTOR('',#8,1.);\n#8=DIRECTION('',(1.,0.,0.));\n\
+        #10=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#5),#90);\n\
+        #90=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#91)) REPRESENTATION_CONTEXT('','') );\n\
+        #91=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\nENDSEC;\nEND-ISO-10303-21;\n";
+
+    /// Writes one footprint with small pads and the model in `step` attached
+    /// as `model`, and reads its body back as (outline box, overall height).
+    fn body_after_write(
+        step: &str,
+        model: crate::altium::pcblib::Model3D,
+        pad_rotation: f64,
+    ) -> (Vec<(f64, f64)>, f64) {
+        let dir = temp_dir();
+        let step_path = dir.path().join("part.step");
+        std::fs::write(&step_path, step).expect("write step");
+        let path = dir.path().join("Body.PcbLib");
+        let mut lib = PcbLib::new();
+        let mut fp = Footprint::new("BODY");
+        let mut pad = Pad::smd("1", 0.0, 0.0, 2.0, 0.5);
+        pad.rotation = pad_rotation;
+        fp.add_pad(pad);
+        fp.model_3d = Some(crate::altium::pcblib::Model3D {
+            filepath: step_path.to_string_lossy().into_owned(),
+            ..model
+        });
+        lib.add(fp);
+        lib.save(&path).expect("save");
+        let back = PcbLib::open(&path).expect("reopen");
+        let body = back.get("BODY").unwrap().component_bodies[0].clone();
+        (body.outline, body.overall_height)
+    }
+
+    fn model(x: f64, y: f64, z: f64, rotation: f64) -> crate::altium::pcblib::Model3D {
+        crate::altium::pcblib::Model3D {
+            filepath: String::new(),
+            x_offset: x,
+            y_offset: y,
+            z_offset: z,
+            rotation,
+            outline: Vec::new(),
+        }
+    }
+
+    fn bounds(outline: &[(f64, f64)]) -> [f64; 4] {
+        let xs = outline.iter().map(|p| p.0);
+        let ys = outline.iter().map(|p| p.1);
+        [
+            xs.clone().fold(f64::INFINITY, f64::min),
+            ys.clone().fold(f64::INFINITY, f64::min),
+            xs.fold(f64::NEG_INFINITY, f64::max),
+            ys.fold(f64::NEG_INFINITY, f64::max),
+        ]
+    }
+
+    fn assert_near(got: [f64; 4], want: [f64; 4]) {
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() < 1e-4, "got {got:?}, want {want:?}");
+        }
+    }
+
+    /// #644: an embedded model's body takes the model's own box (turned by
+    /// the body rotation, moved by its offset) and its height, not the pads'.
+    #[test]
+    fn an_embedded_model_sets_the_body_outline_and_height() {
+        let (outline, height) = body_after_write(BOX_STEP, model(1.0, 0.5, 0.2, 90.0), 0.0);
+        // turned 90 degrees: x -4..2, y -1..3; then moved by (1, 0.5)
+        assert_near(bounds(&outline), [-3.0, -0.5, 3.0, 3.5]);
+        assert!((height - 5.2).abs() < 1e-4, "height {height}");
+    }
+
+    #[test]
+    fn a_given_outline_wins_over_the_model_box() {
+        let triangle = vec![(-5.0, -5.0), (5.0, -5.0), (0.0, 5.0)];
+        let given = crate::altium::pcblib::Model3D {
+            outline: triangle.clone(),
+            ..model(0.0, 0.0, 0.0, 0.0)
+        };
+        let (outline, height) = body_after_write(BOX_STEP, given, 0.0);
+        assert_eq!(outline.len(), 3);
+        for (got, want) in outline.iter().zip(&triangle) {
+            assert!((got.0 - want.0).abs() < 1e-4 && (got.1 - want.1).abs() < 1e-4);
+        }
+        assert!((height - 5.0).abs() < 1e-4, "height {height}");
+    }
+
+    /// A model the reader cannot read keeps the old fallback, the pads' box,
+    /// now with each pad turned by its rotation.
+    #[test]
+    fn an_unreadable_model_falls_back_to_the_rotated_pads() {
+        let (outline, height) =
+            body_after_write("not a STEP file", model(0.0, 0.0, 0.0, 0.0), 90.0);
+        assert_near(bounds(&outline), [-0.25, -1.0, 0.25, 1.0]);
+        assert!(height.abs() < 1e-9, "height {height}");
     }
 
     fn temp_dir() -> tempfile::TempDir {

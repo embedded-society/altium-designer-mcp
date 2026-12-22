@@ -460,6 +460,21 @@ fn enum_field<T: serde::de::DeserializeOwned>(
     }
 }
 
+/// The optional `outline` of a `step_model` / `model_3d` (#644): vertices in
+/// any spelling the tools accept (`{x, y}` or `[x, y]`); empty when absent.
+fn step_model_outline(model_json: &Value) -> Vec<(f64, f64)> {
+    model_json
+        .get("outline")
+        .and_then(Value::as_array)
+        .map(|verts| {
+            verts
+                .iter()
+                .filter_map(crate::altium::serde_round::pair_from_json)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// One contour of a region: every vertex must carry both coordinates, since
 /// dropping one would silently reshape the outline. `what` names the contour
 /// ("outline", "hole 2") in the error.
@@ -1394,6 +1409,7 @@ impl McpServer {
                             .get("rotation")
                             .and_then(Value::as_f64)
                             .unwrap_or(0.0),
+                        outline: step_model_outline(model_json),
                     });
                 } else {
                     // External reference only: a model-backed body whose file
@@ -1430,7 +1446,9 @@ impl McpServer {
                         standoff_height: 0.0,
                         cavity_height: 0.0,
                         layer: Layer::Top3DBody,
-                        outline: Vec::new(),
+                        // Not read from disk: only an outline the caller gives
+                        // replaces the pads' box (#644).
+                        outline: step_model_outline(model_json),
                         unique_id: None,
                         guid: None,
                         model_checksum: 0, // External reference: no embedded model.
@@ -1509,6 +1527,7 @@ impl McpServer {
                         .get("rotation")
                         .and_then(Value::as_f64)
                         .unwrap_or(0.0),
+                    outline: step_model_outline(model_json),
                 });
             }
         }

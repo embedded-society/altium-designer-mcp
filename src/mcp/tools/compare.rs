@@ -2962,6 +2962,7 @@ mod tests {
                     y_offset: 0.0,
                     z_offset: 0.0,
                     rotation: 0.0,
+                    outline: Vec::new(),
                 }
             };
 

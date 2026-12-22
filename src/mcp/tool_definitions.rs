@@ -604,7 +604,8 @@ impl McpServer {
                         "x_offset": { "type": "number", "description": "X offset of the model from the footprint origin in mm (the body's MODEL.2D.X). Default: 0" },
                         "y_offset": { "type": "number", "description": "Y offset of the model from the footprint origin in mm (the body's MODEL.2D.Y). Default: 0" },
                         "z_offset": { "type": "number", "description": "Height of the model above the board in mm (the body's MODEL.3D.DZ). Default: 0" },
-                        "rotation": { "type": "number", "description": "Z rotation in degrees" }
+                        "rotation": { "type": "number", "description": "Z rotation in degrees" },
+                        "outline": { "type": "array", "description": "Optional 2D outline of the body in footprint coordinates (mm), as {x, y} vertices, at least 3. Default: the box of the embedded model itself, after its rotation and offsets, as Altium sets it; for an external reference (embed false), the pads' box.", "items": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } }, "required": ["x", "y"] } }
                     },
                     "required": ["filepath"]
                 },
@@ -616,7 +617,8 @@ impl McpServer {
                         "x_offset": { "type": "number", "description": "X offset of the model from the footprint origin in mm (the body's MODEL.2D.X). Default: 0" },
                         "y_offset": { "type": "number", "description": "Y offset of the model from the footprint origin in mm (the body's MODEL.2D.Y). Default: 0" },
                         "z_offset": { "type": "number", "description": "Height of the model above the board in mm (the body's MODEL.3D.DZ). Default: 0" },
-                        "rotation": { "type": "number", "description": "Z rotation in degrees" }
+                        "rotation": { "type": "number", "description": "Z rotation in degrees" },
+                        "outline": { "type": "array", "description": "Optional 2D outline of the body in footprint coordinates (mm), as {x, y} vertices; as in step_model.", "items": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } }, "required": ["x", "y"] } }
                     }
                 },
                 "component_bodies": {

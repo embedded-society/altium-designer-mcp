@@ -1158,6 +1158,7 @@ END-ISO-10303-21;
         y_offset: 0.0,
         z_offset: 0.5,  // 0.5mm standoff
         rotation: 45.0, // 45 degree rotation
+        outline: Vec::new(),
     });
 
     lib.add(fp);
@@ -1235,6 +1236,7 @@ fn test_model_3d_embedded_data_persistence() {
         y_offset: 0.0,
         z_offset: 0.0,
         rotation: 0.0,
+        outline: Vec::new(),
     });
 
     lib.add(fp);
@@ -1288,6 +1290,7 @@ fn test_step_model_extraction_to_file() {
         y_offset: 0.0,
         z_offset: 0.0,
         rotation: 0.0,
+        outline: Vec::new(),
     });
 
     lib.add(fp);
@@ -1343,6 +1346,7 @@ fn test_step_model_lookup_by_name_and_id() {
         y_offset: 0.0,
         z_offset: 0.0,
         rotation: 0.0,
+        outline: Vec::new(),
     });
 
     lib.add(fp);
@@ -2556,6 +2560,7 @@ fn test_step_model_case_insensitive_guid_matching() {
         y_offset: 0.0,
         z_offset: 0.0,
         rotation: 0.0,
+        outline: Vec::new(),
     });
 
     lib.add(fp);
@@ -2622,6 +2627,7 @@ fn test_multiple_step_models_in_library() {
             y_offset: 0.0,
             z_offset: 0.0,
             rotation: 0.0,
+            outline: Vec::new(),
         });
         lib.add(fp);
     }
@@ -2684,6 +2690,7 @@ fn test_reembed_model_replaces_without_bloat() {
         y_offset: 0.0,
         z_offset: 0.0,
         rotation: 0.0,
+        outline: Vec::new(),
     });
     lib.add(fp);
 
@@ -2744,6 +2751,7 @@ fn test_copy_footprint_with_step_model() {
         y_offset: 0.0,
         z_offset: 0.5,
         rotation: 45.0,
+        outline: Vec::new(),
     });
     source_lib.add(fp);
     source_lib
@@ -2915,6 +2923,7 @@ fn test_multiple_footprints_sharing_step_model() {
         y_offset: 0.0,
         z_offset: 0.0,
         rotation: 0.0,
+        outline: Vec::new(),
     });
     lib.add(fp1);
 
@@ -2928,6 +2937,7 @@ fn test_multiple_footprints_sharing_step_model() {
         y_offset: 0.0,
         z_offset: 0.0,
         rotation: 90.0, // Different rotation
+        outline: Vec::new(),
     });
     lib.add(fp2);
 
@@ -2996,6 +3006,7 @@ fn test_large_step_model_compression() {
         y_offset: 0.0,
         z_offset: 0.0,
         rotation: 0.0,
+        outline: Vec::new(),
     });
 
     lib.add(fp);
@@ -3059,6 +3070,7 @@ fn test_remove_orphaned_models_after_delete() {
         y_offset: 0.0,
         z_offset: 0.0,
         rotation: 0.0,
+        outline: Vec::new(),
     });
     lib.add(fp1);
 
@@ -3328,6 +3340,7 @@ fn test_delete_footprint_then_cleanup_models() {
         y_offset: 0.0,
         z_offset: 0.0,
         rotation: 0.0,
+        outline: Vec::new(),
     });
     lib.add(fp1);
 
@@ -3339,6 +3352,7 @@ fn test_delete_footprint_then_cleanup_models() {
         y_offset: 0.0,
         z_offset: 0.0,
         rotation: 0.0,
+        outline: Vec::new(),
     });
     lib.add(fp2);
 
@@ -3400,6 +3414,7 @@ fn test_model_3d_skips_nonexistent_filepath() {
         y_offset: 0.0,
         z_offset: 0.0,
         rotation: 0.0,
+        outline: Vec::new(),
     });
     lib.add(fp);
     lib.save(&pcblib_path).expect("Failed to save");
@@ -3451,6 +3466,7 @@ fn test_regression_step_embedding_error_on_invalid_path() {
         y_offset: 0.0,
         z_offset: 0.0,
         rotation: 0.0,
+        outline: Vec::new(),
     });
     lib.add(fp);
 
@@ -3494,6 +3510,7 @@ fn test_regression_step_embedding_success_with_valid_path() {
         y_offset: 0.0,
         z_offset: 0.5,
         rotation: 45.0,
+        outline: Vec::new(),
     });
     lib.add(fp);
 
@@ -3545,6 +3562,7 @@ fn test_regression_delete_does_not_duplicate_component_bodies() {
         y_offset: 0.0,
         z_offset: 0.0,
         rotation: 0.0,
+        outline: Vec::new(),
     });
     lib.add(fp_a);
 
@@ -3556,6 +3574,7 @@ fn test_regression_delete_does_not_duplicate_component_bodies() {
         y_offset: 0.0,
         z_offset: 0.0,
         rotation: 0.0,
+        outline: Vec::new(),
     });
     lib.add(fp_b);
 
@@ -3635,6 +3654,7 @@ fn test_regression_same_name_file_does_not_duplicate() {
         y_offset: 0.0,
         z_offset: 0.0,
         rotation: 0.0,
+        outline: Vec::new(),
     });
     lib.add(fp);
     lib.save(&pcblib_path).expect("Failed to save");

@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A STEP model's 3D body has the model's outline and height.** `write_pcblib`
+  gave an embedded STEP body the box of the footprint's pads as its 2D outline,
+  so Altium's hatched projection covered the pad area instead of the package,
+  and left its overall height at 0. The writer now reads the model's own extent
+  from the STEP file, after the body's rotation and offsets, as Altium does, and
+  takes the overall height from the model's top. `step_model` and `model_3d`
+  accept an `outline` to set it yourself. A model that cannot be read, or an
+  external reference, still gets the pads' box, now with pad rotation taken
+  into account (#644).
+
 ## [1.5.2] - 2026-12-20
 
 This patch fixes STEP model placement in footprint libraries with custom layer

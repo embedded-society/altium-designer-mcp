@@ -1949,11 +1949,16 @@ fn resolve_body_outline(body: &ComponentBody, footprint: &Footprint) -> Vec<(f64
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
+    // Last resort (an external reference, or a model the extent reader cannot
+    // read): the pads' box, each pad turned by its rotation (#644).
     for pad in &footprint.pads {
-        min_x = min_x.min(pad.x - pad.width / 2.0);
-        max_x = max_x.max(pad.x + pad.width / 2.0);
-        min_y = min_y.min(pad.y - pad.height / 2.0);
-        max_y = max_y.max(pad.y + pad.height / 2.0);
+        let (sin, cos) = pad.rotation.to_radians().sin_cos();
+        let half_w = (pad.width / 2.0).mul_add(cos.abs(), pad.height / 2.0 * sin.abs());
+        let half_h = (pad.width / 2.0).mul_add(sin.abs(), pad.height / 2.0 * cos.abs());
+        min_x = min_x.min(pad.x - half_w);
+        max_x = max_x.max(pad.x + half_w);
+        min_y = min_y.min(pad.y - half_h);
+        max_y = max_y.max(pad.y + half_h);
     }
     if !min_x.is_finite() {
         // No pads to bound — use a small default square.

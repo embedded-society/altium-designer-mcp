@@ -3339,3 +3339,42 @@ fn component_params_toc_is_replayed_then_rebuilt_in_the_library_code_page() {
         String::from_utf8_lossy(&rebuilt)
     );
 }
+
+/// #644: the extent reader agrees with Altium. `manual/layer_kinds.PcbLib`
+/// holds an Altium-placed STEP body ("Resistor 0805.step", a `SolidWorks`
+/// export): Altium stored the model's box as the outline (2.00 x 1.25 mm,
+/// moved by `MODEL.2D.X/Y`) and its top as `OVERALLHEIGHT` (17.7559 mil).
+#[test]
+fn samples_manual_layer_kinds_step_body_outline_is_the_model_extent() {
+    use altium_designer_mcp::altium::pcblib::step_extent::model_extent;
+    let lib = PcbLib::open(sample("manual/layer_kinds.PcbLib")).expect("open layer_kinds");
+    let fp = lib.get("R 0805 Normal").expect("R 0805 Normal");
+    let body = fp
+        .component_bodies
+        .iter()
+        .find(|b| b.embedded)
+        .expect("embedded body");
+    let model = lib
+        .models()
+        .find(|m| m.id == body.model_id)
+        .expect("embedded model");
+    let e = model_extent(&model.data, body.rotation_z).expect("readable STEP");
+    let xs = body.outline.iter().map(|p| p.0);
+    let ys = body.outline.iter().map(|p| p.1);
+    let stored = [
+        xs.clone().fold(f64::INFINITY, f64::min) - body.model_2d_x,
+        ys.clone().fold(f64::INFINITY, f64::min) - body.model_2d_y,
+        xs.fold(f64::NEG_INFINITY, f64::max) - body.model_2d_x,
+        ys.fold(f64::NEG_INFINITY, f64::max) - body.model_2d_y,
+    ];
+    let ours = [e.min[0], e.min[1], e.max[0], e.max[1]];
+    for (s, o) in stored.iter().zip(ours) {
+        assert!((s - o).abs() < 1e-4, "Altium {stored:?}, extent {ours:?}");
+    }
+    assert!(
+        (e.max[2] + body.z_offset - body.overall_height).abs() < 1e-3,
+        "height: Altium {}, extent {}",
+        body.overall_height,
+        e.max[2]
+    );
+}
