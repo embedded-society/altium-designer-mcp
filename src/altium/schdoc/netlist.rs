@@ -15,6 +15,12 @@
 //! - Points that coincide connect: two pin tips, a pin tip and a power port.
 //! - Power ports join by net name across the sheet, net labels and ports by
 //!   their text on the sheet.
+//! - A net takes its name from a net label, else a power port, else
+//!   Altium's generated form, as with Altium's default project options:
+//!   "Power Port Names Take Priority" and "Allow Ports to Name Nets" are
+//!   both off.
+//! - A net with one pin is warned about, as Altium's compile reports it,
+//!   unless a No-ERC marker sits on that pin.
 //!
 //! This is the agent's check before Altium sees the sheet, not a
 //! replacement for Altium's compile and ERC. It does not know net-identifier
@@ -49,11 +55,15 @@ pub struct Input {
 /// One net.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Net {
-    /// The net's name: a power port's, else a net label's, else a port's,
-    /// else Altium's generated form (`NetU1_3`, from the first pin).
+    /// The net's name: a net label's, else a power port's, else Altium's
+    /// generated form (`NetU1_3`, from the first pin).
     pub name: String,
-    /// Every name given to the net, sorted; more than one is a conflict.
+    /// Every name given to the net by power ports and net labels, sorted;
+    /// more than one is a conflict.
     pub names: Vec<String>,
+    /// The ports on the net, sorted. They join it to same-named ports but
+    /// do not name it.
+    pub ports: Vec<String>,
     /// Its pins, as `designator.pin`, sorted.
     pub pins: Vec<String>,
 }
@@ -306,21 +316,10 @@ pub fn compute(input: &Input) -> Netlist {
         if !named && g.pins.is_empty() {
             continue;
         }
-        let mut all_names: Vec<String> = g
-            .power
-            .iter()
-            .chain(&g.labels)
-            .chain(&g.ports)
-            .cloned()
-            .collect();
+        let mut all_names: Vec<String> = g.power.iter().chain(&g.labels).cloned().collect();
         all_names.sort();
         all_names.dedup();
-        let name = g
-            .power
-            .first()
-            .or_else(|| g.labels.first())
-            .or_else(|| g.ports.first())
-            .cloned();
+        let name = g.labels.first().or_else(|| g.power.first()).cloned();
         if all_names.len() > 1 {
             warnings.push(format!(
                 "One net has several names: {} (Altium will report it)",
@@ -343,13 +342,28 @@ pub fn compute(input: &Input) -> Netlist {
             }
         }
         g.pins.sort();
+        g.ports.sort();
+        g.ports.dedup();
         let name = name.unwrap_or_else(|| {
             let first = g.pins.first().cloned().unwrap_or_default();
             format!("Net{}", first.replacen('.', "_", 1))
         });
+        if let [pin] = g.pins.as_slice() {
+            let marked = input
+                .pins
+                .iter()
+                .find(|p| &p.0 == pin)
+                .is_some_and(|p| input.no_erc.contains(&p.2));
+            if !marked {
+                warnings.push(format!(
+                    "Net {name} has only one pin ({pin}); Altium's compile reports it"
+                ));
+            }
+        }
         nets.push(Net {
             name,
             names: all_names,
+            ports: g.ports,
             pins: g.pins,
         });
     }
@@ -485,6 +499,20 @@ mod tests {
     }
 
     #[test]
+    fn a_net_label_names_a_net_before_a_power_port() {
+        // Altium's default: "Power Port Names Take Priority" is off.
+        let input = Input {
+            pins: vec![pin("U1.1", p(0, 0)), pin("U2.1", p(10, 0))],
+            wires: vec![vec![p(0, 0), p(10, 0)]],
+            net_labels: vec![("VDD_IO".into(), p(0, 0))],
+            power_ports: vec![("VCC".into(), p(10, 0))],
+            ..Input::default()
+        };
+        let n = compute(&input);
+        assert_eq!(net(&n, "VDD_IO").names, vec!["VCC", "VDD_IO"]);
+    }
+
+    #[test]
     fn a_no_erc_marker_silences_an_unconnected_pin() {
         let input = Input {
             pins: vec![pin("U1.4", p(0, 0))],
@@ -501,6 +529,29 @@ mod tests {
             ports: vec![("SDA".into(), [p(0, 0), p(50, 0)])],
             ..Input::default()
         };
-        assert_eq!(net(&compute(&input), "SDA").pins, vec!["U1.1", "U2.1"]);
+        // The port joins the pins but, as in Altium by default, does not
+        // name the net.
+        let nets = compute(&input);
+        let n = net(&nets, "NetU1_1");
+        assert_eq!(n.pins, vec!["U1.1", "U2.1"]);
+        assert_eq!(n.ports, vec!["SDA"]);
+    }
+
+    #[test]
+    fn a_one_pin_net_is_warned_about_unless_marked() {
+        let mut input = Input {
+            pins: vec![pin("U1.1", p(0, 0))],
+            net_labels: vec![("EN".into(), p(0, 0))],
+            ..Input::default()
+        };
+        let warned = |input: &Input| {
+            compute(input)
+                .warnings
+                .iter()
+                .any(|w| w.contains("Net EN has only one pin (U1.1)"))
+        };
+        assert!(warned(&input));
+        input.no_erc.push(p(0, 0));
+        assert!(!warned(&input));
     }
 }

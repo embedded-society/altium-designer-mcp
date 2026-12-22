@@ -253,3 +253,41 @@ fn geometry_problems_are_warned_about() {
     assert!(warnings.contains("grid"), "{warnings}");
     assert!(warnings.contains("LOST"), "{warnings}");
 }
+
+#[test]
+fn a_multi_part_component_with_parts_left_off_is_warned_about() {
+    let dir = test_temp_dir();
+    let server = create_test_server(dir.path());
+    let lib = dir.path().join("dual.SchLib");
+    let mut library = crate::altium::SchLib::new();
+    let mut symbol = crate::altium::schlib::Symbol::new("DUAL");
+    symbol.designator = "U?".to_string();
+    symbol.part_count = 2;
+    for part in 1..=2 {
+        let mut pin = crate::altium::schlib::Pin::new(
+            "A",
+            part.to_string(),
+            -10,
+            0,
+            10,
+            crate::altium::schlib::PinOrientation::Left,
+        );
+        pin.owner_part_id = part;
+        symbol.add_pin(pin);
+    }
+    library.add(symbol);
+    library.save(&lib).expect("library");
+    let result = server.call_write_schdoc(&json!({
+        "filepath": dir.path().join("dual.SchDoc").to_str().unwrap(),
+        "dry_run": true,
+        "components": [
+            { "library_path": lib.to_str().unwrap(), "name": "DUAL", "designator": "U1", "x": 100, "y": 100 }
+        ]
+    }));
+    assert!(!result.is_error, "{}", get_result_text(&result));
+    let warnings = parse_result_json(&result)["warnings"].to_string();
+    assert!(
+        warnings.contains("U1 (DUAL) has unused part(s) 2"),
+        "{warnings}"
+    );
+}

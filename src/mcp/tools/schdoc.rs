@@ -214,6 +214,7 @@ struct Built {
     components: Vec<Value>,
     input: Input,
     errors: Vec<String>,
+    warnings: Vec<String>,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -227,8 +228,8 @@ fn build(server: &McpServer, arguments: &Value) -> Result<Built, Fail> {
     let mut components = Vec::new();
     let mut errors = Vec::new();
     let mut libraries: HashMap<String, SchLib> = HashMap::new();
-    // designator -> (library, symbol, parts placed)
-    let mut designators: BTreeMap<String, (String, String, Vec<u32>)> = BTreeMap::new();
+    // designator -> (library, symbol, parts placed, the symbol's part count)
+    let mut designators: BTreeMap<String, (String, String, Vec<u32>, u32)> = BTreeMap::new();
 
     for (i, item) in items(arguments, "components")?.iter().enumerate() {
         let what = format!("components[{i}]");
@@ -290,9 +291,14 @@ fn build(server: &McpServer, arguments: &Value) -> Result<Built, Fail> {
             .clone()
             .unwrap_or_else(|| symbol.designator.clone());
         if !shown.is_empty() && !shown.ends_with('?') {
-            let entry = designators
-                .entry(shown.clone())
-                .or_insert_with(|| (library_path.to_string(), symbol.name.clone(), Vec::new()));
+            let entry = designators.entry(shown.clone()).or_insert_with(|| {
+                (
+                    library_path.to_string(),
+                    symbol.name.clone(),
+                    Vec::new(),
+                    symbol.part_count.max(1),
+                )
+            });
             if entry.0 != library_path || entry.1 != symbol.name {
                 errors.push(format!(
                     "Designator {shown} is used by two different symbols ({} and {})",
@@ -432,11 +438,29 @@ fn build(server: &McpServer, arguments: &Value) -> Result<Built, Fail> {
         );
     }
 
+    // Parts of a multi-part component left off the sheet; Altium's compile
+    // warns of the same ("has unused sub-part(s)").
+    let mut warnings = Vec::new();
+    for (designator, (_, symbol, placed, count)) in &designators {
+        let unused: Vec<String> = (1..=*count)
+            .filter(|part| !placed.contains(part))
+            .map(|part| part.to_string())
+            .collect();
+        if !unused.is_empty() {
+            warnings.push(format!(
+                "{designator} ({symbol}) has unused part(s) {}: place them, or Altium's \
+                 compile warns",
+                unused.join(", ")
+            ));
+        }
+    }
+
     Ok(Built {
         doc,
         components,
         input,
         errors,
+        warnings,
     })
 }
 
@@ -520,6 +544,7 @@ impl McpServer {
         };
         let nets = netlist::compute(&built.input);
         let mut warnings = placement_warnings(&built.doc, &built.input);
+        warnings.extend(built.warnings.iter().cloned());
         warnings.extend(nets.warnings.iter().cloned());
 
         let mut result = Map::new();
@@ -540,7 +565,7 @@ impl McpServer {
             Value::Array(
                 nets.nets
                     .iter()
-                    .map(|n| json!({"name": n.name, "names": n.names, "pins": n.pins}))
+                    .map(|n| json!({"name": n.name, "names": n.names, "ports": n.ports, "pins": n.pins}))
                     .collect(),
             ),
         );
