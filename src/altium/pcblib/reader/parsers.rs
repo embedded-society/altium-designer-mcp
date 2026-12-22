@@ -849,13 +849,15 @@ pub(super) fn parse_text(
         TextKind::Stroke
     };
 
-    // Position (X, Y) - offsets 13-20
-    let x = to_mm(read_i32(geometry_block, 13).ok_or_else(|| {
-        AltiumError::parse_error(offset + 13, "failed to read Text x coordinate")
-    })?);
-    let y = to_mm(read_i32(geometry_block, 17).ok_or_else(|| {
-        AltiumError::parse_error(offset + 17, "failed to read Text y coordinate")
-    })?);
+    // Position (X, Y) - offsets 13-20, or the anchor at 244/248 when the flag
+    // at 240 is set: Altium then places the text at its anchor and treats
+    // 13/17 as a cached corner (#643).
+    let corner_x = read_i32(geometry_block, 13)
+        .ok_or_else(|| AltiumError::parse_error(offset + 13, "failed to read Text x coordinate"))?;
+    let corner_y = read_i32(geometry_block, 17)
+        .ok_or_else(|| AltiumError::parse_error(offset + 17, "failed to read Text y coordinate"))?;
+    let (x, y) = super::text_anchor(geometry_block).unwrap_or((corner_x, corner_y));
+    let (x, y) = (to_mm(x), to_mm(y));
 
     // Height - offset 21
     let height = to_mm(
@@ -1062,18 +1064,18 @@ fn read_text_font_name(block: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
-/// Altium numbers each column from bottom to top. Manual and unknown
-/// anchors use the bottom-left default.
+/// Altium numbers each column from top to bottom (#643). Manual and
+/// unknown anchors use the bottom-left default.
 pub(super) const fn pcb_justification_from_id(id: u8) -> TextJustification {
     match id {
+        1 => TextJustification::TopLeft,
         2 => TextJustification::MiddleLeft,
-        3 => TextJustification::TopLeft,
-        4 => TextJustification::BottomCenter,
+        4 => TextJustification::TopCenter,
         5 => TextJustification::MiddleCenter,
-        6 => TextJustification::TopCenter,
-        7 => TextJustification::BottomRight,
+        6 => TextJustification::BottomCenter,
+        7 => TextJustification::TopRight,
         8 => TextJustification::MiddleRight,
-        9 => TextJustification::TopRight,
+        9 => TextJustification::BottomRight,
         _ => TextJustification::BottomLeft,
     }
 }
@@ -2854,15 +2856,15 @@ mod tests {
         // text box — silkscreen printed straight over a pad, which the fab will
         // happily manufacture.
         for (id, expected) in [
-            (1_u8, TextJustification::BottomLeft),
+            (1_u8, TextJustification::TopLeft),
             (2, TextJustification::MiddleLeft),
-            (3, TextJustification::TopLeft),
-            (4, TextJustification::BottomCenter),
+            (3, TextJustification::BottomLeft),
+            (4, TextJustification::TopCenter),
             (5, TextJustification::MiddleCenter),
-            (6, TextJustification::TopCenter),
-            (7, TextJustification::BottomRight),
+            (6, TextJustification::BottomCenter),
+            (7, TextJustification::TopRight),
             (8, TextJustification::MiddleRight),
-            (9, TextJustification::TopRight),
+            (9, TextJustification::BottomRight),
             (0, TextJustification::BottomLeft), // manual: no member in the grid
             (0xFF, TextJustification::BottomLeft), // corrupt byte
         ] {
@@ -2885,9 +2887,82 @@ mod tests {
         let edited = crate::altium::pcblib::writer::encode_text_geometry(&text, None);
         assert_eq!(edited[132], 5);
         assert_eq!(edited[240], 1);
-        assert_eq!(&edited[248..252], &[0; 4]);
+        // Realigning sets the flag, so the anchor now carries the position (#643).
+        assert_eq!(&edited[244..248], &100_000_i32.to_le_bytes());
+        assert_eq!(&edited[248..252], &200_000_i32.to_le_bytes());
         let (back, _) = parse_text(&block(&edited), 0, None).unwrap();
         assert_eq!(back.justification, TextJustification::MiddleCenter);
+        assert_eq!((back.x, back.y), (text.x, text.y));
+    }
+
+    /// A text as Altium saves it with the anchor flag set (#643): the anchor at
+    /// 244/248 is where it shows the text, 13/17 a corner it recomputed. Values
+    /// from the `.Designator` of `manual/layer_kinds.PcbLib` (AD-saved).
+    fn altium_anchored_text() -> Vec<u8> {
+        let mut geometry = text_geometry(252);
+        geometry[13..17].copy_from_slice(&(-886_929_i32).to_le_bytes()); // -2.2528 mm
+        geometry[17..21].copy_from_slice(&(-4_921_i32).to_le_bytes()); // -0.0125 mm
+        geometry[132] = 6; // bottom centre: the text sits above its anchor
+        geometry[240] = 1;
+        geometry[244..248].copy_from_slice(&0_i32.to_le_bytes());
+        geometry[248..252].copy_from_slice(&(-78_740_i32).to_le_bytes()); // -0.2 mm
+        geometry
+    }
+
+    #[test]
+    fn anchored_text_reads_its_position_from_the_anchor() {
+        let (text, _) = parse_text(&block(&altium_anchored_text()), 0, None).unwrap();
+        assert_eq!(text.justification, TextJustification::BottomCenter);
+        assert!(text.x.abs() < 1e-9, "x {}", text.x);
+        assert!((text.y + 0.2).abs() < 1e-6, "y {}", text.y);
+    }
+
+    #[test]
+    fn untouched_anchored_text_round_trips_byte_for_byte() {
+        let geometry = altium_anchored_text();
+        let (text, _) = parse_text(&block(&geometry), 0, None).unwrap();
+        let saved = crate::altium::pcblib::writer::encode_text_geometry(&text, None);
+        assert_eq!(&saved[13..21], &geometry[13..21], "cached corner kept");
+        assert_eq!(&saved[240..], &geometry[240..], "flag and anchor kept");
+    }
+
+    #[test]
+    fn moving_an_anchored_text_moves_its_anchor() {
+        let (mut text, _) = parse_text(&block(&altium_anchored_text()), 0, None).unwrap();
+        text.x = 2.0;
+        text.y = 3.0;
+        let saved = crate::altium::pcblib::writer::encode_text_geometry(&text, None);
+        assert_eq!(saved[240], 1);
+        assert_eq!(
+            &saved[244..248],
+            &crate::altium::pcblib::units::from_mm(2.0).to_le_bytes()
+        );
+        assert_eq!(
+            &saved[248..252],
+            &crate::altium::pcblib::units::from_mm(3.0).to_le_bytes()
+        );
+        // The stale corner goes; Altium recomputes it from the anchor.
+        assert_eq!(
+            &saved[13..17],
+            &crate::altium::pcblib::units::from_mm(2.0).to_le_bytes()
+        );
+        assert_eq!(
+            &saved[17..21],
+            &crate::altium::pcblib::units::from_mm(3.0).to_le_bytes()
+        );
+        let (back, _) = parse_text(&block(&saved), 0, None).unwrap();
+        assert!((back.x - 2.0).abs() < 1e-5 && (back.y - 3.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn realigning_an_anchored_text_drops_the_cached_corner() {
+        let (mut text, _) = parse_text(&block(&altium_anchored_text()), 0, None).unwrap();
+        text.justification = TextJustification::BottomLeft;
+        let saved = crate::altium::pcblib::writer::encode_text_geometry(&text, None);
+        assert_eq!(saved[132], 3);
+        assert_eq!(&saved[13..17], &0_i32.to_le_bytes());
+        assert_eq!(&saved[17..21], &(-78_740_i32).to_le_bytes());
+        assert_eq!(&saved[248..252], &(-78_740_i32).to_le_bytes());
     }
 
     #[test]
