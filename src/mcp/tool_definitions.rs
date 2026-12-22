@@ -2611,7 +2611,7 @@ fn custom_shape_schema() -> serde_json::Value {
     }});
     json!({
         "type":"object",
-        "description":"Custom SMD copper in footprint coordinates (mm). Supply outline and optional holes, a same-layer copper region_index, or a closed path of track/arc indices. Indices start at zero. The pad is a 1 mil round anchor at x,y. For custom openings supply both solder_mask and paste_mask arrays of polygons. Keep the region_index on readback.",
+        "description":"Custom SMD copper in footprint coordinates (mm). Supply outline and optional holes, a same-layer copper region_index, or a closed path of track/arc indices. Indices start at zero. The pad is a 1 mil round anchor at x,y. For custom openings supply solder_mask, paste_mask or both as arrays of polygons; a layer left out keeps the pad's rule or manual expansion. Keep the region_index on readback.",
         "properties":{
             "outline":contour,"holes":holes,"region_index":{"type":"integer","minimum":0},
             "path":{"type":"array","items":{"type":"object","properties":{

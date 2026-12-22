@@ -343,7 +343,8 @@ fn invalid_custom_shapes_fail_before_writing() {
     bad(p.clone());
     for shape in [
         json!({"outline":square(),"path":[]}),
-        json!({"outline":square(),"solder_mask":[{"outline":square()}]}),
+        json!({"outline":square(),"paste_mask":[]}),
+        json!({"outline":square(),"solder_mask":[]}),
         json!({"outline":[{"x":0,"y":0},{"x":1,"y":1},{"x":0,"y":1},{"x":1,"y":0}]}),
         json!({"outline":[{"x":0,"y":0},{"x":1,"y":0},{"x":2,"y":0}]}),
         json!({"outline":[{"x":0,"y":0},{"x":1,"y":0},{"x":1,"y":0}]}),
@@ -392,5 +393,165 @@ fn a_silk_track_in_a_cutout_is_clear_until_its_edge_reaches_copper() {
             .unwrap()
             .len(),
         4
+    );
+}
+
+/// AD 26.12.2 sample with two custom pads, supplied by @kipman725 in #637:
+/// pad 1 has custom solder and paste openings, pad 2 a custom solder opening
+/// with the paste left on its rule.
+fn two_pad_fixture(dir: &Path) -> std::path::PathBuf {
+    let path = dir.join("two.PcbLib");
+    std::fs::copy("scripts/samples/manual/test_pads_two_custom.PcbLib", &path).unwrap();
+    path
+}
+
+#[test]
+fn a_custom_solder_opening_alone_matches_altium() {
+    use base64::Engine as _;
+
+    let dir = test_temp_dir();
+    let server = create_test_server(dir.path());
+    let src = two_pad_fixture(dir.path());
+    let name = "TWO_CUSTOM_PADS";
+    let read = ok(&server.call_get_component(&json!({"filepath":src,"component_name":name})));
+    let source = &read["component"]["pads"];
+    assert!(source[1]["custom_shape"].get("paste_mask").is_none());
+    let pads: Vec<Value> = (0..2)
+        .map(|i| {
+            let s = &source[i];
+            let mut p = pad(s["designator"].as_str().unwrap(), 0.0, 0.0);
+            for key in [
+                "x",
+                "y",
+                "identity_guid",
+                "identity_guid_b",
+                "shape",
+                "custom_shape",
+            ] {
+                p[key] = s[key].clone();
+            }
+            p["custom_shape"]
+                .as_object_mut()
+                .unwrap()
+                .remove("region_index");
+            p
+        })
+        .collect();
+    let out = dir.path().join("fresh.PcbLib");
+    ok(&server.call_write_pcblib(
+        &json!({"filepath":out,"auto_designator":false,"footprints":[{"name":name,"pads":pads}]}),
+    ));
+    // Altium stores pad 1's paste region before its solder region, so the
+    // Data stream differs in order only. The link streams must match.
+    let original = component_streams(&src);
+    let fresh = component_streams(&out);
+    for key in [
+        "CustomMaskShapes",
+        "SharedUnion",
+        "ExtendedPrimitiveInformation/Data",
+        "ExtendedPrimitiveInformation/Header",
+    ] {
+        assert_same_stream(
+            &format!("{name}/{key}"),
+            original[name].get(key),
+            fresh[name].get(key),
+        );
+    }
+    let back = ok(&server.call_get_component(&json!({"filepath":out,"component_name":name})));
+    for i in 0..2 {
+        let (a, b) = (&source[i], &back["component"]["pads"][i]);
+        for key in [
+            "solder_mask_expansion_mode",
+            "solder_mask_expansion",
+            "paste_mask_expansion_mode",
+            "paste_mask_expansion",
+        ] {
+            assert_eq!(a.get(key), b.get(key), "pad {i} {key}");
+        }
+        // The whole pad tail matches, mask bytes and custom flag included,
+        // except @97-100 and @103: unmodelled bytes that this sample sets to 1
+        // and the from-scratch template leaves 0 (L-PAD-CUSTOM has 0 there).
+        let tail = |p: &Value| {
+            let mut t = base64::engine::general_purpose::STANDARD
+                .decode(p["raw_tail"].as_str().unwrap())
+                .unwrap();
+            for offset in [97, 98, 99, 100, 103] {
+                t[offset - 61] = 0;
+            }
+            t
+        };
+        assert_eq!(tail(a), tail(b), "pad {i} raw_tail");
+    }
+}
+
+#[test]
+fn custom_paste_windows_can_keep_a_rule_solder_opening() {
+    let dir = test_temp_dir();
+    let server = create_test_server(dir.path());
+    let out = dir.path().join("paste.PcbLib");
+    let window = |x0: f64, x1: f64| json!({"outline":[{"x":x0,"y":-0.5},{"x":x1,"y":-0.5},{"x":x1,"y":0.5},{"x":x0,"y":0.5}]});
+    let mut rule = pad("1", 0.0, 0.0);
+    rule["shape"] = json!("custom");
+    rule["custom_shape"] =
+        json!({"outline":square(),"paste_mask":[window(-0.8, -0.1), window(0.1, 0.8)]});
+    let mut manual = rule.clone();
+    manual["designator"] = json!("2");
+    manual["x"] = json!(4.0);
+    manual["solder_mask_expansion"] = json!(0.0508);
+    let mut points = square();
+    let mut windows = vec![window(-0.8, -0.1), window(0.1, 0.8)];
+    for v in points.as_array_mut().unwrap().iter_mut().chain(
+        windows
+            .iter_mut()
+            .flat_map(|w| w["outline"].as_array_mut().unwrap()),
+    ) {
+        v["x"] = json!(v["x"].as_f64().unwrap() + 4.0);
+    }
+    manual["custom_shape"] = json!({"outline":points,"paste_mask":windows});
+    ok(&server.call_write_pcblib(&json!({
+        "filepath":out,"auto_designator":false,
+        "footprints":[{"name":"PASTE_ONLY","pads":[rule, manual]}]
+    })));
+    let fp = ok(&server.call_get_component(&json!({"filepath":out,"component_name":"PASTE_ONLY"})))
+        ["component"]
+        .take();
+    for (i, mode) in [(0, "from_rule"), (1, "manual")] {
+        let p = &fp["pads"][i];
+        assert_eq!(p["solder_mask_expansion_mode"], mode, "pad {i}");
+        assert_eq!(p["paste_mask_expansion_mode"], "manual", "pad {i}");
+        assert!(p["custom_shape"].get("solder_mask").is_none());
+        assert_eq!(p["custom_shape"]["paste_mask"].as_array().unwrap().len(), 2);
+    }
+    assert!((fp["pads"][1]["solder_mask_expansion"].as_f64().unwrap() - 0.0508).abs() < 1e-6);
+    let streams = &component_streams(&out)["PASTE_ONLY"];
+    let text = |key: &str| String::from_utf8_lossy(&streams[key]).into_owned();
+    let masks = text("CustomMaskShapes");
+    assert!(masks.contains("SPM0.LAYER=TOPPASTE|SPM0.SHAPE=CUSTOM"));
+    assert!(!masks.contains("SOLDER"));
+    let ext = text("ExtendedPrimitiveInformation/Data");
+    assert!(ext.contains("|SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=0mil|PASTEMASKEXPANSIONMODE=None"));
+    assert!(ext.contains("|SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL=2mil|PASTEMASKEXPANSIONMODE=None"));
+    assert_eq!(
+        &streams["ExtendedPrimitiveInformation/Header"][..],
+        &2u32.to_le_bytes()
+    );
+}
+
+#[test]
+fn errors_name_the_pad_by_designator() {
+    let dir = test_temp_dir();
+    let server = create_test_server(dir.path());
+    let out = dir.path().join("named.PcbLib");
+    let mut bad = pad("A1", 0.0, 0.0);
+    bad["shape"] = json!("custom");
+    bad["custom_shape"] = json!({"outline":square(),"paste_mask":[]});
+    let result = server.call_write_pcblib(
+        &json!({"filepath":out,"footprints":[{"name":"Named","pads":[pad("1", 5.0, 0.0), bad]}]}),
+    );
+    assert!(result.is_error);
+    let text = get_result_text(&result);
+    assert!(
+        text.contains(r#"Pad "A1" (pads[1]) custom_shape:"#),
+        "{text}"
     );
 }

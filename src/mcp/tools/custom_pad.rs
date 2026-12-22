@@ -132,7 +132,15 @@ pub(super) fn apply_all(fp: &mut Footprint, input: &Value) -> Result<(), String>
     if let Some(pads) = input.get("pads").and_then(Value::as_array) {
         for (i, pad) in pads.iter().enumerate() {
             if let Some(shape) = pad.get("custom_shape") {
-                apply(fp, i, shape).map_err(|e| format!("Pad {i} custom_shape: {e}"))?;
+                // Name the pad as the caller knows it: by designator, with
+                // its zero-based position in the pads array.
+                let designator = pad.get("designator").and_then(Value::as_str);
+                apply(fp, i, shape).map_err(|e| {
+                    designator.map_or_else(
+                        || format!("pads[{i}] custom_shape: {e}"),
+                        |d| format!("Pad {d:?} (pads[{i}]) custom_shape: {e}"),
+                    )
+                })?;
             }
         }
     }
@@ -203,16 +211,19 @@ pub(super) fn apply(fp: &mut Footprint, i: usize, input: &Value) -> Result<(), S
                 .copied()
                 .filter(|&j| fp.regions[j].layer == side)
                 .collect();
-            let polys = polys.unwrap_or_default();
+            // A layer left out keeps its rule or manual expansion on a new
+            // pad, and its existing openings on a linked one.
+            let Some(polys) = polys else { continue };
             if linked.is_some() && polys.len() != old.len() {
                 return Err(format!(
                     "Keep the existing number of {key} openings when editing a custom pad"
                 ));
             }
-            if linked.is_none() && polys.is_empty() {
-                return Err(
-                    "Explicit openings require both solder_mask and paste_mask polygons".into(),
-                );
+            if polys.is_empty() {
+                return Err(format!(
+                    "Supply at least one {key} polygon, or leave {key} out to keep the pad's \
+                     expansion"
+                ));
             }
             for (j, p) in polys.into_iter().enumerate() {
                 openings.push(set_region(fp, side, old.get(j).copied(), p)?);
