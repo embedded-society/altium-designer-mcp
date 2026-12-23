@@ -180,6 +180,11 @@ pub const SHEET_STYLES: &[(&str, i64, i64)] = &[
     ("Letter", 1100, 850),
     ("Legal", 1400, 850),
     ("Tabloid", 1700, 1100),
+    ("OrCAD A", 990, 790),
+    ("OrCAD B", 1540, 990),
+    ("OrCAD C", 2060, 1560),
+    ("OrCAD D", 3260, 2060),
+    ("OrCAD E", 4280, 3280),
 ];
 
 /// The sheet's own settings (record 0).
@@ -187,8 +192,8 @@ pub const SHEET_STYLES: &[(&str, i64, i64)] = &[
 pub struct SheetSettings {
     /// A standard size (index into [`SHEET_STYLES`]), or `None` for custom.
     pub style: Option<usize>,
-    /// Custom width and height in DXP units (used when `style` is `None`).
-    pub custom_size: (i64, i64),
+    /// Custom width and height in raw units (used when `style` is `None`).
+    pub custom_size: (Raw, Raw),
     /// Portrait instead of landscape (standard sizes only).
     pub portrait: bool,
     /// Snap grid, DXP units.
@@ -206,7 +211,7 @@ impl Default for SheetSettings {
     fn default() -> Self {
         Self {
             style: Some(0),
-            custom_size: (1500, 950),
+            custom_size: (1500 * RAW_PER_UNIT, 950 * RAW_PER_UNIT),
             portrait: false,
             snap_grid: 10,
             visible_grid: 10,
@@ -217,12 +222,12 @@ impl Default for SheetSettings {
 }
 
 impl SheetSettings {
-    /// The drawing area, width and height in DXP units.
+    /// The drawing area, width and height in raw units.
     #[must_use]
-    pub fn area(&self) -> (i64, i64) {
+    pub fn area(&self) -> (Raw, Raw) {
         match self.style.and_then(|i| SHEET_STYLES.get(i)) {
-            Some(&(_, w, h)) if self.portrait => (h, w),
-            Some(&(_, w, h)) => (w, h),
+            Some(&(_, w, h)) if self.portrait => (h * RAW_PER_UNIT, w * RAW_PER_UNIT),
+            Some(&(_, w, h)) => (w * RAW_PER_UNIT, h * RAW_PER_UNIT),
             None => self.custom_size,
         }
     }
@@ -379,17 +384,13 @@ impl SchDoc {
                 message: "a wire needs at least two points".to_string(),
             });
         }
-        let mut r = record::new_record("27");
-        record::push(&mut r, "OwnerPartId", "-1");
-        record::push(&mut r, "LineWidth", "1");
-        record::push_int(&mut r, "Color", i64::from(colour::WIRE));
-        record::push(&mut r, "UniqueID", &crate::util::generate_unique_id());
-        record::push(&mut r, "LocationCount", &points.len().to_string());
-        for (i, &(x, y)) in points.iter().enumerate() {
-            record::push_coord(&mut r, &format!("X{}", i + 1), x);
-            record::push_coord(&mut r, &format!("Y{}", i + 1), y);
-        }
-        self.add(r);
+        let mut head = Record::new();
+        record::push(&mut head, "OwnerPartId", "-1");
+        record::push(&mut head, "LineWidth", "1");
+        record::push_int(&mut head, "Color", i64::from(colour::WIRE));
+        // A wire stores its UniqueID before its points.
+        record::push(&mut head, "UniqueID", &crate::util::generate_unique_id());
+        self.add_point_list("27", &head, points, &Record::new());
         Ok(())
     }
 
@@ -530,20 +531,18 @@ impl SchDoc {
                 r
             }
             _ => {
-                let mut r = record::new_record("6");
-                record::push(&mut r, "OwnerPartId", "-1");
-                r
+                let mut head = Record::new();
+                record::push(&mut head, "OwnerPartId", "-1");
+                record::push_int(&mut head, "LineWidth", i64::from(width));
+                record::push_int(&mut head, "Color", i64::from(colour));
+                let mut tail = Record::new();
+                record::push(&mut tail, "UniqueID", &crate::util::generate_unique_id());
+                self.add_point_list("6", &head, points, &tail);
+                return Ok(());
             }
         };
         record::push_int(&mut r, "LineWidth", i64::from(width));
         record::push_int(&mut r, "Color", i64::from(colour));
-        if points.len() > 2 {
-            record::push(&mut r, "LocationCount", &points.len().to_string());
-            for (i, &(x, y)) in points.iter().enumerate() {
-                record::push_coord(&mut r, &format!("X{}", i + 1), x);
-                record::push_coord(&mut r, &format!("Y{}", i + 1), y);
-            }
-        }
         record::push(&mut r, "UniqueID", &crate::util::generate_unique_id());
         self.add(r);
         Ok(())
@@ -589,8 +588,6 @@ impl SchDoc {
         record::push_coord(&mut r, "Location.Y", a.1.min(b.1));
         record::push_coord(&mut r, "Corner.X", a.0.max(b.0));
         record::push_coord(&mut r, "Corner.Y", a.1.max(b.1));
-        record::push(&mut r, "LineWidth", "0");
-        record::push_int(&mut r, "Color", 0);
         record::push_int(
             &mut r,
             "AreaColor",
@@ -609,13 +606,66 @@ impl SchDoc {
             record::push(&mut r, "WordWrap", "T");
         }
         record::push(&mut r, "ClipToRect", "T");
-        record::push_text(
-            &mut r,
-            "Text",
-            &frame.text.replace("\r\n", "\n").replace('\n', "~1"),
-        );
+        record::push_text(&mut r, "Text", &record::encode_multiline(&frame.text));
+        // Altium's default inner margin is 5 raw units, written as a
+        // fraction alone (SCHDOC-FORMAT §6.28).
+        record::push_coord(&mut r, "TextMargin", 5);
         record::push(&mut r, "UniqueID", &crate::util::generate_unique_id());
         self.add(r);
+    }
+
+    /// Adds a record of type `kind` with a point list: `head` (owner and
+    /// style keys), the points, then `tail`.
+    ///
+    /// Up to 50 points go in `X1`, `Y1` … `X50`, `Y50`. Altium stores the
+    /// rest as `EXTRALOCATIONCOUNT` (upper case in every era) and `EX51`,
+    /// `EY51` …, and after the record writes continuation records for
+    /// readers that know only `Xn`: the same keys and `UniqueID`,
+    /// `IgnoreOnLoad=T`, and up to 50 points each, every one starting at
+    /// the last point of the one before (points 50–99, 99–148, …). Altium
+    /// gives the record and its continuations `IndexInSheet=-1`, skips the
+    /// continuations on load and writes them anew on save (`SCHDOC-FORMAT`
+    /// §4.3, Altium's own 60-point sheet `G_POLY60`).
+    fn add_point_list(&mut self, kind: &str, head: &Record, points: &[(Raw, Raw)], tail: &Record) {
+        const MAX: usize = 50;
+        fn push_points(r: &mut Record, points: &[(Raw, Raw)]) {
+            record::push(r, "LocationCount", &points.len().min(MAX).to_string());
+            for (i, &(x, y)) in points.iter().take(MAX).enumerate() {
+                record::push_coord(r, &format!("X{}", i + 1), x);
+                record::push_coord(r, &format!("Y{}", i + 1), y);
+            }
+            if points.len() > MAX {
+                record::push(r, "EXTRALOCATIONCOUNT", &(points.len() - MAX).to_string());
+                for (i, &(x, y)) in points.iter().enumerate().skip(MAX) {
+                    record::push_coord(r, &format!("EX{}", i + 1), x);
+                    record::push_coord(r, &format!("EY{}", i + 1), y);
+                }
+            }
+        }
+        let long = points.len() > MAX;
+        let mut main = record::new_record(kind);
+        if long {
+            record::push(&mut main, "IndexInSheet", "-1");
+        }
+        main.extend(head.iter().cloned());
+        push_points(&mut main, points);
+        main.extend(tail.iter().cloned());
+        self.add(main);
+        if !long {
+            return;
+        }
+        let mut start = MAX - 1;
+        while start + 1 < points.len() {
+            let end = (start + MAX).min(points.len());
+            let mut chunk = record::new_record(kind);
+            record::push(&mut chunk, "IndexInSheet", "-1");
+            record::push(&mut chunk, "IgnoreOnLoad", "T");
+            chunk.extend(head.iter().cloned());
+            push_points(&mut chunk, &points[start..end]);
+            chunk.extend(tail.iter().cloned());
+            self.add(chunk);
+            start = end - 1;
+        }
     }
 
     /// The sheet record (`RECORD=31`), in the key order Altium writes it.
@@ -631,11 +681,11 @@ impl SchDoc {
         record::push(&mut r, "HotSpotGridSize", "4");
         if let Some(style) = self.sheet.style {
             record::push_int(&mut r, "SheetStyle", i64::try_from(style).unwrap_or(0));
-            if self.sheet.portrait {
-                record::push(&mut r, "WorkspaceOrientation", "1");
-            }
         }
         record::push(&mut r, "SystemFont", "1");
+        if self.sheet.style.is_some() && self.sheet.portrait {
+            record::push(&mut r, "WorkspaceOrientation", "1");
+        }
         if self.sheet.border {
             record::push(&mut r, "BorderOn", "T");
         }
@@ -653,8 +703,8 @@ impl SchDoc {
             &self.sheet.visible_grid.to_string(),
         );
         let (cx, cy) = self.sheet.custom_size;
-        record::push(&mut r, "CustomX", &cx.to_string());
-        record::push(&mut r, "CustomY", &cy.to_string());
+        record::push_coord(&mut r, "CustomX", cx);
+        record::push_coord(&mut r, "CustomY", cy);
         if self.sheet.style.is_none() {
             record::push(&mut r, "UseCustomSheet", "T");
         }
@@ -669,6 +719,7 @@ impl SchDoc {
     fn sheet_parameter(name: &str, value: &str, standard: bool) -> Record {
         let mut r = record::new_record("41");
         record::push(&mut r, "OwnerPartId", "-1");
+        record::push(&mut r, "Color", "8388608");
         record::push(&mut r, "FontID", "1");
         record::push(&mut r, "IsHidden", "T");
         record::push_text(&mut r, "Text", if value.is_empty() { "*" } else { value });
@@ -687,8 +738,14 @@ impl SchDoc {
         let mut out = vec![self.sheet_record()];
         let mut index_in_sheet: i64 = 0;
         let mut on_sheet = |mut r: Record, out: &mut Vec<Record>| {
+            // A record outside the sheet's list (IndexInSheet=-1) takes no
+            // place in it.
+            if record::get(&r, "IndexInSheet").is_some() {
+                out.push(r);
+                return;
+            }
             if index_in_sheet != 0 {
-                record::insert_after_type(&mut r, "IndexInSheet", &index_in_sheet.to_string());
+                record::insert_index_in_sheet(&mut r, &index_in_sheet.to_string());
             }
             index_in_sheet += 1;
             out.push(r);

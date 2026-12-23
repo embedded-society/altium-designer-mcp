@@ -189,3 +189,32 @@ fn pins_can_be_left_out() {
     assert!(json["components"][0].get("pins").is_none());
     assert!(!json["nets"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn long_wires_and_escaped_texts_read_back_whole() {
+    let dir = test_temp_dir();
+    let server = create_test_server(dir.path());
+    let file = dir.path().join("long.SchDoc");
+    let file = file.to_str().unwrap();
+    let points: Vec<Value> = (0..60)
+        .map(|i| json!([100 + i * 10, 100 + (i % 2) * 10]))
+        .collect();
+    let args = json!({
+        "filepath": file,
+        "sheet": { "size": "custom", "width": 1181.10236, "height": 787.40157 },
+        "wires": [ { "points": points } ],
+        "net_labels": [ { "text": "A|B", "x": 100, "y": 100 } ],
+        "text_frames": [ { "x1": 600, "y1": 100, "x2": 800, "y2": 160, "text": "a~b\nc|d ~1" } ]
+    });
+    let written = server.call_write_schdoc(&args);
+    assert!(!written.is_error, "{}", get_result_text(&written));
+    let sheet = read(&server, file);
+    // One wire with all 60 points: the continuation record is skipped.
+    let wires = sheet["wires"].as_array().unwrap();
+    assert_eq!(wires.len(), 1);
+    assert_eq!(wires[0]["points"].as_array().unwrap().len(), 60);
+    assert_eq!(wires[0]["points"][59], json!([690, 110]));
+    assert_eq!(sheet["net_labels"][0]["text"], "A|B");
+    assert_eq!(sheet["text_frames"][0]["text"], "a~b\nc|d ~1");
+    assert_eq!(sheet["sheet"]["width"], json!(1181.10236));
+}

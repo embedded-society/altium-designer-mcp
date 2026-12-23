@@ -23,14 +23,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   labels, pins that meet with no wire, one-pin nets, off-grid points,
   several names on one net, unplaced parts of multi-part components and
   descriptions over 256 characters. A placed symbol carries the records its
-  library stores. `dry_run` reports all this without writing. The format
-  follows AltiumSharp and python-altium; sheets were checked by opening and
-  compiling them in Altium Designer 26.12.
+  library stores. `dry_run` reports all this without writing. Texts
+  containing `|`, text frames with `~` or `|`, and wires and lines of more
+  than 50 points are stored as Altium stores them, and placed parts follow
+  Altium's record order and numbering. The format follows AltiumSharp,
+  python-altium and the `.SchDoc` format specification written for #648;
+  sheets were checked by opening and compiling them in Altium Designer 26.12.
 - **`read_schdoc` reads schematic sheets (#648)**, ones Altium saved as well
   as ones `write_schdoc` wrote, into the JSON shape `write_schdoc` takes,
   with each pin's place on the sheet and the nets the geometry makes. Kinds
   of object it does not write (sheet symbols, buses, harnesses, images) are
-  counted. A sheet read and written back gives the same sheet.
+  counted. A sheet read and written back gives the same sheet. It reads
+  point lists past 50 points, skips Altium's continuation records, and
+  reads pipe stand-ins, text-frame escapes, old records without a leading
+  `|`, the OrCAD sheet sizes and fractional custom sizes.
 
 ## [1.5.2] - 2026-12-20
 

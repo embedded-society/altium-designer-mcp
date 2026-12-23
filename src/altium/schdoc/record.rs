@@ -105,9 +105,14 @@ pub fn has_coord(record: &Record, key: &str) -> bool {
     get(record, key).is_some() || get(record, &format!("{key}_Frac")).is_some()
 }
 
+const fn is_empty_segment(segment: &(String, String)) -> bool {
+    segment.0.is_empty() && segment.1.is_empty()
+}
+
 /// Removes every segment whose key is one of `keys` (and the empty segments
-/// directly before each, which belong to a `%UTF8%` twin), returning where
-/// the first one was.
+/// directly before each, which belong to a `%UTF8%` twin, and the one
+/// directly after, which follows a value ending in a pipe stand-in),
+/// returning where the first one was.
 fn remove_keys(record: &mut Record, keys: &[&str]) -> Option<usize> {
     let mut remove = vec![false; record.len()];
     let mut first = None;
@@ -116,10 +121,14 @@ fn remove_keys(record: &mut Record, keys: &[&str]) -> Option<usize> {
             remove[i] = true;
             first.get_or_insert(i);
             let mut j = i;
-            while j > 0 && record[j - 1].0.is_empty() && record[j - 1].1.is_empty() {
+            while j > 0 && is_empty_segment(&record[j - 1]) {
                 j -= 1;
                 remove[j] = true;
                 first = Some(first.map_or(j, |f: usize| f.min(j)));
+            }
+            if !record[i].0.starts_with("%UTF8%") && record.get(i + 1).is_some_and(is_empty_segment)
+            {
+                remove[i + 1] = true;
             }
         }
     }
@@ -204,22 +213,110 @@ pub fn set_angle(record: &mut Record, key: &str, degrees: f64, always: bool) {
     replace(record, &[key], segments);
 }
 
-/// A text field's segments as Altium stores them: plain for ASCII,
-/// otherwise the `%UTF8%` twin, two empty segments, then the code-page form.
+/// A text field's segments as Altium stores them: plain for ASCII without a
+/// pipe, otherwise the `%UTF8%` twin, two empty segments, then the
+/// code-page form.
+///
+/// A record cannot hold `|`, so Altium writes it as `¦` (U+00A6) in the
+/// twin and as byte `0x8E` in the code-page form, where a literal `0x8E`
+/// (`Ž`) is doubled; after a value ending in a pipe it adds one empty
+/// segment (`SCHDOC-FORMAT` §3.2, §4.7).
 #[must_use]
 pub fn text_segments(key: &str, value: &str) -> Record {
-    if value.is_ascii() {
+    if value.is_ascii() && !value.contains('|') {
         return vec![(key.to_string(), value.to_string())];
     }
-    vec![
+    let stand_in = value.replace('|', "\u{a6}");
+    let mut segments = vec![
         (
             format!("%UTF8%{key}"),
-            crate::altium::encode_utf8_param_value(value),
+            crate::altium::encode_utf8_param_value(&stand_in),
         ),
         (String::new(), String::new()),
         (String::new(), String::new()),
-        (key.to_string(), crate::altium::plain_text_value(value)),
-    ]
+        (key.to_string(), crate::altium::plain_text_value(&stand_in)),
+    ];
+    if value.ends_with('|') {
+        segments.push((String::new(), String::new()));
+    }
+    segments
+}
+
+/// A stored text value in Unicode, with Altium's pipe stand-ins read back.
+///
+/// The `%UTF8%` twin's text, with `¦` read as the pipe it stands for; or,
+/// without a twin (files from before twins), the code-page value with
+/// `0x8E 0x8E` read as `Ž` and a single `0x8E` as `|`.
+#[must_use]
+pub fn decode_text(twin: Option<&str>, plain: &str) -> String {
+    if let Some(twin) = twin {
+        return crate::altium::decode_utf8_param_value(twin).replace('\u{a6}', "|");
+    }
+    if !plain.contains('\u{17d}') {
+        return plain.to_string();
+    }
+    let mut out = String::with_capacity(plain.len());
+    let mut chars = plain.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{17d}' {
+            if chars.peek() == Some(&'\u{17d}') {
+                chars.next();
+                out.push('\u{17d}');
+            } else {
+                out.push('|');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A text frame's or note's text in its stored form: a line break as `~1`,
+/// `|` as `~2` and `~` as `~~` (`SCHDOC-FORMAT` §4.8).
+#[must_use]
+pub fn encode_multiline(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let text = text.replace("\r\n", "\n");
+    for c in text.chars() {
+        match c {
+            '~' => out.push_str("~~"),
+            '|' => out.push_str("~2"),
+            '\n' => out.push_str("~1"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// The inverse of [`encode_multiline`], in one pass from the left; any
+/// other `~` sequence is kept as it is.
+#[must_use]
+pub fn decode_multiline(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '~' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek() {
+            Some('1') => {
+                chars.next();
+                out.push('\n');
+            }
+            Some('2') => {
+                chars.next();
+                out.push('|');
+            }
+            Some('~') => {
+                chars.next();
+                out.push('~');
+            }
+            _ => out.push('~'),
+        }
+    }
+    out
 }
 
 /// Sets a text field (left out when empty), replacing any `%UTF8%` twin.
@@ -271,6 +368,66 @@ pub fn insert_after_type(record: &mut Record, key: &str, value: &str) {
     record.insert(at, (key.to_string(), value.to_string()));
 }
 
+/// Inserts `IndexInSheet` where Altium writes it: after the placement keys
+/// that precede it (`RECORD`, `OwnerIndex`, `IsNotAccesible`,
+/// `OwnerIndexAdditionalList`) and before `OwnerPartId`.
+pub fn insert_index_in_sheet(record: &mut Record, value: &str) {
+    let at = record
+        .iter()
+        .position(|segment| is_key(segment, "OwnerPartId"))
+        .unwrap_or_else(|| {
+            record
+                .iter()
+                .rposition(|segment| {
+                    [
+                        "RECORD",
+                        "OwnerIndex",
+                        "IsNotAccesible",
+                        "OwnerIndexAdditionalList",
+                    ]
+                    .iter()
+                    .any(|key| is_key(segment, key))
+                })
+                .map_or(0, |i| i + 1)
+        });
+    record.insert(at, ("IndexInSheet".to_string(), value.to_string()));
+}
+
+/// Puts the record's keys in `order` (compared without regard to case),
+/// keeping each `%UTF8%` twin with its key and the empty segments that
+/// belong to it. Keys not in `order` follow, in their own order.
+pub fn reorder(record: &mut Record, order: &[&str]) {
+    // Split into fields: a twin with its empty segments and its key, or a
+    // key; each with the empty segment that follows a trailing pipe.
+    let mut fields: Vec<(usize, Record)> = Vec::new();
+    let mut i = 0;
+    while i < record.len() {
+        let start = i;
+        let key = record[i].0.trim_start_matches("%UTF8%").to_string();
+        if record[i].0.starts_with("%UTF8%") {
+            i += 1;
+            while i < record.len() && is_empty_segment(&record[i]) {
+                i += 1;
+            }
+            if i < record.len() && record[i].0.eq_ignore_ascii_case(&key) {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+        if i < record.len() && is_empty_segment(&record[i]) {
+            i += 1;
+        }
+        let rank = order
+            .iter()
+            .position(|k| k.eq_ignore_ascii_case(&key))
+            .unwrap_or(order.len());
+        fields.push((rank, record[start..i].to_vec()));
+    }
+    fields.sort_by_key(|(rank, _)| *rank);
+    *record = fields.into_iter().flat_map(|(_, f)| f).collect();
+}
+
 /// The record's text as stored: `|key=value|…`, an empty segment as `||`.
 #[must_use]
 pub fn to_text(record: &Record) -> String {
@@ -287,12 +444,16 @@ pub fn to_text(record: &Record) -> String {
 }
 
 /// Parses a stored text record (`|key=value|…`, with or without its NUL)
-/// into segments, keeping empty segments.
+/// into segments, keeping empty segments. Old sheets have records without
+/// the leading `|` (`RECORD=28|…`); they parse the same.
 #[must_use]
 pub fn parse(text: &str) -> Record {
-    text.trim_end_matches('\0')
-        .split('|')
-        .skip(1)
+    let text = text.trim_end_matches('\0');
+    let text = text.strip_prefix('|').unwrap_or(text);
+    if text.is_empty() {
+        return Record::new();
+    }
+    text.split('|')
         .map(|segment| {
             segment.split_once('=').map_or_else(
                 || (segment.to_string(), String::new()),
@@ -354,5 +515,67 @@ mod tests {
         assert_eq!(to_raw(10.0), 1_000_000);
         assert_eq!(to_raw(-0.05), -5000);
         assert!((to_units(2_550_000) - 25.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn pipes_become_altiums_stand_ins_and_read_back() {
+        let r = text_segments("Text", "a|b");
+        assert_eq!(r.len(), 4);
+        assert_eq!(r[0].0, "%UTF8%Text");
+        assert_eq!(r[3], ("Text".to_string(), "a\u{17d}b".to_string()));
+        assert_eq!(decode_text(Some(&r[0].1), &r[3].1), "a|b");
+        // A trailing pipe adds an empty field, which set_text replaces too.
+        let mut rec = new_record("4");
+        set_text(&mut rec, "Text", "x|");
+        push(&mut rec, "UniqueID", "ABCDEFGH");
+        assert_eq!(rec.len(), 7);
+        set_text(&mut rec, "Text", "y");
+        assert_eq!(to_text(&rec), "|RECORD=4|Text=y|UniqueID=ABCDEFGH");
+        // Without a twin (old files): 0x8E 0x8E is 'Ž', a single 0x8E '|'.
+        assert_eq!(decode_text(None, "\u{17d}\u{17d}a\u{17d}b"), "\u{17d}a|b");
+        assert_eq!(decode_text(None, "plain"), "plain");
+        // A literal 'Ž' is doubled in the code-page value.
+        let r = text_segments("Text", "\u{17d}|");
+        assert_eq!(decode_text(None, &r[3].1), "\u{17d}|");
+    }
+
+    #[test]
+    fn multiline_text_escapes_round_trip() {
+        let text = "a~b\r\nline|2 ~1 ~";
+        let stored = encode_multiline(text);
+        assert_eq!(stored, "a~~b~1line~22 ~~1 ~~");
+        assert_eq!(decode_multiline(&stored), "a~b\nline|2 ~1 ~");
+        assert_eq!(decode_multiline("~9~"), "~9~");
+    }
+
+    #[test]
+    fn a_record_without_a_leading_pipe_parses() {
+        let r = parse("RECORD=28|Text=a\0");
+        assert_eq!(record_type(&r), "28");
+        assert_eq!(get(&r, "Text"), Some("a"));
+        assert!(parse("\0").is_empty());
+    }
+
+    #[test]
+    fn index_in_sheet_goes_before_the_owner_part() {
+        let mut r = parse("|RECORD=14|OwnerIndex=3|IsNotAccesible=T|OwnerPartId=1|Color=0");
+        insert_index_in_sheet(&mut r, "4");
+        assert_eq!(
+            to_text(&r),
+            "|RECORD=14|OwnerIndex=3|IsNotAccesible=T|IndexInSheet=4|OwnerPartId=1|Color=0"
+        );
+        let mut r = parse("|RECORD=29|Color=128");
+        insert_index_in_sheet(&mut r, "1");
+        assert_eq!(to_text(&r), "|RECORD=29|IndexInSheet=1|Color=128");
+    }
+
+    #[test]
+    fn reorder_keeps_twins_and_trailing_fields_together() {
+        let mut r = parse("|RECORD=1|Zed=1|%UTF8%Name=x|||Name=y||B=2|A=1");
+        reorder(&mut r, &["RECORD", "A", "Name", "B"]);
+        assert_eq!(
+            to_text(&r),
+            "|RECORD=1|A=1|%UTF8%Name=x|||Name=y||B=2|Zed=1"
+        );
     }
 }

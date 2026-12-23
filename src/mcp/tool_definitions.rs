@@ -1554,7 +1554,7 @@ impl McpServer {
                         "type": "object",
                         "description": "Sheet settings. Default: A4 landscape, 10-unit grids, border and title block on.",
                         "properties": {
-                            "size": { "type": "string", "description": "A4, A3, A2, A1, A0, A, B, C, D, E, Letter, Legal, Tabloid, or custom (then width and height)" },
+                            "size": { "type": "string", "description": "A4, A3, A2, A1, A0, A, B, C, D, E, Letter, Legal, Tabloid, OrCAD A, OrCAD B, OrCAD C, OrCAD D, OrCAD E, or custom (then width and height, in schematic units; fractions allowed)" },
                             "width": { "type": "number", "description": "Custom sheet width, schematic units" },
                             "height": { "type": "number", "description": "Custom sheet height, schematic units" },
                             "orientation": { "type": "string", "description": "landscape (default) or portrait, for standard sizes" },

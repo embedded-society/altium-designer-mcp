@@ -204,12 +204,13 @@ fn pin_record(pin: &Pin, t: &Transform, unique_id: &str) -> Record {
     let (x, y) = t.point(location);
     let direction = t.direction(pin_direction(pin.orientation));
 
-    let mut conglomerate = i64::from(direction);
+    // Altium marks every pin it places as part of its component (0x20,
+    // not accessible on its own), whatever the library says.
+    let mut conglomerate = i64::from(direction) | 0x20;
     for (set, bit) in [
         (pin.hidden, 0x04),
         (pin.show_name, 0x08),
         (pin.show_designator, 0x10),
-        (pin.is_not_accessible, 0x20),
         (pin.graphically_locked, 0x40),
     ] {
         if set {
@@ -251,29 +252,9 @@ fn pin_record(pin: &Pin, t: &Transform, unique_id: &str) -> Record {
     record::push_text(&mut r, "Name", &pin.name);
     record::push_text(&mut r, "Designator", &pin.designator);
     record::push_text(&mut r, "SwapIdPin", &pin.swap_id_group);
-    // The swap part field, "part|&|partpin". Its '|' cannot stand in a
-    // record, so Altium writes it as '¦' in the UTF-8 form and as the byte
-    // 0x8E in the code-page form, and puts an extra '|' before the next key.
-    let pipe_next = pin.part_and_sequence.contains('|');
-    if pipe_next {
-        record::push(
-            &mut r,
-            "%UTF8%SwapIDPart",
-            &crate::altium::encode_utf8_param_value(&pin.part_and_sequence.replace('|', "\u{a6}")),
-        );
-        r.push((String::new(), String::new()));
-        r.push((String::new(), String::new()));
-        record::push(
-            &mut r,
-            "SwapIDPart",
-            &pin.part_and_sequence.replace('|', "\u{17d}"),
-        );
-    } else {
-        record::push_text(&mut r, "SwapIDPart", &pin.part_and_sequence);
-    }
-    if pipe_next {
-        r.push((String::new(), String::new()));
-    }
+    // The swap part field, "part|&|partpin": its pipes are written as
+    // Altium's stand-ins (see record::text_segments).
+    record::push_text(&mut r, "SwapIDPart", &pin.part_and_sequence);
     record::push_text(&mut r, "DefaultValue", &pin.default_value);
     record::push_int(&mut r, "SymBol_LineWidth", i64::from(pin.symbol_line_width));
     record::push(&mut r, "PinPropagationDelay", "0.000000E+000");
@@ -307,6 +288,7 @@ fn pin_unique_id_parameter(location: (Raw, Raw), pin_unique_id: &str) -> Record 
     record::push(&mut r, "OwnerPartId", "-1");
     record::push_coord(&mut r, "Location.X", location.0);
     record::push_coord(&mut r, "Location.Y", location.1);
+    record::push(&mut r, "Color", "8388608");
     record::push(&mut r, "FontID", "1");
     record::push(&mut r, "IsHidden", "T");
     record::push(&mut r, "Text", pin_unique_id);
@@ -404,10 +386,10 @@ fn turn_orientation(record: &mut Record, t: &Transform) {
     record::set_int(record, "Orientation", (o + i64::from(t.quarter_turns)) % 4);
 }
 
-fn flip_mirror(record: &mut Record, t: &Transform) {
+fn flip_mirror(record: &mut Record, key: &str, t: &Transform) {
     if t.mirrored {
-        let m = record::get_bool(record, "IsMirrored");
-        record::set_bool(record, "IsMirrored", !m);
+        let m = record::get_bool(record, key);
+        record::set_bool(record, key, !m);
     }
 }
 
@@ -421,24 +403,80 @@ fn grow(bounds: &mut Option<Bounds>, (x, y): (Raw, Raw)) {
     });
 }
 
-/// Grows `bounds` by the extent of a graphic record, in library units.
+/// Raw units of spare room around a line's points (10 mil).
+const LINE_MARGIN: Raw = record::RAW_PER_UNIT;
+
+/// The box around the part of a circle an arc draws, anticlockwise from
+/// `start` to `end` degrees; a sweep of 360° or none is the whole circle.
+fn arc_bounds(centre: (Raw, Raw), radius: Raw, start: f64, end: f64) -> Bounds {
+    #[allow(clippy::cast_precision_loss)]
+    let r = radius as f64;
+    #[allow(clippy::cast_possible_truncation)]
+    let at = |deg: f64| {
+        let rad = deg.to_radians();
+        (
+            centre.0 + (r * rad.cos()).trunc() as Raw,
+            centre.1 + (r * rad.sin()).trunc() as Raw,
+        )
+    };
+    let sweep = (end - start).rem_euclid(360.0);
+    let full = (end - start).abs() >= 360.0 || sweep == 0.0;
+    let mut bounds = None;
+    if full {
+        grow(&mut bounds, (centre.0 - radius, centre.1 - radius));
+        grow(&mut bounds, (centre.0 + radius, centre.1 + radius));
+    } else {
+        grow(&mut bounds, at(start));
+        grow(&mut bounds, at(start + sweep));
+        for quadrant in [0.0, 90.0, 180.0, 270.0] {
+            if (quadrant - start).rem_euclid(360.0) <= sweep {
+                grow(&mut bounds, at(quadrant));
+            }
+        }
+    }
+    bounds.unwrap_or((centre.0, centre.1, centre.0, centre.1))
+}
+
+/// Grows `bounds` by the extent of a graphic record, in library units, as
+/// Altium measures a body for placing its texts (`AltiumSharp`'s
+/// `BodyBounds`): boxes by their corners, lines and point lists with 10 mil
+/// to spare, arcs and pies by the part of the circle they draw, ellipses
+/// and elliptical arcs by the whole ellipse. Texts and pins do not count.
 fn grow_by_record(bounds: &mut Option<Bounds>, r: &Record) {
     let at = |x: &str, y: &str| (record::get_coord(r, x), record::get_coord(r, y));
+    let spare = |bounds: &mut Option<Bounds>, (x, y): (Raw, Raw)| {
+        grow(bounds, (x - LINE_MARGIN, y - LINE_MARGIN));
+        grow(bounds, (x + LINE_MARGIN, y + LINE_MARGIN));
+    };
     match record::record_type(r) {
-        // Line, rectangle, rounded rectangle, text frame, image.
-        "13" | "14" | "10" | "28" | "30" => {
+        // Rectangle, rounded rectangle, image.
+        "14" | "10" | "30" => {
             grow(bounds, at("Location.X", "Location.Y"));
             grow(bounds, at("Corner.X", "Corner.Y"));
         }
+        "13" => {
+            spare(bounds, at("Location.X", "Location.Y"));
+            spare(bounds, at("Corner.X", "Corner.Y"));
+        }
         // Bezier, polyline, polygon.
         "5" | "6" | "7" => {
-            for n in 1..=record::get_int(r, "LocationCount") {
-                grow(bounds, at(&format!("X{n}"), &format!("Y{n}")));
+            for p in super::read::vertices(r) {
+                spare(bounds, p);
             }
         }
-        // Ellipse, pie, elliptical arc, arc: the whole circle, which is
-        // never smaller than the drawn part.
-        "8" | "9" | "11" | "12" => {
+        // Arc, pie.
+        "12" | "9" => {
+            let b = arc_bounds(
+                at("Location.X", "Location.Y"),
+                record::get_coord(r, "Radius"),
+                record::get_real(r, "StartAngle"),
+                record::get_real(r, "EndAngle"),
+            );
+            grow(bounds, (b.0, b.1));
+            grow(bounds, (b.2, b.3));
+        }
+        // Ellipse, elliptical arc.
+        "8" | "11" => {
             let (cx, cy) = at("Location.X", "Location.Y");
             let rx = record::get_coord(r, "Radius");
             let ry = if record::has_coord(r, "SecondaryRadius") {
@@ -453,37 +491,60 @@ fn grow_by_record(bounds: &mut Option<Bounds>, r: &Record) {
     }
 }
 
+/// A text Altium positions itself: its place in the group and its rank
+/// (0 designator, 1 comment, 2 any other parameter).
+type AutoText = (usize, u8);
+
 /// Lays the texts Altium positions itself out again around a turned or
-/// mirrored part, as Altium does when it turns one: turned a quarter, they
-/// stack beside the body on its right, in their library order from the
-/// top; turned a half or mirrored, each keeps its place against the body.
-/// Moving each text with the part instead runs a stack of texts into one
-/// line (a quarter turn) or turns their order upside down.
+/// mirrored part, as Altium does when it turns one (`AltiumSharp`'s
+/// `AutoPosition`, `SCHDOC-FORMAT` §7.5): the designator, then the comment,
+/// then the other visible parameters in library order, 100 mil apart. When
+/// most of the shown part's pins point up or down, they stand beside the
+/// body's right edge from 100 mil below its top; otherwise the designator
+/// sits at the body's top left corner and the rest under its bottom left
+/// corner, kept 30 mil clear of the pins. A part placed unturned keeps the
+/// places its library gives its texts.
 ///
-/// `texts` holds each text's group index and library location; `body` is
-/// the library extent of the placed part's graphics and pins.
-fn lay_out_texts(group: &mut Group, texts: &[(usize, (Raw, Raw))], body: Bounds, t: &Transform) {
+/// `body` is the library extent of the shown part's graphics.
+fn lay_out_texts(
+    group: &mut Group,
+    texts: &[AutoText],
+    body: Bounds,
+    pins: &[PlacedPin],
+    t: &Transform,
+) {
     if texts.is_empty() || (t.quarter_turns == 0 && !t.mirrored) {
         return;
     }
     let (a, b) = (t.point((body.0, body.1)), t.point((body.2, body.3)));
-    let placed = (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1));
-    let mut order: Vec<_> = texts.to_vec();
-    // From the top, then from the left.
-    order.sort_by_key(|&(_, (x, y))| (std::cmp::Reverse(y), x));
+    let body = (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1));
     let pitch = 10 * record::RAW_PER_UNIT;
-    let gap = 5 * record::RAW_PER_UNIT;
-    let count = Raw::try_from(order.len()).unwrap_or(1);
-    let middle = Raw::midpoint(placed.1, placed.3);
-    // The first baseline, so that the stack is centred on the body.
-    let top = middle + count * pitch / 2 - pitch;
-    for (n, &(index, (x, y))) in order.iter().enumerate() {
-        let at = if t.swaps_axes() {
-            let n = Raw::try_from(n).unwrap_or(0);
-            (placed.2 + gap, top - n * pitch)
-        } else {
-            (placed.0 + (x - body.0), placed.1 + (y - body.1))
-        };
+    let clearance = 3 * record::RAW_PER_UNIT;
+    let mut order = texts.to_vec();
+    order.sort_by_key(|&(_, rank)| rank);
+    let vertical = pins.iter().filter(|p| p.direction % 2 == 1).count();
+    let mut places = Vec::with_capacity(order.len());
+    if vertical > pins.len() - vertical {
+        let mut y = body.3 - pitch;
+        for _ in &order {
+            places.push((body.2, y));
+            y -= pitch;
+        }
+    } else {
+        let pin_top = pins.iter().map(|p| p.body_end.1.max(p.tip.1)).max();
+        let pin_bottom = pins.iter().map(|p| p.body_end.1.min(p.tip.1)).min();
+        let top = pin_top.map_or(body.3, |y| body.3.max(y + clearance));
+        let mut below = pin_bottom.map_or(body.1, |y| body.1.min(y - clearance)) - pitch;
+        for (n, &(_, rank)) in order.iter().enumerate() {
+            if n == 0 && rank == 0 {
+                places.push((body.0, top));
+            } else {
+                places.push((body.0, below));
+                below -= pitch;
+            }
+        }
+    }
+    for (&(index, _), at) in order.iter().zip(places) {
         let r = &mut group.records[index].0;
         record::set_coord(r, "Location.X", at.0);
         record::set_coord(r, "Location.Y", at.1);
@@ -499,11 +560,12 @@ fn lay_out_texts(group: &mut Group, texts: &[(usize, (Raw, Raw))], body: Bounds,
 fn move_record(record: &mut Record, t: &Transform, fonts: &FontMap) -> Result<(), String> {
     let kind = record::record_type(record).to_string();
     match kind.as_str() {
-        // Label, IEEE symbol.
+        // Label, IEEE symbol (which calls its mirror flag `Mirror`).
         "4" | "3" => {
             move_point(record, "Location.X", "Location.Y", t);
             turn_orientation(record, t);
-            flip_mirror(record, t);
+            let key = if kind == "3" { "Mirror" } else { "IsMirrored" };
+            flip_mirror(record, key, t);
             map_font(record, "FontID", fonts);
         }
         // Bezier, polyline, polygon.
@@ -553,7 +615,7 @@ fn move_record(record: &mut Record, t: &Transform, fonts: &FontMap) -> Result<()
             if !auto {
                 turn_orientation(record, t);
             }
-            flip_mirror(record, t);
+            flip_mirror(record, "IsMirrored", t);
             map_font(record, "FontID", fonts);
         }
         // Implementation list and its children: no geometry.
@@ -574,6 +636,12 @@ fn move_record(record: &mut Record, t: &Transform, fonts: &FontMap) -> Result<()
         }
     }
     Ok(())
+}
+
+/// [`move_record`] with the sheet's own fonts, for tests.
+#[cfg(test)]
+pub(crate) fn move_record_for_test(record: &mut Record, t: &Transform) {
+    move_record(record, t, &vec![0, 1]).unwrap();
 }
 
 fn renew_unique_id(record: &mut Record) {
@@ -612,6 +680,8 @@ fn component_record(mut header: Record, symbol: &Symbol, placement: &Placement) 
     };
     record::set_text(&mut header, "SourceLibraryName", source);
     record::set(&mut header, "TargetFileName", "*");
+    // Altium does not write it for a part placed on a sheet.
+    record::remove(&mut header, "SheetPartFileName");
     record::set(&mut header, "UniqueID", &crate::util::generate_unique_id());
     if record::get(&header, "DesignItemId").is_none() {
         record::set_text(&mut header, "DesignItemId", &symbol.name);
@@ -623,7 +693,146 @@ fn component_record(mut header: Record, symbol: &Symbol, placement: &Placement) 
             i64::try_from(symbol.pins.len()).unwrap_or(0),
         );
     }
+    record::reorder(&mut header, COMPONENT_KEY_ORDER);
     header
+}
+
+/// The order Altium writes a component record's keys in (`SCHDOC-FORMAT`
+/// §6.1); `IndexInSheet` is added later, before `OwnerPartId`. Keys not
+/// listed keep their order after these.
+const COMPONENT_KEY_ORDER: &[&str] = &[
+    "RECORD",
+    "LibReference",
+    "ComponentDescription",
+    "PartCount",
+    "DisplayModeCount",
+    "IndexInSheet",
+    "OwnerPartId",
+    "UnionIndex",
+    "Location.X",
+    "Location.X_Frac",
+    "Location.Y",
+    "Location.Y_Frac",
+    "DisplayMode",
+    "IsMirrored",
+    "Orientation",
+    "CurrentPartId",
+    "ShowHiddenPins",
+    "LibraryPath",
+    "SourceLibraryName",
+    "DatabaseTableName",
+    "SheetPartFileName",
+    "TargetFileName",
+    "UniqueID",
+    "AreaColor",
+    "Color",
+    "PinColor",
+    "OverideColors",
+    "DesignatorLocked",
+    "PartIDLocked",
+    "PinsMoveable",
+    "NotUseDBTableName",
+    "AliasList",
+    "DesignItemId",
+    "VaultGUID",
+    "ItemGUID",
+    "RevisionGUID",
+    "SymbolVaultGUID",
+    "SymbolItemGUID",
+    "SymbolRevisionGUID",
+    "AllPinCount",
+    "ComponentKind",
+    "ComponentKindVersion2",
+];
+
+/// Inserts `r`, owned by the component, at position `at` of the group,
+/// moving the owners of the records after it along.
+fn insert_child(group: &mut Group, at: usize, r: Record) {
+    for (_, owner) in &mut group.records {
+        if let Some(o) = owner {
+            if *o >= at {
+                *o += 1;
+            }
+        }
+    }
+    group.records.insert(at, (r, Some(0)));
+}
+
+/// Where the component's closing records start: its designator, its
+/// `Comment` and other records outside its list (`IndexInSheet=-1`), and
+/// its implementation list (44), which Altium writes last.
+fn tail_start(group: &Group) -> usize {
+    group
+        .records
+        .iter()
+        .position(|(r, owner)| {
+            *owner == Some(0)
+                && (matches!(record::record_type(r), "34" | "44")
+                    || record::get(r, "IndexInSheet") == Some("-1"))
+        })
+        .unwrap_or(group.records.len())
+}
+
+/// Moves the component's `Comment` to directly after its designator,
+/// outside the list (`IndexInSheet=-1`), as Altium does with a placed part
+/// (`SCHDOC-FORMAT` §7.5).
+fn comment_after_designator(group: &mut Group) {
+    let direct = |group: &Group, test: &dyn Fn(&Record) -> bool| {
+        group
+            .records
+            .iter()
+            .position(|(r, owner)| *owner == Some(0) && test(r))
+    };
+    let Some(from) = direct(group, &|r| {
+        record::record_type(r) == "41" && is_named(r, "Comment")
+    }) else {
+        return;
+    };
+    let (mut comment, _) = group.records.remove(from);
+    for (_, owner) in &mut group.records {
+        if let Some(o) = owner {
+            if *o > from {
+                *o -= 1;
+            }
+        }
+    }
+    if record::get(&comment, "IndexInSheet").is_some() {
+        record::set(&mut comment, "IndexInSheet", "-1");
+    } else {
+        record::insert_index_in_sheet(&mut comment, "-1");
+    }
+    let to = direct(group, &|r| record::record_type(r) == "34").map_or_else(
+        || direct(group, &|r| record::record_type(r) == "44").unwrap_or(group.records.len()),
+        |designator| designator + 1,
+    );
+    insert_child(group, to, comment);
+}
+
+/// Numbers the component's direct children as Altium does: from 0 in
+/// stream order, pins counted though they write no key, the records
+/// outside the list (`IndexInSheet=-1`) and the implementation list (44)
+/// not counted (`SCHDOC-FORMAT` §5.3).
+fn number_children(group: &mut Group) {
+    let mut next: i64 = 0;
+    for (r, owner) in &mut group.records {
+        if *owner != Some(0) {
+            continue;
+        }
+        let kind = record::record_type(r).to_string();
+        if kind == "44" || record::get(r, "IndexInSheet") == Some("-1") {
+            continue;
+        }
+        if kind != "2" {
+            if next == 0 {
+                record::remove(r, "IndexInSheet");
+            } else if record::get(r, "IndexInSheet").is_some() {
+                record::set(r, "IndexInSheet", &next.to_string());
+            } else {
+                record::insert_index_in_sheet(r, &next.to_string());
+            }
+        }
+        next += 1;
+    }
 }
 
 /// Places `symbol` as `placement` says.
@@ -687,17 +896,14 @@ pub fn place(
     // The placed part's extent in library units, and the texts Altium
     // positions itself, for lay_out_texts.
     let mut body: Option<Bounds> = None;
-    for pin in symbol
+    let placed: Vec<PlacedPin> = symbol
         .pins
         .iter()
         .filter(|pin| pin.owner_part_id <= 0 || pin.owner_part_id == part)
         .filter(|pin| pin.owner_part_display_mode == mode)
-    {
-        let library = place_pin(pin, &Transform::default());
-        grow(&mut body, library.body_end);
-        grow(&mut body, library.tip);
-    }
-    let mut auto_texts: Vec<(usize, (Raw, Raw))> = Vec::new();
+        .map(|pin| place_pin(pin, &t))
+        .collect();
+    let mut auto_texts: Vec<AutoText> = Vec::new();
 
     for (index, stored) in records.into_iter().enumerate() {
         if index == 0 {
@@ -773,13 +979,12 @@ pub fn place(
             && !record::get_bool(&r, "IsHidden")
             && !record::get_bool(&r, "NotAutoPosition");
         if auto_text {
-            auto_texts.push((
-                group.records.len(),
-                (
-                    record::get_coord(&r, "Location.X"),
-                    record::get_coord(&r, "Location.Y"),
-                ),
-            ));
+            let rank = match text_name {
+                Some("Designator") if record::record_type(&r) == "34" => 0,
+                Some(name) if name.eq_ignore_ascii_case("Comment") => 1,
+                _ => 2,
+            };
+            auto_texts.push((group.records.len(), rank));
         }
         move_record(&mut r, &t, fonts).map_err(invalid)?;
         renew_unique_id(&mut r);
@@ -811,7 +1016,7 @@ pub fn place(
     }
 
     if let Some(body) = body {
-        lay_out_texts(&mut group, &auto_texts, body, &t);
+        lay_out_texts(&mut group, &auto_texts, body, &placed, &t);
     }
 
     // A description given sets the component's own.
@@ -836,10 +1041,21 @@ pub fn place(
             record::push(&mut r, "Name", "Designator");
             record::push(&mut r, "ReadOnlyState", "1");
             record::push(&mut r, "UniqueID", &crate::util::generate_unique_id());
-            group.records.push((r, Some(0)));
+            // Before the Comment and the implementation list.
+            let at = group
+                .records
+                .iter()
+                .position(|(r, owner)| {
+                    *owner == Some(0)
+                        && (record::record_type(r) == "44"
+                            || (record::record_type(r) == "41" && is_named(r, "Comment")))
+                })
+                .unwrap_or(group.records.len());
+            insert_child(&mut group, at, r);
         }
     }
-    // Parameters the symbol lacks: added hidden, at the component's origin.
+    // Parameters the symbol lacks: added hidden, at the component's origin,
+    // before the designator; a missing Comment after it, outside the list.
     let comment_missing = placement.comment.as_ref().filter(|_| {
         !group.records.iter().any(|(r, owner)| {
             *owner == Some(0) && record::record_type(r) == "41" && is_named(r, "Comment")
@@ -854,7 +1070,9 @@ pub fn place(
     let comment = comment_missing.map(|c| ("Comment", c.as_str(), false));
     for (name, value, hidden) in comment.into_iter().chain(extra) {
         let mut r = record::new_record("41");
-        record::push(&mut r, "IndexInSheet", "-1");
+        if !hidden {
+            record::push(&mut r, "IndexInSheet", "-1");
+        }
         record::push(&mut r, "OwnerPartId", "-1");
         record::push_coord(&mut r, "Location.X", placement.location.0);
         record::push_coord(&mut r, "Location.Y", placement.location.1);
@@ -865,7 +1083,17 @@ pub fn place(
         record::push_text(&mut r, "Text", value);
         record::push_text(&mut r, "Name", name);
         record::push(&mut r, "UniqueID", &crate::util::generate_unique_id());
-        group.records.push((r, Some(0)));
+        let at = if hidden {
+            tail_start(&group)
+        } else {
+            // The Comment: after the designator, before the implementation list.
+            group
+                .records
+                .iter()
+                .position(|(r, owner)| *owner == Some(0) && record::record_type(r) == "44")
+                .unwrap_or(group.records.len())
+        };
+        insert_child(&mut group, at, r);
     }
 
     // Texts at the places given.
@@ -889,13 +1117,8 @@ pub fn place(
         record::set_bool(r, "NotAutoPosition", true);
     }
 
-    let placed = symbol
-        .pins
-        .iter()
-        .filter(|pin| pin.owner_part_id <= 0 || pin.owner_part_id == part)
-        .filter(|pin| pin.owner_part_display_mode == mode)
-        .map(|pin| place_pin(pin, &t))
-        .collect();
+    comment_after_designator(&mut group);
+    number_children(&mut group);
     Ok((group, placed))
 }
 

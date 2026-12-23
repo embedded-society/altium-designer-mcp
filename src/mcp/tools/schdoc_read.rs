@@ -68,8 +68,8 @@ fn sheet(sheet: &Record, parameters: Map<String, Value>) -> Value {
     let mut out = Map::new();
     if record::get_bool(sheet, "UseCustomSheet") {
         out.insert("size".into(), json!("custom"));
-        out.insert("width".into(), json!(record::get_int(sheet, "CustomX")));
-        out.insert("height".into(), json!(record::get_int(sheet, "CustomY")));
+        out.insert("width".into(), n(record::get_coord(sheet, "CustomX")));
+        out.insert("height".into(), n(record::get_coord(sheet, "CustomY")));
     } else {
         let style = usize::try_from(record::get_int(sheet, "SheetStyle")).unwrap_or(0);
         let name = SHEET_STYLES.get(style).map_or("A4", |s| s.0);
@@ -108,7 +108,9 @@ fn describe(sheet_records: &SheetRecords, include_pins: bool) -> (Map<String, Va
     let mut other: BTreeMap<String, usize> = BTreeMap::new();
 
     for (index, r) in records.iter().enumerate().skip(1) {
-        if SheetRecords::owner(r).is_some() {
+        // Children are read with their owner; continuation records repeat
+        // points their main record already has.
+        if SheetRecords::owner(r).is_some() || read::ignored(r) {
             continue;
         }
         let at = read::point(r, "Location.X", "Location.Y");
@@ -237,10 +239,7 @@ fn describe(sheet_records: &SheetRecords, include_pins: bool) -> (Map<String, Va
                         .push(Value::Object(item));
                 } else {
                     let alignment = usize::try_from(record::get_int(r, "Alignment")).unwrap_or(0);
-                    item.insert(
-                        "text".into(),
-                        json!(read::text(r, "Text").replace("~1", "\n")),
-                    );
+                    item.insert("text".into(), json!(read::multiline_text(r)));
                     item.insert("border".into(), json!(record::get_bool(r, "ShowBorder")));
                     item.insert("word_wrap".into(), json!(record::get_bool(r, "WordWrap")));
                     item.insert(

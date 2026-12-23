@@ -120,13 +120,28 @@ impl SheetRecords {
 }
 
 /// A text field in Unicode: its `%UTF8%` twin when the record has one,
-/// else the code-page value. Missing fields are empty.
+/// else the code-page value, with Altium's pipe stand-ins read back as `|`
+/// ([`record::decode_text`]). Missing fields are empty.
 #[must_use]
 pub fn text(r: &Record, key: &str) -> String {
-    record::get(r, &format!("%UTF8%{key}")).map_or_else(
-        || record::get(r, key).unwrap_or_default().to_string(),
-        crate::altium::decode_utf8_param_value,
+    record::decode_text(
+        record::get(r, &format!("%UTF8%{key}")),
+        record::get(r, key).unwrap_or_default(),
     )
+}
+
+/// The text of a text frame (28) or note (209), with its `~1`, `~2` and
+/// `~~` escapes read back.
+#[must_use]
+pub fn multiline_text(r: &Record) -> String {
+    record::decode_multiline(&text(r, "Text"))
+}
+
+/// Whether the record is a continuation chunk of the record before it
+/// (`IgnoreOnLoad=T`), which Altium skips on load.
+#[must_use]
+pub fn ignored(r: &Record) -> bool {
+    record::get_bool(r, "IgnoreOnLoad")
 }
 
 /// A point field pair (`Location.X`, `Location.Y` and the like).
@@ -158,11 +173,16 @@ pub fn pin_hidden(r: &Record) -> bool {
     record::get_int(r, "PinConglomerate") & 0x04 != 0
 }
 
-/// The points of a polyline-style record (`LocationCount`, `X1`, `Y1`, …).
+/// The points of a polyline-style record: `LocationCount` points `X1`,
+/// `Y1`, …, then `ExtraLocationCount` more as `EX51`, `EY51`, … (the
+/// numbering goes on from 51).
 #[must_use]
 pub fn vertices(r: &Record) -> Vec<(Raw, Raw)> {
-    (1..=record::get_int(r, "LocationCount"))
+    let count = record::get_int(r, "LocationCount");
+    let extra = record::get_int(r, "ExtraLocationCount");
+    (1..=count)
         .map(|n| point(r, &format!("X{n}"), &format!("Y{n}")))
+        .chain((51..51 + extra).map(|n| point(r, &format!("EX{n}"), &format!("EY{n}"))))
         .collect()
 }
 

@@ -412,16 +412,16 @@ fn a_quarter_turn_stacks_the_texts_beside_the_body() {
     )
     .unwrap();
     let records = read_back(&doc);
-    // The turned part spans x 95..105 and y 70..130 (pin tips). The three
-    // texts stack 5 to its right, 10 apart, centred on y 100, in their
-    // library order: designator, comment, value.
-    assert_eq!(text_at(&records, "Designator"), (110 * U, 105 * U));
-    assert_eq!(text_at(&records, "Comment"), (110 * U, 95 * U));
-    assert_eq!(text_at(&records, "Value"), (110 * U, 85 * U));
+    // The turned body spans x 95..105 and y 90..110, and its pins point up
+    // and down. The texts stand at its right edge, 10 apart from 10 below
+    // its top: designator, comment, value.
+    assert_eq!(text_at(&records, "Designator"), (105 * U, 100 * U));
+    assert_eq!(text_at(&records, "Comment"), (105 * U, 90 * U));
+    assert_eq!(text_at(&records, "Value"), (105 * U, 80 * U));
 }
 
 #[test]
-fn a_half_turn_or_mirror_keeps_the_texts_where_the_library_has_them() {
+fn a_half_turn_or_mirror_puts_the_texts_above_and_below_the_body() {
     let lib = library(labelled_symbol());
     for (q, mirrored) in [(2, false), (0, true), (2, true)] {
         let mut doc = SchDoc::default();
@@ -432,11 +432,12 @@ fn a_half_turn_or_mirror_keeps_the_texts_where_the_library_has_them() {
         )
         .unwrap();
         let records = read_back(&doc);
-        // The part's box is symmetric about its origin, so each text sits
-        // at its library offset from the origin.
+        // The body spans x 90..110 and y 95..105, its pins point left and
+        // right at y 100. The designator sits at its top left corner; the
+        // rest stack under its bottom left corner, 10 apart.
         assert_eq!(
             text_at(&records, "Designator"),
-            (90 * U, 107 * U),
+            (90 * U, 105 * U),
             "{q} {mirrored}"
         );
         assert_eq!(
@@ -446,7 +447,7 @@ fn a_half_turn_or_mirror_keeps_the_texts_where_the_library_has_them() {
         );
         assert_eq!(
             text_at(&records, "Value"),
-            (90 * U, 77 * U),
+            (90 * U, 75 * U),
             "{q} {mirrored}"
         );
     }
@@ -541,7 +542,8 @@ fn a_given_text_position_is_kept_and_shown() {
     assert!(!record::get_bool(tolerance, "IsHidden"));
     assert!(record::get_bool(tolerance, "NotAutoPosition"));
     // The texts left to Altium still stack beside the turned body.
-    assert_eq!(text_at(&records, "Comment"), (110 * U, 100 * U));
+    assert_eq!(text_at(&records, "Comment"), (105 * U, 100 * U));
+    assert_eq!(text_at(&records, "Value"), (105 * U, 90 * U));
 
     let mut missing = placement(0, 0, 0, false);
     missing.text_positions = vec![("Nope".to_string(), (0, 0))];
@@ -589,4 +591,226 @@ fn a_description_parameter_becomes_the_component_description() {
     assert!(!records
         .iter()
         .any(|r| record::get(r, "Name") == Some("Description")));
+}
+
+/// The keys of a record, in order, without empty segments.
+fn keys(r: &Record) -> Vec<&str> {
+    r.iter()
+        .filter(|(k, _)| !k.is_empty())
+        .map(|(k, _)| k.as_str())
+        .collect()
+}
+
+#[test]
+fn a_pipe_in_a_text_is_written_as_altiums_stand_ins() {
+    let mut doc = SchDoc::default();
+    doc.add_net_label((0, 0), "A|B", 0);
+    doc.add_text((0, 0), "ends|", 0);
+    let records = read_back(&doc);
+    let label = of_type(&records, "25")[0].1;
+    // The twin holds '¦', the code-page value byte 0x8E (read as 'Ž').
+    assert_eq!(record::get(label, "Text"), Some("A\u{17d}B"));
+    assert!(record::get(label, "%UTF8%Text").is_some());
+    assert_eq!(read::text(label, "Text"), "A|B");
+    // A value ending in a pipe is followed by one empty field.
+    let text = of_type(&records, "4")[0].1;
+    let at = text.iter().position(|(k, _)| k == "Text").unwrap();
+    assert_eq!(text[at + 1], (String::new(), String::new()));
+    assert_eq!(read::text(text, "Text"), "ends|");
+}
+
+#[test]
+fn a_pin_swap_field_ends_with_an_empty_field_only_after_a_pipe() {
+    let mut symbol = two_pin_symbol();
+    symbol.pins[0].part_and_sequence = "|&|".to_string();
+    symbol.pins[1].part_and_sequence = "A|&|1".to_string();
+    let lib = library(symbol);
+    let mut doc = SchDoc::default();
+    doc.place(
+        &lib,
+        lib.get("TWO_PIN").unwrap(),
+        &placement(100, 50, 0, false),
+    )
+    .unwrap();
+    let records = read_back(&doc);
+    let pins = of_type(&records, "2");
+    let after = |r: &Record| {
+        let at = r.iter().position(|(k, _)| k == "SwapIDPart").unwrap();
+        r.get(at + 1).cloned()
+    };
+    assert_eq!(
+        record::get(pins[0].1, "SwapIDPart"),
+        Some("\u{17d}&\u{17d}")
+    );
+    assert_eq!(after(pins[0].1), Some((String::new(), String::new())));
+    assert_eq!(read::text(pins[1].1, "SwapIDPart"), "A|&|1");
+    assert_ne!(after(pins[1].1), Some((String::new(), String::new())));
+}
+
+#[test]
+fn a_text_frame_escapes_its_text_and_has_the_default_margin() {
+    let mut doc = SchDoc::default();
+    doc.add_text_frame(
+        (0, 0),
+        (100 * U, 50 * U),
+        &TextFrame {
+            text: "a~b\nc|d ~1".to_string(),
+            border: false,
+            fill: None,
+            word_wrap: false,
+            alignment: 1,
+        },
+    );
+    let records = read_back(&doc);
+    let frame = of_type(&records, "28")[0].1;
+    assert_eq!(record::get(frame, "Text"), Some("a~~b~1c~2d ~~1"));
+    assert_eq!(record::get(frame, "TextMargin_Frac"), Some("5"));
+    assert!(record::get(frame, "TextMargin").is_none());
+    assert!(record::get(frame, "LineWidth").is_none());
+    assert_eq!(read::multiline_text(frame), "a~b\nc|d ~1");
+}
+
+#[test]
+fn a_long_wire_is_stored_as_altium_stores_one() {
+    let points: Vec<(Raw, Raw)> = (0..60).map(|i| (i * 10 * U, (i % 2) * 10 * U)).collect();
+    let mut doc = SchDoc::default();
+    doc.add_wire(&points).unwrap();
+    doc.add_junction((0, 0));
+    let records = read_back(&doc);
+    let wires = of_type(&records, "27");
+    assert_eq!(wires.len(), 2);
+    let (main, chunk) = (wires[0].1, wires[1].1);
+    assert_eq!(record::get_int(main, "LocationCount"), 50);
+    assert_eq!(record::get(main, "EXTRALOCATIONCOUNT"), Some("10"));
+    assert_eq!(record::get_coord(main, "EX60"), 590 * U);
+    assert_eq!(read::vertices(main), points);
+    // The continuation: points 50 to 60, the same id, skipped on load.
+    assert!(read::ignored(chunk));
+    assert_eq!(read::vertices(chunk), points[49..].to_vec());
+    assert_eq!(
+        record::get(chunk, "UniqueID"),
+        record::get(main, "UniqueID")
+    );
+    assert_eq!(record::get(main, "IndexInSheet"), Some("-1"));
+    assert_eq!(record::get(chunk, "IndexInSheet"), Some("-1"));
+    assert_eq!(keys(chunk)[..3], ["RECORD", "IndexInSheet", "IgnoreOnLoad"]);
+    // Neither takes a place in the sheet's list: the junction follows the
+    // 27 sheet parameters directly.
+    let junction = of_type(&records, "29")[0].1;
+    assert_eq!(record::get_int(junction, "IndexInSheet"), 27);
+
+    // 176 points: chunks of 50, 50 and 29, each from the last point of the one before.
+    let mut doc = SchDoc::default();
+    let points: Vec<(Raw, Raw)> = (0..176).map(|i| (i * U, 0)).collect();
+    doc.add_line(&points, 1, colour::GRAPHIC).unwrap();
+    let records = read_back(&doc);
+    let lines = of_type(&records, "6");
+    let counts: Vec<i64> = lines
+        .iter()
+        .map(|(_, r)| record::get_int(r, "LocationCount"))
+        .collect();
+    assert_eq!(counts, vec![50, 50, 50, 29]);
+    assert_eq!(read::vertices(lines[0].1), points);
+    assert_eq!(read::vertices(lines[2].1)[0], points[98]);
+}
+
+#[test]
+fn a_placed_part_follows_altiums_records() {
+    let lib = library(labelled_symbol());
+    let mut doc = SchDoc::default();
+    let mut at = placement(100, 50, 0, false);
+    at.parameters = vec![("Tolerance".to_string(), "1%".to_string())];
+    doc.place(&lib, lib.get("TWO_PIN").unwrap(), &at).unwrap();
+    let records = read_back(&doc);
+    let (component_index, component) = of_type(&records, "1")[0];
+
+    // Keys in Altium's order, without SheetPartFileName.
+    let k = keys(component);
+    let pos = |key: &str| k.iter().position(|x| *x == key).unwrap();
+    assert!(!k.contains(&"SheetPartFileName"));
+    assert!(pos("DisplayModeCount") < pos("IndexInSheet"));
+    assert_eq!(pos("IndexInSheet") + 1, pos("OwnerPartId"));
+    assert!(pos("Location.X") < pos("CurrentPartId"));
+    assert!(pos("TargetFileName") < pos("UniqueID"));
+
+    // Every pin is marked part of its component; its id parameter is navy.
+    for (i, pin) in of_type(&records, "2") {
+        assert_ne!(record::get_int(pin, "PinConglomerate") & 0x20, 0);
+        let id = &records[i + 2];
+        assert_eq!(record::get(id, "Name"), Some("PinUniqueId"));
+        assert_eq!(record::get(id, "Color"), Some("8388608"));
+    }
+
+    // Direct children: numbered from 0 with pins counted, the added
+    // parameter before the designator, the designator and Comment last.
+    let children: Vec<&Record> = records
+        .iter()
+        .skip(1)
+        .filter(|r| record::get_int(r, "OwnerIndex") == i64::try_from(component_index).unwrap())
+        .collect();
+    let last: Vec<&str> = children[children.len() - 3..]
+        .iter()
+        .map(|r| record::get(r, "Name").unwrap_or_else(|| record::record_type(r)))
+        .collect();
+    assert_eq!(last, ["Designator", "Comment", "44"]);
+    assert_eq!(
+        record::get(children[children.len() - 2], "IndexInSheet"),
+        Some("-1")
+    );
+    for (expected, r) in children[..children.len() - 3].iter().enumerate() {
+        if record::record_type(r) != "2" {
+            assert_eq!(
+                record::get_int(r, "IndexInSheet"),
+                i64::try_from(expected).unwrap(),
+                "{r:?}"
+            );
+        }
+    }
+    let tolerance = children
+        .iter()
+        .position(|r| record::get(r, "Name") == Some("Tolerance"))
+        .unwrap();
+    assert_eq!(tolerance, children.len() - 4);
+}
+
+#[test]
+fn a_mirrored_ieee_symbol_sets_its_own_mirror_flag() {
+    let mut r = record::parse("|RECORD=3|Location.X=10|Symbol=3");
+    let t = Transform {
+        origin: (0, 0),
+        quarter_turns: 0,
+        mirrored: true,
+    };
+    super::place::move_record_for_test(&mut r, &t);
+    assert!(record::get_bool(&r, "Mirror"));
+    assert!(record::get(&r, "IsMirrored").is_none());
+}
+
+#[test]
+fn the_sheet_record_follows_altiums_order_and_sizes() {
+    let mut doc = SchDoc::new(SheetSettings {
+        style: None,
+        custom_size: (118_110_236, 78_740_157),
+        ..SheetSettings::default()
+    });
+    doc.set_parameter("Title", "T");
+    let records = read_back(&doc);
+    let sheet = &records[1];
+    assert_eq!(record::get(sheet, "CustomX"), Some("1181"));
+    assert_eq!(record::get(sheet, "CustomX_Frac"), Some("10236"));
+    assert!(record::get_bool(sheet, "UseCustomSheet"));
+    let parameter = of_type(&records, "41")[0].1;
+    assert_eq!(record::get(parameter, "Color"), Some("8388608"));
+
+    let portrait = SheetSettings {
+        style: Some(SHEET_STYLES.iter().position(|s| s.0 == "OrCAD B").unwrap()),
+        portrait: true,
+        ..SheetSettings::default()
+    };
+    let records = read_back(&SchDoc::new(portrait));
+    let k = keys(&records[1]);
+    let pos = |key: &str| k.iter().position(|x| *x == key).unwrap();
+    assert_eq!(record::get(&records[1], "SheetStyle"), Some("14"));
+    assert!(pos("SystemFont") < pos("WorkspaceOrientation"));
+    assert!(pos("WorkspaceOrientation") < pos("BorderOn"));
 }

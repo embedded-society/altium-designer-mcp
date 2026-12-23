@@ -288,8 +288,7 @@ fn sheet_settings(arguments: &Value) -> Result<(SheetSettings, Vec<(String, Stri
             sheet.style = None;
             let width = number(spec, "width", "a custom sheet")?;
             let height = number(spec, "height", "a custom sheet")?;
-            #[allow(clippy::cast_possible_truncation)]
-            let size = (width.round() as i64, height.round() as i64);
+            let size = (to_raw(width), to_raw(height));
             if size.0 <= 0 || size.1 <= 0 {
                 return Err("a custom sheet needs a positive width and height".to_string());
             }
@@ -677,7 +676,6 @@ fn build(server: &McpServer, arguments: &Value) -> Result<Built, Fail> {
 fn placement_warnings(doc: &SchDoc, input: &Input) -> Vec<String> {
     let grid = doc.sheet.snap_grid * RAW_PER_UNIT;
     let (w, h) = doc.sheet.area();
-    let (w, h) = (w * RAW_PER_UNIT, h * RAW_PER_UNIT);
     let mut points: Vec<(String, (Raw, Raw))> = Vec::new();
     for (reference, _, tip) in &input.pins {
         points.push((format!("Pin {reference} tip"), *tip));

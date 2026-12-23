@@ -6,12 +6,12 @@
 //! - A wire is one conductor through all its vertices.
 //! - A pin connects at its electrical end (tip); a power port, net label or
 //!   junction at its location; a port at either end.
-//! - Any of these connects to a wire at one of the wire's vertices. A net
-//!   label also connects anywhere along a wire, and a junction joins every
-//!   wire passing through it.
-//! - A wire's end on another wire's segment connects (Altium places a
-//!   junction there itself). Wires that merely cross do not, without a
-//!   junction.
+//! - Any of these connects to a wire at one of the wire's vertices or
+//!   anywhere along one of its segments, and a junction joins every wire
+//!   passing through it. Where a pin, power port, port or wire end meets
+//!   the inside of a segment, Altium places a junction itself and its
+//!   compile warns of it; so does this. Wires that merely cross do not
+//!   connect, without a junction.
 //! - Points that coincide connect: two pin tips, a pin tip and a power port.
 //! - Power ports join by net name across the sheet, net labels and ports by
 //!   their text on the sheet.
@@ -58,7 +58,7 @@ pub struct Input {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Net {
     /// The net's name: a net label's, else a power port's, else Altium's
-    /// generated form (`NetU1_3`, from the first pin).
+    /// generated form (`NetU1_3`, from the lowest pin).
     pub name: String,
     /// Every name given to the net by power ports and net labels, sorted;
     /// more than one is a conflict.
@@ -103,6 +103,30 @@ fn on_wire(p: Point, w: &[Point]) -> (bool, bool) {
     let vertex = w.contains(&p);
     let along = vertex || w.windows(2).any(|s| on_segment(p, s[0], s[1]));
     (vertex, along)
+}
+
+/// A sort key that orders the numbers inside a name by value, so that
+/// `R1.2` comes before `R1.10` and `R2` before `R10`.
+fn natural_key(name: &str) -> Vec<(u8, u128, String)> {
+    let mut key = Vec::new();
+    let mut chars = name.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        let digit = c.is_ascii_digit();
+        let mut run = String::new();
+        while let Some(&c) = chars.peek() {
+            if c.is_ascii_digit() != digit {
+                break;
+            }
+            run.push(c);
+            chars.next();
+        }
+        if digit {
+            key.push((0, run.parse().unwrap_or(u128::MAX), run));
+        } else {
+            key.push((1, 0, run));
+        }
+    }
+    key
 }
 
 struct Sets(Vec<usize>);
@@ -208,19 +232,24 @@ pub fn compute(input: &Input) -> Netlist {
     for (n, (kind, i, p)) in points.iter().enumerate() {
         for (w, wire) in input.wires.iter().enumerate() {
             let (vertex, along) = on_wire(*p, wire);
-            let connects = vertex || (along && matches!(kind, Kind::Label | Kind::Junction));
-            if connects {
-                sets.join(w, wires + n);
-                touched[n] = true;
-            } else if along {
+            if !along {
+                continue;
+            }
+            sets.join(w, wires + n);
+            touched[n] = true;
+            let inside = !vertex
+                && matches!(kind, Kind::Pin | Kind::Power | Kind::Port)
+                && !input.junctions.contains(p);
+            if inside {
                 let what = match kind {
                     Kind::Pin => format!("Pin {}", input.pins[*i].0),
                     Kind::Power => format!("Power port {}", input.power_ports[*i].0),
                     _ => format!("Port {}", input.ports[*i].0),
                 };
                 warnings.push(format!(
-                    "{what} at {} lies inside a segment of wire {} and is not counted as \
-                     connected: end the wire or put a vertex there",
+                    "{what} at {} lies inside a segment of wire {}: Altium joins them with a \
+                     junction of its own and its compile warns of it; end the wire there or \
+                     add the junction",
                     fmt(*p),
                     w + 1
                 ));
@@ -351,7 +380,7 @@ pub fn compute(input: &Input) -> Netlist {
             let pin = &g.pins[0];
             let index = input.pins.iter().position(|p| &p.0 == pin);
             let on_wire =
-                index.is_some_and(|i| input.wires.iter().any(|w| on_wire(input.pins[i].2, w).0));
+                index.is_some_and(|i| input.wires.iter().any(|w| on_wire(input.pins[i].2, w).1));
             let marked = index.is_some_and(|i| input.no_erc.contains(&input.pins[i].2));
             if !on_wire {
                 if !marked {
@@ -360,7 +389,7 @@ pub fn compute(input: &Input) -> Netlist {
                 continue;
             }
         }
-        g.pins.sort();
+        g.pins.sort_by_cached_key(|pin| natural_key(pin));
         g.ports.sort();
         g.ports.dedup();
         let name = name.unwrap_or_else(|| {
@@ -444,7 +473,7 @@ mod tests {
     }
 
     #[test]
-    fn a_label_connects_anywhere_along_a_wire_a_pin_does_not() {
+    fn anything_inside_a_segment_connects_a_pin_with_a_warning() {
         let input = Input {
             pins: vec![pin("U1.1", p(0, 0)), pin("U2.1", p(5, 0))],
             wires: vec![vec![p(0, 0), p(10, 0)]],
@@ -452,7 +481,8 @@ mod tests {
             ..Input::default()
         };
         let n = compute(&input);
-        assert_eq!(net(&n, "EN").pins, vec!["U1.1"]);
+        // Altium joins U2.1 too, with a junction of its own (SCHDOC-FORMAT §8.2).
+        assert_eq!(net(&n, "EN").pins, vec!["U1.1", "U2.1"]);
         assert!(
             n.warnings.iter().any(|w| w.contains("U2.1")),
             "{:?}",
@@ -586,5 +616,31 @@ mod tests {
         assert!(warned(&input));
         input.no_erc.push(p(0, 0));
         assert!(!warned(&input));
+    }
+
+    #[test]
+    fn an_unnamed_net_takes_its_lowest_pin_by_number() {
+        let input = Input {
+            pins: vec![pin("R1.10", p(0, 0)), pin("R1.2", p(10, 0))],
+            wires: vec![vec![p(0, 0), p(10, 0)]],
+            ..Input::default()
+        };
+        let n = compute(&input);
+        assert_eq!(n.nets[0].name, "NetR1_2");
+        assert_eq!(n.nets[0].pins, vec!["R1.2", "R1.10"]);
+    }
+
+    #[test]
+    fn a_power_port_inside_a_segment_connects() {
+        let input = Input {
+            pins: vec![pin("U1.1", p(0, 0))],
+            wires: vec![vec![p(0, 0), p(10, 0)]],
+            power_ports: vec![("GND".into(), p(5, 0))],
+            junctions: vec![],
+            ..Input::default()
+        };
+        let n = compute(&input);
+        assert_eq!(net(&n, "GND").pins, vec!["U1.1"]);
+        assert!(n.warnings.iter().any(|w| w.contains("Power port GND")));
     }
 }
