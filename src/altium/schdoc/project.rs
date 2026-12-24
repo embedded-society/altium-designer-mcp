@@ -230,6 +230,8 @@ struct Group {
     /// Names that could name it: (rank, minus depth, order, name).
     candidates: Vec<(u8, isize, usize, String)>,
     names: Vec<String>,
+    /// Pins that were the only pin of their net on their sheet.
+    lone: Vec<String>,
 }
 
 struct Sets(Vec<usize>);
@@ -482,12 +484,17 @@ pub fn compile(sheets: &[Sheet], options: Options) -> ProjectNetlist {
             let root = sets.find(base[i] + n);
             let g = groups.entry(root).or_default();
             g.sheets.insert(instance.path.clone());
+            let lone_pins = &sheets[instance.sheet].nets.lone_pins;
             for pin in &net.pins {
+                let lone = lone_pins.contains(pin);
                 let pin = if repeated {
                     format!("{}/{pin}", instance.path)
                 } else {
                     pin.clone()
                 };
+                if lone {
+                    g.lone.push(pin.clone());
+                }
                 if let Some(other) = pin_owner.insert(pin.clone(), instance.path.clone()) {
                     if other != instance.path {
                         warnings.push(format!(
@@ -551,6 +558,13 @@ pub fn compile(sheets: &[Sheet], options: Options) -> ProjectNetlist {
                 "One net has several names: {} (Altium will report it)",
                 g.names.join(", ")
             ));
+        }
+        if let [pin] = g.pins.as_slice() {
+            if g.lone.contains(pin) {
+                warnings.push(format!(
+                    "Net {name} has only one pin ({pin}); Altium's compile reports it"
+                ));
+            }
         }
         nets.push(ProjectNet {
             name,

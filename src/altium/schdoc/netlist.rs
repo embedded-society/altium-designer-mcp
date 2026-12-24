@@ -117,6 +117,8 @@ pub struct Netlist {
     pub bused_entries: Vec<(String, String)>,
     /// Ports that sit on a bus, sorted.
     pub bused_ports: Vec<String>,
+    /// Pins warned about as the only pin of their net (no No-ERC marker).
+    pub lone_pins: Vec<String>,
 }
 
 /// The upper-case form a net name is compared in.
@@ -473,6 +475,7 @@ pub fn compute(input: &Input) -> Netlist {
 
     let mut nets = Vec::new();
     let mut unconnected_pins = Vec::new();
+    let mut lone_pins = Vec::new();
     for (_, mut g) in groups {
         let named = !(g.power.is_empty()
             && g.labels.is_empty()
@@ -531,9 +534,10 @@ pub fn compute(input: &Input) -> Netlist {
             let first = g.pins.first().cloned().unwrap_or_default();
             format!("Net{}", first.replacen('.', "_", 1))
         });
-        // A net that leaves the sheet may have its other pins elsewhere.
-        let leaves = !(g.ports.is_empty() && g.off_sheet.is_empty() && g.entries.is_empty());
-        if let ([pin], false) = (g.pins.as_slice(), leaves) {
+        // Altium's compile of the sheet alone reports a one-pin net even when
+        // a port or connector leads off the sheet; `lone_pins` lets a project
+        // compile decide again over all its sheets.
+        if let [pin] = g.pins.as_slice() {
             let marked = input
                 .pins
                 .iter()
@@ -543,6 +547,7 @@ pub fn compute(input: &Input) -> Netlist {
                 warnings.push(format!(
                     "Net {name} has only one pin ({pin}); Altium's compile reports it"
                 ));
+                lone_pins.push(pin.clone());
             }
         }
         nets.push(Net {
@@ -566,6 +571,7 @@ pub fn compute(input: &Input) -> Netlist {
         bus_labels,
         bused_entries,
         bused_ports,
+        lone_pins,
     }
 }
 
@@ -810,8 +816,9 @@ mod tests {
         let reset = net(&n, "NetU2_1");
         assert_eq!(reset.pins, vec!["U2.1"]);
         assert_eq!(reset.sheet_entries, vec!["U_A.RESET"]);
-        // A net that leaves the sheet is not a one-pin net.
-        assert!(!n.warnings.iter().any(|w| w.contains("only one pin (U2.1)")));
+        // On the sheet alone it is still a one-pin net, as Altium reports.
+        assert!(n.warnings.iter().any(|w| w.contains("only one pin (U2.1)")));
+        assert_eq!(n.lone_pins, vec!["U1.1", "U2.1"]);
         assert_eq!(n.unconnected_pins, vec!["U3.1"]);
         assert!(n
             .nets

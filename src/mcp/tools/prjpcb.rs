@@ -181,7 +181,12 @@ impl McpServer {
             };
             let (described, input) = describe(&records, false);
             let nets = netlist::compute(&input);
-            for w in &nets.warnings {
+            // One-pin nets are judged again over the whole project.
+            for w in nets
+                .warnings
+                .iter()
+                .filter(|w| !w.contains(" has only one pin ("))
+            {
                 warnings.push(format!("{document}: {w}"));
             }
             for pin in &nets.unconnected_pins {

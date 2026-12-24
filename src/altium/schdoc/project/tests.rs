@@ -243,3 +243,29 @@ fn power_priority_and_designators_used_twice() {
     assert_eq!(n.nets[0].names, ["LBL", "VCC"]);
     assert!(n.warnings.iter().any(|w| w.contains("used twice")));
 }
+
+#[test]
+fn one_pin_nets_are_judged_over_the_project() {
+    // Each sheet alone has two one-pin nets; across the project SDA has two pins.
+    let x = Input {
+        pins: vec![pin("U1.1", p(0, 0)), pin("U1.2", p(0, 100))],
+        ports: vec![("SDA".into(), [p(-50, 0), p(0, 0)])],
+        net_labels: vec![("LOCAL".into(), p(0, 100))],
+        ..Input::default()
+    };
+    let y = Input {
+        pins: vec![pin("U2.1", p(0, 0))],
+        ports: vec![("sda".into(), [p(-50, 0), p(0, 0)])],
+        ..Input::default()
+    };
+    let sx = sheet("X.SchDoc", &x, &[]);
+    assert_eq!(sx.nets.lone_pins, ["U1.1", "U1.2"]);
+    let n = compile(&[sx, sheet("Y.SchDoc", &y, &[])], Options::default());
+    let one_pin: Vec<&String> = n
+        .warnings
+        .iter()
+        .filter(|w| w.contains("only one pin"))
+        .collect();
+    assert_eq!(one_pin.len(), 1, "{:?}", n.warnings);
+    assert!(one_pin[0].contains("LOCAL") && one_pin[0].contains("U1.2"));
+}
