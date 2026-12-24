@@ -15,6 +15,7 @@ mod maintenance;
 #[cfg(test)]
 mod mutation_fidelity;
 mod parsing;
+mod prjpcb;
 /// The primitive kinds `update_primitive` addresses, shared by its handler,
 /// its schema and the guard test.
 pub(super) use maintenance::UPDATE_PRIMITIVE_KINDS;
@@ -25,6 +26,7 @@ mod query_update;
 mod read_write;
 mod render;
 mod schdoc;
+mod schdoc_edit;
 mod schdoc_read;
 mod schlib_manage;
 mod step;

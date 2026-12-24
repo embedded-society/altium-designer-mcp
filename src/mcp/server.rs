@@ -680,6 +680,8 @@ impl McpServer {
                 | "write_schlib"
                 | "write_libpkg"
                 | "write_schdoc"
+                | "edit_schdoc"
+                | "write_prjpcb"
                 | "delete_component"
                 | "import_library"
                 | "batch_update"
@@ -1293,6 +1295,9 @@ impl McpServer {
                 "write_libpkg" => self.call_write_libpkg(&params.arguments),
                 "write_schdoc" => self.call_write_schdoc(&params.arguments),
                 "read_schdoc" => self.call_read_schdoc(&params.arguments),
+                "edit_schdoc" => self.call_edit_schdoc(&params.arguments),
+                "write_prjpcb" => self.call_write_prjpcb(&params.arguments),
+                "read_prjpcb" => self.call_read_prjpcb(&params.arguments),
                 "list_components" => self.call_list_components(&params.arguments),
                 "extract_style" => self.call_extract_style(&params.arguments),
                 "get_layer_pairs" => self.call_get_layer_pairs(&params.arguments),
@@ -1406,6 +1411,8 @@ mod tests {
             "write_schlib",
             "write_libpkg",
             "write_schdoc",
+            "edit_schdoc",
+            "write_prjpcb",
             "delete_component",
             "import_library",
             "batch_update",
@@ -1423,6 +1430,7 @@ mod tests {
             "read_pcblib",
             "read_schlib",
             "read_schdoc",
+            "read_prjpcb",
             "list_components",
             "get_component",
             "diff_libraries",
@@ -3418,6 +3426,9 @@ mod tests {
             "write_libpkg",
             "write_schdoc",
             "read_schdoc",
+            "edit_schdoc",
+            "write_prjpcb",
+            "read_prjpcb",
             "list_components",
             "extract_style",
             "get_layer_pairs",

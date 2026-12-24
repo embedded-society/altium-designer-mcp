@@ -147,6 +147,9 @@ pub struct Group {
     /// `(record, owner)`: `owner` is `None` for the component record, which
     /// sits on the sheet, and the position of the owning record otherwise.
     pub records: Vec<(Record, Option<usize>)>,
+    /// Whether the group belongs in the `Additional` stream (harness
+    /// objects, `SCHDOC-FORMAT` §2.4) rather than in `FileHeader`.
+    pub additional: bool,
 }
 
 const fn pin_direction(orientation: PinOrientation) -> u8 {

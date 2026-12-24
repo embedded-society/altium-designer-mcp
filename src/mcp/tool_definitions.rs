@@ -4,7 +4,7 @@
 //! static tool schema (names, descriptions, JSON input schemas); it carries no
 //! behaviour, so it lives apart from the request handlers.
 
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::altium::schdoc::POWER_STYLES;
 use crate::mcp::server::{McpServer, ToolAnnotations, ToolDefinition};
@@ -44,6 +44,9 @@ fn tool_title(name: &str) -> &'static str {
         "write_libpkg" => "Write a LibPkg project",
         "write_schdoc" => "Write a schematic sheet",
         "read_schdoc" => "Read a schematic sheet",
+        "edit_schdoc" => "Edit a schematic sheet",
+        "write_prjpcb" => "Write a PCB project",
+        "read_prjpcb" => "Read a PCB project and its nets",
         "export_library" => "Export a library",
         "import_library" => "Import a library",
         "validate_library" => "Validate a library",
@@ -1455,6 +1458,9 @@ impl McpServer {
             },
             Self::write_schdoc_definition(),
             Self::read_schdoc_definition(),
+            Self::edit_schdoc_definition(),
+            Self::write_prjpcb_definition(),
+            Self::read_prjpcb_definition(),
         ]
     }
 
@@ -1474,13 +1480,17 @@ impl McpServer {
                  components (library name, designator, comment, placement, parameters, \
                  footprint and, unless include_pins is false, each pin's body_end and tip on \
                  the sheet), wires, net labels, power ports, ports, junctions, No-ERC markers, \
-                 texts, lines, rectangles and text frames. Objects of other kinds (sheet \
-                 symbols, buses, harnesses, images, …) are counted under other_objects. It \
-                 also returns the nets the geometry makes, unconnected pins and the same \
-                 warnings write_schdoc gives, using Altium's default project options: net \
-                 labels name nets before power ports, ports do not name nets, and nets are \
-                 worked out within this sheet only. To write a sheet back, give each component its \
-                 library_path (reported only when the sheet records one)."
+                 texts, lines, rectangles, text frames, sheet symbols with their entries, \
+                 off-sheet connectors, buses, bus entries, harness connectors and signal \
+                 harnesses. Each object carries its index (additional_index for harness \
+                 objects), which edit_schdoc takes. Objects of other kinds (images, notes, \
+                 …) are counted under other_objects. It also returns the nets the geometry \
+                 makes, bus labels, unconnected pins and the same warnings write_schdoc gives, \
+                 using Altium's default project options: net labels name nets before \
+                 off-sheet connectors, power ports and sheet entries, ports do not name nets, \
+                 and nets are worked out within this sheet only (read_prjpcb joins the sheets \
+                 of a project). To write a sheet back, give each component its library_path \
+                 (reported only when the sheet records one)."
                     .to_string(),
             ),
             input_schema: json!({
@@ -1497,16 +1507,36 @@ impl McpServer {
     /// The `write_schdoc` schema (issue #648).
     #[allow(clippy::too_many_lines)]
     fn write_schdoc_definition() -> ToolDefinition {
-        let point = |what: &str| {
-            json!({
-                "type": "object",
-                "properties": {
-                    "x": { "type": "number", "description": format!("{what} X, schematic units (10 = 100 mil)") },
-                    "y": { "type": "number", "description": format!("{what} Y, schematic units (10 = 100 mil)") }
-                },
-                "required": ["x", "y"]
-            })
-        };
+        let mut input_schema = json!({
+            "type": "object",
+            "properties": {
+                "filepath": { "type": "string", "description": "Path of the .SchDoc to write" },
+                "overwrite": { "type": "boolean", "description": "Replace an existing file (a timestamped .bak is kept). Default false: an existing file is refused." },
+                "dry_run": { "type": "boolean", "description": "Place everything and report pins, nets and warnings without writing the file" },
+                "sheet": {
+                    "type": "object",
+                    "description": "Sheet settings. Default: A4 landscape, 10-unit grids, border and title block on.",
+                    "properties": {
+                        "size": { "type": "string", "description": "A4, A3, A2, A1, A0, A, B, C, D, E, Letter, Legal, Tabloid, OrCAD A, OrCAD B, OrCAD C, OrCAD D, OrCAD E, or custom (then width and height, in schematic units; fractions allowed)" },
+                        "width": { "type": "number", "description": "Custom sheet width, schematic units" },
+                        "height": { "type": "number", "description": "Custom sheet height, schematic units" },
+                        "orientation": { "type": "string", "description": "landscape (default) or portrait, for standard sizes" },
+                        "snap_grid": { "type": "number", "description": "Snap grid, schematic units (default 10)" },
+                        "visible_grid": { "type": "number", "description": "Visible grid, schematic units (default 10)" },
+                        "border": { "type": "boolean", "description": "Show the border (default true)" },
+                        "title_block": { "type": "boolean", "description": "Show the title block (default true)" },
+                        "parameters": { "type": "object", "description": "Sheet parameters, name: text (Title, Revision, DrawnBy, DocumentNumber, or any other)" }
+                    }
+                }
+            },
+            "required": ["filepath"]
+        });
+        if let (Some(properties), Value::Object(objects)) = (
+            input_schema["properties"].as_object_mut(),
+            Self::schdoc_object_schemas(),
+        ) {
+            properties.extend(objects);
+        }
         ToolDefinition {
             name: "write_schdoc".to_string(),
             title: None,
@@ -1530,7 +1560,9 @@ impl McpServer {
             })),
             description: Some(
                 "Write a schematic sheet (.SchDoc): place symbols from .SchLib files and draw \
-                 wires, net labels, power ports, ports, junctions, No-ERC markers and text. The \
+                 wires, net labels, power ports, ports, junctions, No-ERC markers and text, \
+                 sheet symbols with entries, off-sheet connectors, buses and bus entries, \
+                 harness connectors and signal harnesses. The \
                  agent gives every coordinate, in schematic units (10 = 100 mil, y up, origin at \
                  the sheet's bottom left). A symbol is placed with its origin at x, y, turned \
                  anticlockwise by rotation, then mirrored left to right. Altium connects objects \
@@ -1540,180 +1572,441 @@ impl McpServer {
                  body_end and tip on the sheet, the nets the geometry makes, unconnected pins \
                  and warnings (dangling wire ends, floating labels, off-grid points, names in \
                  conflict). Use dry_run to get pin tips before drawing wires. This creates a new \
-                 sheet; it does not edit an existing one (overwrite replaces it whole, keeping \
-                 a .bak). Compile and run ERC in Altium Designer afterwards."
+                 sheet (overwrite replaces it whole, keeping a .bak); edit_schdoc changes an \
+                 existing one, and write_prjpcb groups sheets into a project. Compile and run \
+                 ERC in Altium Designer afterwards."
+                    .to_string(),
+            ),
+            input_schema,
+        }
+    }
+
+    /// The `write_prjpcb` schema (issue #648, phase 3).
+    fn write_prjpcb_definition() -> ToolDefinition {
+        ToolDefinition {
+            name: "write_prjpcb".to_string(),
+            title: None,
+            annotations: None,
+            example: Some(json!({
+                "name": "write_prjpcb",
+                "arguments": {
+                    "filepath": "./Board.PrjPcb",
+                    "documents": ["./Top.SchDoc", "./Power.SchDoc"]
+                }
+            })),
+            description: Some(
+                "Write a PCB project (.PrjPcb) listing its documents (schematic sheets, and \
+                 any others such as a .PcbDoc), each stored relative to the project file. \
+                 options sets the net-naming project options (default: Altium's defaults); \
+                 Altium fills in every other setting when it opens the project. A sheet with \
+                 sheet symbols makes a hierarchical design: list every child sheet too. Check \
+                 the result with read_prjpcb."
                     .to_string(),
             ),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "filepath": { "type": "string", "description": "Path of the .SchDoc to write" },
-                    "overwrite": { "type": "boolean", "description": "Replace an existing file (a timestamped .bak is kept). Default false: an existing file is refused." },
-                    "dry_run": { "type": "boolean", "description": "Place everything and report pins, nets and warnings without writing the file" },
-                    "sheet": {
+                    "filepath": { "type": "string", "description": "Path of the .PrjPcb to write" },
+                    "documents": { "type": "array", "description": "The project's documents, in order", "items": { "type": "string" } },
+                    "overwrite": { "type": "boolean", "description": "Replace an existing file (a timestamped .bak is kept). Default false." },
+                    "options": {
                         "type": "object",
-                        "description": "Sheet settings. Default: A4 landscape, 10-unit grids, border and title block on.",
+                        "description": "Net-naming options (omitted: Altium's default)",
                         "properties": {
-                            "size": { "type": "string", "description": "A4, A3, A2, A1, A0, A, B, C, D, E, Letter, Legal, Tabloid, OrCAD A, OrCAD B, OrCAD C, OrCAD D, OrCAD E, or custom (then width and height, in schematic units; fractions allowed)" },
-                            "width": { "type": "number", "description": "Custom sheet width, schematic units" },
-                            "height": { "type": "number", "description": "Custom sheet height, schematic units" },
-                            "orientation": { "type": "string", "description": "landscape (default) or portrait, for standard sizes" },
-                            "snap_grid": { "type": "number", "description": "Snap grid, schematic units (default 10)" },
-                            "visible_grid": { "type": "number", "description": "Visible grid, schematic units (default 10)" },
-                            "border": { "type": "boolean", "description": "Show the border (default true)" },
-                            "title_block": { "type": "boolean", "description": "Show the title block (default true)" },
-                            "parameters": { "type": "object", "description": "Sheet parameters, name: text (Title, Revision, DrawnBy, DocumentNumber, or any other)" }
-                        }
-                    },
-                    "components": {
-                        "type": "array",
-                        "description": "Symbols to place. Each placed unit of a multi-unit part is its own item with the same designator.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "library_path": { "type": "string", "description": "The .SchLib holding the symbol" },
-                                "name": { "type": "string", "description": "The symbol's name in that library" },
-                                "designator": { "type": "string", "description": "Designator, e.g. U1 (default: the library's, e.g. U?)" },
-                                "comment": { "type": "string", "description": "Text of the Comment parameter (default: the library's)" },
-                                "x": { "type": "number", "description": "Sheet X of the symbol's origin, schematic units" },
-                                "y": { "type": "number", "description": "Sheet Y of the symbol's origin, schematic units" },
-                                "rotation": { "type": "number", "description": "0, 90, 180 or 270 degrees anticlockwise" },
-                                "mirrored": { "type": "boolean", "description": "Mirror left to right, after rotating" },
-                                "part": { "type": "integer", "minimum": 1, "description": "The unit to place, for multi-unit symbols (default 1)" },
-                                "display_mode": { "type": "integer", "minimum": 0, "description": "Alternate view (default 0, the normal one)" },
-                                "parameters": { "type": "object", "description": "Parameters to set, name: text. One the symbol lacks is added hidden." },
-                                "text_positions": { "type": "object", "description": "Where to put texts, name: [x, y] (schematic units), e.g. {\"Designator\": [310, 420], \"Comment\": [310, 410]}. A text given here is shown and fixed there; the others are placed beside the body." }
-                            },
-                            "required": ["library_path", "name", "x", "y"]
-                        }
-                    },
-                    "wires": {
-                        "type": "array",
-                        "description": "Wires. A wire connects at its vertices; points must be distinct in sequence.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "points": { "type": "array", "description": "Vertices [[x, y], ...], at least two, schematic units", "items": { "type": "array", "items": { "type": "number" } } }
-                            },
-                            "required": ["points"]
-                        }
-                    },
-                    "net_labels": {
-                        "type": "array",
-                        "description": "Net labels; the label connects at x, y (on a wire or a pin tip).",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "text": { "type": "string", "description": "Net name; a backslash after a character puts a bar over it" },
-                                "x": { "type": "number", "description": "Connection point X, schematic units" },
-                                "y": { "type": "number", "description": "Connection point Y, schematic units" },
-                                "rotation": { "type": "number", "description": "0, 90, 180 or 270" }
-                            },
-                            "required": ["text", "x", "y"]
-                        }
-                    },
-                    "power_ports": {
-                        "type": "array",
-                        "description": "Power ports; ports of the same net name are one net.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "net": { "type": "string", "description": "Net name, e.g. VCC or GND" },
-                                "x": { "type": "number", "description": "Connection point X, schematic units" },
-                                "y": { "type": "number", "description": "Connection point Y, schematic units" },
-                                "style": { "type": "string", "description": format!("One of {POWER_STYLES:?} (default bar)") },
-                                "direction": { "type": "string", "description": "Where the symbol points from the connection: up, down, left, right (default down for grounds, up otherwise)" },
-                                "show_net_name": { "type": "boolean", "description": "Show the net name (default true)" }
-                            },
-                            "required": ["net", "x", "y"]
-                        }
-                    },
-                    "ports": {
-                        "type": "array",
-                        "description": "Ports; a port connects at either end: (x, y) and (x + width, y), or (x, y + width) when vertical. Ports join same-named ports but do not name nets (Altium's default).",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "name": { "type": "string", "description": "Port name" },
-                                "x": { "type": "number", "description": "Left end X, schematic units" },
-                                "y": { "type": "number", "description": "Y, schematic units" },
-                                "width": { "type": "number", "description": "Length, schematic units (default 50)" },
-                                "io_type": { "type": "string", "description": "unspecified, output, input or bidirectional" },
-                                "orientation": { "type": "string", "description": "horizontal (default: from x, y to the right) or vertical (from x, y upwards)" },
-                                "arrows": { "type": "string", "description": "For io_type unspecified only (a typed port's arrows follow its I/O type, as Altium draws them). Horizontal: none, left, right or left_right (default). Vertical: none, top, bottom or top_bottom (default)." }
-                            },
-                            "required": ["name", "x", "y"]
-                        }
-                    },
-                    "junctions": { "type": "array", "description": "Junction dots: join the wires that pass through the point", "items": point("Junction") },
-                    "no_erc": { "type": "array", "description": "No-ERC markers, e.g. on a pin tip left unconnected on purpose", "items": point("Marker") },
-                    "lines": {
-                        "type": "array",
-                        "description": "Graphic lines (no electrical meaning)",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "points": { "type": "array", "description": "Vertices [[x, y], ...], at least two, schematic units", "items": { "type": "array", "items": { "type": "number" } } },
-                                "line_width": { "type": "integer", "minimum": 0, "maximum": 3, "description": "0 smallest, 1 small (default), 2 medium, 3 large" },
-                                "color": { "type": "integer", "minimum": 0, "maximum": 16_777_215, "description": "BGR colour (default blue, 16711680)" }
-                            },
-                            "required": ["points"]
-                        }
-                    },
-                    "rectangles": {
-                        "type": "array",
-                        "description": "Graphic rectangles (no electrical meaning)",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "x1": { "type": "number", "description": "One corner X, schematic units" },
-                                "y1": { "type": "number", "description": "One corner Y" },
-                                "x2": { "type": "number", "description": "The opposite corner X" },
-                                "y2": { "type": "number", "description": "The opposite corner Y" },
-                                "line_width": { "type": "integer", "minimum": 0, "maximum": 3, "description": "0 smallest, 1 small (default), 2 medium, 3 large" },
-                                "color": { "type": "integer", "minimum": 0, "maximum": 16_777_215, "description": "BGR border colour (default blue, 16711680)" },
-                                "fill_color": { "type": "integer", "minimum": 0, "maximum": 16_777_215, "description": "BGR fill colour; omit for no fill" }
-                            },
-                            "required": ["x1", "y1", "x2", "y2"]
-                        }
-                    },
-                    "text_frames": {
-                        "type": "array",
-                        "description": "Text frames: notes in a box, several lines",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "x1": { "type": "number", "description": "One corner X, schematic units" },
-                                "y1": { "type": "number", "description": "One corner Y" },
-                                "x2": { "type": "number", "description": "The opposite corner X" },
-                                "y2": { "type": "number", "description": "The opposite corner Y" },
-                                "text": { "type": "string", "description": "Text; \\n starts a new line" },
-                                "border": { "type": "boolean", "description": "Draw the border (default true)" },
-                                "fill_color": { "type": "integer", "minimum": 0, "maximum": 16_777_215, "description": "BGR fill colour; omit for a transparent frame" },
-                                "word_wrap": { "type": "boolean", "description": "Wrap at the right edge (default true)" },
-                                "alignment": { "type": "string", "description": "left (default), center or right" }
-                            },
-                            "required": ["x1", "y1", "x2", "y2", "text"]
-                        }
-                    },
-                    "texts": {
-                        "type": "array",
-                        "description": "Free text, no electrical meaning",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "text": { "type": "string", "description": "Text" },
-                                "x": { "type": "number", "description": "X, schematic units" },
-                                "y": { "type": "number", "description": "Y, schematic units" },
-                                "rotation": { "type": "number", "description": "0, 90, 180 or 270" }
-                            },
-                            "required": ["text", "x", "y"]
+                            "allow_port_net_names": { "type": "boolean", "description": "A port alone names its net (default false)" },
+                            "allow_sheet_entry_net_names": { "type": "boolean", "description": "A sheet entry names a net that has no pins (default true); Altium names a net with pins after its lowest pin either way" },
+                            "power_port_names_take_priority": { "type": "boolean", "description": "Power ports name nets before net labels (default false)" }
                         }
                     }
+                },
+                "required": ["filepath", "documents"]
+            }),
+        }
+    }
+
+    /// The `read_prjpcb` schema (issue #648, phase 3).
+    fn read_prjpcb_definition() -> ToolDefinition {
+        ToolDefinition {
+            name: "read_prjpcb".to_string(),
+            title: None,
+            annotations: None,
+            example: Some(json!({
+                "name": "read_prjpcb",
+                "arguments": { "filepath": "./Board.PrjPcb" }
+            })),
+            description: Some(
+                "Read a PCB project (.PrjPcb): its documents, net-naming options and sheet \
+                 hierarchy, and the nets of all its schematic sheets joined, as Altium's \
+                 default (Automatic) net-identifier scope joins them. Without sheet symbols the \
+                 project is flat: ports, off-sheet connectors and power ports join same-named \
+                 nets across sheets, net labels stay on their sheet. With sheet symbols it is \
+                 hierarchical: each sheet entry joins the same-named port of its child sheet \
+                 (a sheet used by two symbols is two instances, its pins given with the \
+                 instance path), bus-range entries join their member nets, and power ports \
+                 stay global. Warnings list entries without a port, ports without an entry, \
+                 missing sheets, designators used twice and each sheet's own findings. This \
+                 is a check before Altium compiles the project, not a replacement for its \
+                 compile and ERC."
+                    .to_string(),
+            ),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "filepath": { "type": "string", "description": "Path of the .PrjPcb to read" }
                 },
                 "required": ["filepath"]
             }),
         }
+    }
+
+    /// The `edit_schdoc` schema (issue #648, phase 2).
+    #[allow(clippy::too_many_lines)]
+    fn edit_schdoc_definition() -> ToolDefinition {
+        let selector = |extra: Value| {
+            let mut properties = json!({
+                "index": { "type": "integer", "minimum": 1, "description": "The object's index, as read_schdoc reports it" },
+                "additional_index": { "type": "integer", "minimum": 0, "description": "A harness object's additional_index, as read_schdoc reports it" },
+                "designator": { "type": "string", "description": "A component, by designator (every placed part, unless part is given)" },
+                "part": { "type": "integer", "minimum": 1, "description": "With designator: only this part" }
+            });
+            if let (Some(p), Value::Object(extra)) = (properties.as_object_mut(), extra) {
+                p.extend(extra);
+            }
+            json!({ "type": "object", "properties": properties })
+        };
+        ToolDefinition {
+            name: "edit_schdoc".to_string(),
+            title: None,
+            annotations: None,
+            example: Some(json!({
+                "name": "edit_schdoc",
+                "arguments": {
+                    "filepath": "./Power.SchDoc",
+                    "set": [ { "designator": "R1", "comment": "4k7", "parameters": { "Tolerance": "1%" } } ],
+                    "move": [ { "index": 52, "dx": 10, "dy": 0 } ],
+                    "delete": [ { "index": 61 } ],
+                    "add": { "net_labels": [ { "text": "EN", "x": 320, "y": 430 } ] }
+                }
+            })),
+            description: Some(
+                "Edit an existing schematic sheet (.SchDoc), one Altium saved or one this \
+                 server wrote. Every record the edit does not touch is written back byte for \
+                 byte, unknown keys included. Select objects by the index (or additional_index, \
+                 for harness objects) that read_schdoc reports, or components by designator; \
+                 every selector refers to the file as read. Changes apply in the order set \
+                 (texts, designators, comments, parameters, a sheet symbol's file name), move \
+                 (objects with all their parts, by dx, dy schematic units), delete (objects \
+                 with their children), then add (the same object lists write_schdoc takes). \
+                 The response gives the nets after the edit, net_changes (pins whose net \
+                 changed, nets added or removed), added components' pins, unconnected pins and \
+                 warnings. Pass output_path to write a copy instead of replacing the file (a \
+                 replaced file keeps a .bak). Moving a component does not drag the wires on its \
+                 pins: move or redraw them too, and check net_changes. Compile and run ERC in \
+                 Altium Designer afterwards."
+                    .to_string(),
+            ),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "filepath": { "type": "string", "description": "Path of the .SchDoc to edit" },
+                    "output_path": { "type": "string", "description": "Write the result here instead (a .SchDoc); default: replace filepath" },
+                    "dry_run": { "type": "boolean", "description": "Report what the edit gives without writing" },
+                    "include_pins": { "type": "boolean", "description": "Also list every component on the sheet after the edit, with its pins (default false)" },
+                    "set": {
+                        "type": "array",
+                        "description": "Changes to existing objects",
+                        "items": selector(json!({
+                            "new_designator": { "type": "string", "description": "A component's new designator" },
+                            "comment": { "type": "string", "description": "A component's Comment" },
+                            "parameters": { "type": "object", "description": "A component's parameters, name: text; one it lacks is added hidden; Description also sets the component's description" },
+                            "text": { "type": "string", "description": "The text of a net label, text, power port or off-sheet connector (its net), text frame, port, sheet entry or harness entry (its name), or a sheet symbol's designator" },
+                            "file_name": { "type": "string", "description": "A sheet symbol's child sheet file name" }
+                        }))
+                    },
+                    "move": {
+                        "type": "array",
+                        "description": "Objects to move",
+                        "items": selector(json!({
+                            "dx": { "type": "number", "description": "Schematic units to the right" },
+                            "dy": { "type": "number", "description": "Schematic units up" }
+                        }))
+                    },
+                    "delete": { "type": "array", "description": "Objects to delete, with their children", "items": selector(json!({})) },
+                    "sheet_parameters": { "type": "object", "description": "Sheet parameters to set, name: text; a new name is added" },
+                    "add": { "type": "object", "description": "Objects to add, as in write_schdoc", "properties": Self::schdoc_object_schemas() }
+                },
+                "required": ["filepath"]
+            }),
+        }
+    }
+
+    /// The object lists `write_schdoc` takes and `edit_schdoc` adds.
+    #[allow(clippy::too_many_lines)]
+    fn schdoc_object_schemas() -> Value {
+        let point = |what: &str| {
+            json!({
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number", "description": format!("{what} X, schematic units (10 = 100 mil)") },
+                    "y": { "type": "number", "description": format!("{what} Y, schematic units (10 = 100 mil)") }
+                },
+                "required": ["x", "y"]
+            })
+        };
+        json!({
+                            "components": {
+                                "type": "array",
+                                "description": "Symbols to place. Each placed unit of a multi-unit part is its own item with the same designator.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "library_path": { "type": "string", "description": "The .SchLib holding the symbol" },
+                                        "name": { "type": "string", "description": "The symbol's name in that library" },
+                                        "designator": { "type": "string", "description": "Designator, e.g. U1 (default: the library's, e.g. U?)" },
+                                        "comment": { "type": "string", "description": "Text of the Comment parameter (default: the library's)" },
+                                        "x": { "type": "number", "description": "Sheet X of the symbol's origin, schematic units" },
+                                        "y": { "type": "number", "description": "Sheet Y of the symbol's origin, schematic units" },
+                                        "rotation": { "type": "number", "description": "0, 90, 180 or 270 degrees anticlockwise" },
+                                        "mirrored": { "type": "boolean", "description": "Mirror left to right, after rotating" },
+                                        "part": { "type": "integer", "minimum": 1, "description": "The unit to place, for multi-unit symbols (default 1)" },
+                                        "display_mode": { "type": "integer", "minimum": 0, "description": "Alternate view (default 0, the normal one)" },
+                                        "parameters": { "type": "object", "description": "Parameters to set, name: text. One the symbol lacks is added hidden." },
+                                        "text_positions": { "type": "object", "description": "Where to put texts, name: [x, y] (schematic units), e.g. {\"Designator\": [310, 420], \"Comment\": [310, 410]}. A text given here is shown and fixed there; the others are placed beside the body." }
+                                    },
+                                    "required": ["library_path", "name", "x", "y"]
+                                }
+                            },
+                            "wires": {
+                                "type": "array",
+                                "description": "Wires. A wire connects at its vertices; points must be distinct in sequence.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "points": { "type": "array", "description": "Vertices [[x, y], ...], at least two, schematic units", "items": { "type": "array", "items": { "type": "number" } } }
+                                    },
+                                    "required": ["points"]
+                                }
+                            },
+                            "net_labels": {
+                                "type": "array",
+                                "description": "Net labels; the label connects at x, y (on a wire or a pin tip).",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "text": { "type": "string", "description": "Net name; a backslash after a character puts a bar over it" },
+                                        "x": { "type": "number", "description": "Connection point X, schematic units" },
+                                        "y": { "type": "number", "description": "Connection point Y, schematic units" },
+                                        "rotation": { "type": "number", "description": "0, 90, 180 or 270" }
+                                    },
+                                    "required": ["text", "x", "y"]
+                                }
+                            },
+                            "power_ports": {
+                                "type": "array",
+                                "description": "Power ports; ports of the same net name are one net.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "net": { "type": "string", "description": "Net name, e.g. VCC or GND" },
+                                        "x": { "type": "number", "description": "Connection point X, schematic units" },
+                                        "y": { "type": "number", "description": "Connection point Y, schematic units" },
+                                        "style": { "type": "string", "description": format!("One of {POWER_STYLES:?} (default bar)") },
+                                        "direction": { "type": "string", "description": "Where the symbol points from the connection: up, down, left, right (default down for grounds, up otherwise)" },
+                                        "show_net_name": { "type": "boolean", "description": "Show the net name (default true)" }
+                                    },
+                                    "required": ["net", "x", "y"]
+                                }
+                            },
+                            "ports": {
+                                "type": "array",
+                                "description": "Ports; a port connects at either end: (x, y) and (x + width, y), or (x, y + width) when vertical. Ports join same-named ports but do not name nets (Altium's default).",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "name": { "type": "string", "description": "Port name" },
+                                        "x": { "type": "number", "description": "Left end X, schematic units" },
+                                        "y": { "type": "number", "description": "Y, schematic units" },
+                                        "width": { "type": "number", "description": "Length, schematic units (default 50)" },
+                                        "io_type": { "type": "string", "description": "unspecified, output, input or bidirectional" },
+                                        "orientation": { "type": "string", "description": "horizontal (default: from x, y to the right) or vertical (from x, y upwards)" },
+                                        "arrows": { "type": "string", "description": "For io_type unspecified only (a typed port's arrows follow its I/O type, as Altium draws them). Horizontal: none, left, right or left_right (default). Vertical: none, top, bottom or top_bottom (default)." },
+                                        "harness_type": { "type": "string", "description": "Makes it a harness port carrying a harness of this type (a signal harness connects to it)" }
+                                    },
+                                    "required": ["name", "x", "y"]
+                                }
+                            },
+                            "junctions": { "type": "array", "description": "Junction dots: join the wires that pass through the point", "items": point("Junction") },
+                            "no_erc": { "type": "array", "description": "No-ERC markers, e.g. on a pin tip left unconnected on purpose", "items": point("Marker") },
+                            "lines": {
+                                "type": "array",
+                                "description": "Graphic lines (no electrical meaning)",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "points": { "type": "array", "description": "Vertices [[x, y], ...], at least two, schematic units", "items": { "type": "array", "items": { "type": "number" } } },
+                                        "line_width": { "type": "integer", "minimum": 0, "maximum": 3, "description": "0 smallest, 1 small (default), 2 medium, 3 large" },
+                                        "color": { "type": "integer", "minimum": 0, "maximum": 16_777_215, "description": "BGR colour (default blue, 16711680)" }
+                                    },
+                                    "required": ["points"]
+                                }
+                            },
+                            "rectangles": {
+                                "type": "array",
+                                "description": "Graphic rectangles (no electrical meaning)",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "x1": { "type": "number", "description": "One corner X, schematic units" },
+                                        "y1": { "type": "number", "description": "One corner Y" },
+                                        "x2": { "type": "number", "description": "The opposite corner X" },
+                                        "y2": { "type": "number", "description": "The opposite corner Y" },
+                                        "line_width": { "type": "integer", "minimum": 0, "maximum": 3, "description": "0 smallest, 1 small (default), 2 medium, 3 large" },
+                                        "color": { "type": "integer", "minimum": 0, "maximum": 16_777_215, "description": "BGR border colour (default blue, 16711680)" },
+                                        "fill_color": { "type": "integer", "minimum": 0, "maximum": 16_777_215, "description": "BGR fill colour; omit for no fill" }
+                                    },
+                                    "required": ["x1", "y1", "x2", "y2"]
+                                }
+                            },
+                            "text_frames": {
+                                "type": "array",
+                                "description": "Text frames: notes in a box, several lines",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "x1": { "type": "number", "description": "One corner X, schematic units" },
+                                        "y1": { "type": "number", "description": "One corner Y" },
+                                        "x2": { "type": "number", "description": "The opposite corner X" },
+                                        "y2": { "type": "number", "description": "The opposite corner Y" },
+                                        "text": { "type": "string", "description": "Text; \\n starts a new line" },
+                                        "border": { "type": "boolean", "description": "Draw the border (default true)" },
+                                        "fill_color": { "type": "integer", "minimum": 0, "maximum": 16_777_215, "description": "BGR fill colour; omit for a transparent frame" },
+                                        "word_wrap": { "type": "boolean", "description": "Wrap at the right edge (default true)" },
+                                        "alignment": { "type": "string", "description": "left (default), center or right" }
+                                    },
+                                    "required": ["x1", "y1", "x2", "y2", "text"]
+                                }
+                            },
+                            "texts": {
+                                "type": "array",
+                                "description": "Free text, no electrical meaning",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "text": { "type": "string", "description": "Text" },
+                                        "x": { "type": "number", "description": "X, schematic units" },
+                                        "y": { "type": "number", "description": "Y, schematic units" },
+                                        "rotation": { "type": "number", "description": "0, 90, 180 or 270" }
+                                    },
+                                    "required": ["text", "x", "y"]
+                                }
+                            },
+                            "sheet_symbols": {
+                                "type": "array",
+                                "description": "Sheet symbols: blocks standing for a child sheet. An entry connects at its hot spot on the symbol's edge (left: x, y - distance; right: x + width, y - distance; top: x + distance, y; bottom: x + distance, y - height) and joins the same-named port in the child sheet.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "x": { "type": "number", "description": "Top-left corner X, schematic units" },
+                                        "y": { "type": "number", "description": "Top-left corner Y" },
+                                        "width": { "type": "number", "description": "Width to the right" },
+                                        "height": { "type": "number", "description": "Height downwards" },
+                                        "designator": { "type": "string", "description": "Instance name, e.g. U_Power" },
+                                        "file_name": { "type": "string", "description": "The child sheet's file name, relative to the project (e.g. Power.SchDoc)" },
+                                        "entries": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "name": { "type": "string", "description": "Entry name: the child sheet's port of that name" },
+                                                    "side": { "type": "string", "description": "left (default), right, top or bottom" },
+                                                    "distance": { "type": "number", "description": "From the top edge (left/right sides) or left edge (top/bottom), schematic units; inside the side" },
+                                                    "io_type": { "type": "string", "description": "unspecified (default), output, input or bidirectional" },
+                                                    "harness_type": { "type": "string", "description": "Harness type, for an entry carrying a harness" }
+                                                },
+                                                "required": ["name", "distance"]
+                                            }
+                                        }
+                                    },
+                                    "required": ["x", "y", "width", "height", "designator", "file_name"]
+                                }
+                            },
+                            "off_sheet_connectors": {
+                                "type": "array",
+                                "description": "Off-sheet connectors: join same-named nets on other sheets of a flat design, and name the net they touch",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "net": { "type": "string", "description": "Net name" },
+                                        "x": { "type": "number", "description": "Connection point X, schematic units" },
+                                        "y": { "type": "number", "description": "Connection point Y" },
+                                        "style": { "type": "string", "description": "left (default) or right" },
+                                        "direction": { "type": "string", "description": "From the connection to the symbol: right (default), up, left or down" }
+                                    },
+                                    "required": ["net", "x", "y"]
+                                }
+                            },
+                            "buses": {
+                                "type": "array",
+                                "description": "Buses. A bus carries no net itself: name it with a net label such as D[0..7] on it, and its members by labels D0 … D7 on the wires at its bus entries.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "points": { "type": "array", "description": "Vertices [[x, y], ...], at least two", "items": { "type": "array", "items": { "type": "number" } } }
+                                    },
+                                    "required": ["points"]
+                                }
+                            },
+                            "bus_entries": {
+                                "type": "array",
+                                "description": "Bus entries: one end on a bus, the other on a wire end (usually 10 units apart in x and y)",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "points": { "type": "array", "description": "Its two ends [[x, y], [x, y]]", "items": { "type": "array", "items": { "type": "number" } } }
+                                    },
+                                    "required": ["points"]
+                                }
+                            },
+                            "harness_connectors": {
+                                "type": "array",
+                                "description": "Harness connectors: entries on the left edge (wires end there), the bundle leaving the right edge at primary_position below the top (a signal harness starts there)",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "x": { "type": "number", "description": "Top-left corner X, schematic units" },
+                                        "y": { "type": "number", "description": "Top-left corner Y" },
+                                        "width": { "type": "number", "description": "Width to the right" },
+                                        "height": { "type": "number", "description": "Height downwards" },
+                                        "primary_position": { "type": "number", "description": "Where the bundle leaves the right edge, below the top" },
+                                        "harness_type": { "type": "string", "description": "Harness type (the HarnessType of the ports and entries it reaches)" },
+                                        "entries": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "name": { "type": "string", "description": "Member name" },
+                                                    "distance": { "type": "number", "description": "Below the top, schematic units" }
+                                                },
+                                                "required": ["name", "distance"]
+                                            }
+                                        }
+                                    },
+                                    "required": ["x", "y", "width", "height", "primary_position"]
+                                }
+                            }
+        ,
+                            "signal_harnesses": {
+                                "type": "array",
+                                "description": "Signal harnesses: from a harness connector's bundle point to a harness port or sheet entry",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "points": { "type": "array", "description": "Vertices [[x, y], ...], at least two", "items": { "type": "array", "items": { "type": "number" } } }
+                                    },
+                                    "required": ["points"]
+                                }
+                            }
+                })
     }
 
     /// Tool schemas for the library-management family.

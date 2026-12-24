@@ -11,10 +11,11 @@ use std::path::Path;
 use serde_json::{json, Map, Value};
 
 use crate::altium::schdoc::colour as schdoc_colour;
-use crate::altium::schdoc::netlist::{self, Input, Point};
+use crate::altium::schdoc::netlist::{self, Input, Net, Point};
 use crate::altium::schdoc::record::{to_raw, to_units, Raw, RAW_PER_UNIT};
 use crate::altium::schdoc::{
-    Placement, SchDoc, SheetSettings, TextFrame, POWER_STYLES, SHEET_STYLES,
+    HarnessConnector, Placement, SchDoc, SheetEntry, SheetSettings, SheetSymbol, TextFrame,
+    POWER_STYLES, SHEET_STYLES, SIDES,
 };
 use crate::altium::schlib::SchLib;
 use crate::mcp::server::{McpServer, ToolCallResult};
@@ -61,7 +62,43 @@ pub const PORT_KEYS: &[&str] = &[
     "io_type",
     "arrows",
     "orientation",
+    "harness_type",
 ];
+/// Keys of a `sheet_symbols` item.
+pub const SHEET_SYMBOL_KEYS: &[&str] = &[
+    "x",
+    "y",
+    "width",
+    "height",
+    "designator",
+    "file_name",
+    "entries",
+];
+/// Keys of a sheet symbol's `entries` item.
+pub const SHEET_ENTRY_KEYS: &[&str] = &["name", "side", "distance", "io_type", "harness_type"];
+/// Keys of an `off_sheet_connectors` item.
+pub const OFF_SHEET_KEYS: &[&str] = &["net", "x", "y", "style", "direction"];
+/// Off-sheet connector styles, in Altium's order.
+pub const OFF_SHEET_STYLES: &[&str] = &["left", "right"];
+/// Keys of a `buses` / `signal_harnesses` item.
+pub const BUS_KEYS: &[&str] = &["points"];
+/// Keys of a `bus_entries` item: `points` holds its two ends.
+pub const BUS_ENTRY_KEYS: &[&str] = &["points"];
+/// Keys of a `harness_connectors` item.
+pub const HARNESS_CONNECTOR_KEYS: &[&str] = &[
+    "x",
+    "y",
+    "width",
+    "height",
+    "primary_position",
+    "harness_type",
+    "entries",
+];
+/// Keys of a harness connector's `entries` item.
+pub const HARNESS_ENTRY_KEYS: &[&str] = &["name", "distance"];
+/// Keys `read_schdoc` adds to every object to identify it, which the
+/// writers accept and ignore.
+pub const IDENTITY_KEYS: &[&str] = &["index", "additional_index"];
 /// Keys of a `junctions` / `no_erc` item.
 pub const POINT_KEYS: &[&str] = &["x", "y"];
 /// Keys of a `texts` item.
@@ -104,7 +141,10 @@ fn check_keys(item: &Value, allowed: &[&str], what: &str) -> Result<(), Fail> {
     let Some(object) = item.as_object() else {
         return Err(format!("{what} must be an object"));
     };
-    if let Some(unknown) = object.keys().find(|k| !allowed.contains(&k.as_str())) {
+    if let Some(unknown) = object
+        .keys()
+        .find(|k| !allowed.contains(&k.as_str()) && !IDENTITY_KEYS.contains(&k.as_str()))
+    {
         return Err(format!(
             "Unknown key '{unknown}' in {what}. Accepted keys are: {allowed:?}"
         ));
@@ -276,7 +316,9 @@ pub(super) fn units_point((x, y): (Raw, Raw)) -> Value {
     json!([units_number(x), units_number(y)])
 }
 
-fn sheet_settings(arguments: &Value) -> Result<(SheetSettings, Vec<(String, String)>), Fail> {
+pub(super) fn sheet_settings(
+    arguments: &Value,
+) -> Result<(SheetSettings, Vec<(String, String)>), Fail> {
     let mut sheet = SheetSettings::default();
     let Some(spec) = arguments.get("sheet") else {
         return Ok((sheet, Vec::new()));
@@ -328,28 +370,68 @@ fn sheet_settings(arguments: &Value) -> Result<(SheetSettings, Vec<(String, Stri
 }
 
 /// Everything a request describes, built into a sheet.
-struct Built {
-    doc: SchDoc,
-    components: Vec<Value>,
-    input: Input,
-    errors: Vec<String>,
-    warnings: Vec<String>,
+pub(super) struct Built {
+    /// Each placed component's pins, as `write_schdoc` echoes them.
+    pub components: Vec<Value>,
+    /// The new objects' electrical geometry.
+    pub input: Input,
+    /// Requests that cannot be written (a designator used twice …).
+    pub errors: Vec<String>,
+    /// Findings to report.
+    pub warnings: Vec<String>,
 }
 
-#[allow(clippy::too_many_lines)]
-fn build(server: &McpServer, arguments: &Value) -> Result<Built, Fail> {
-    let (sheet, parameters) = sheet_settings(arguments)?;
-    let mut doc = SchDoc::new(sheet);
-    for (name, value) in &parameters {
-        doc.set_parameter(name, value);
+/// Components already on a sheet, by designator: the symbol's name and the
+/// parts placed (for `edit_schdoc`).
+pub(super) type Existing = BTreeMap<String, (String, Vec<u32>)>;
+
+/// The response form of a net.
+pub(super) fn net_json(n: &Net) -> Value {
+    let mut out = json!({"name": n.name, "names": n.names, "ports": n.ports, "pins": n.pins});
+    if !n.sheet_entries.is_empty() {
+        out["sheet_entries"] = json!(n.sheet_entries);
     }
+    out
+}
+
+/// A positive length under `key`, in raw units.
+fn length(item: &Value, key: &str, what: &str) -> Result<Raw, Fail> {
+    let raw = to_raw(number(item, key, what)?);
+    if raw <= 0 {
+        return Err(format!("{what}: '{key}' must be positive"));
+    }
+    Ok(raw)
+}
+
+/// An optional string under `key`, empty when absent.
+fn optional_string(item: &Value, key: &str, what: &str) -> Result<String, Fail> {
+    item.get(key).map_or(Ok(String::new()), |v| {
+        v.as_str()
+            .map(str::to_string)
+            .ok_or_else(|| format!("{what}: '{key}' must be a string"))
+    })
+}
+
+/// Builds the objects `arguments` describes into `doc` (a new sheet, or
+/// the additions of an edit, beside the `existing` components).
+#[allow(clippy::too_many_lines)]
+pub(super) fn build(
+    server: &McpServer,
+    arguments: &Value,
+    doc: &mut SchDoc,
+    existing: &Existing,
+) -> Result<Built, Fail> {
     let mut input = Input::default();
     let mut components = Vec::new();
     let mut errors = Vec::new();
     let mut libraries: HashMap<String, SchLib> = HashMap::new();
     let mut notes: Vec<String> = Vec::new();
-    // designator -> (library, symbol, parts placed, the symbol's part count)
-    let mut designators: BTreeMap<String, (String, String, Vec<u32>, u32)> = BTreeMap::new();
+    // designator -> (library, symbol, parts placed, the symbol's part count);
+    // components already on the sheet have no library here.
+    let mut designators: BTreeMap<String, (String, String, Vec<u32>, u32)> = existing
+        .iter()
+        .map(|(d, (name, parts))| (d.clone(), (String::new(), name.clone(), parts.clone(), 0)))
+        .collect();
 
     for (i, item) in items(arguments, "components")?.iter().enumerate() {
         let what = format!("components[{i}]");
@@ -441,6 +523,11 @@ fn build(server: &McpServer, arguments: &Value) -> Result<Built, Fail> {
                     symbol.part_count.max(1),
                 )
             });
+            if entry.0.is_empty() && entry.3 == 0 {
+                // On the sheet already: same symbol by name.
+                entry.0 = library_path.to_string();
+                entry.3 = symbol.part_count.max(1);
+            }
             if entry.0 != library_path || entry.1 != symbol.name {
                 errors.push(format!(
                     "Designator {shown} is used by two different symbols ({} and {})",
@@ -547,6 +634,7 @@ fn build(server: &McpServer, arguments: &Value) -> Result<Built, Fail> {
             return Err(format!("{what}: width must be positive"));
         }
         let io = choice(item, "io_type", PORT_IO_TYPES, 0, &what)?;
+        let harness_type = optional_string(item, "harness_type", &what)?;
         let vertical = choice(item, "orientation", PORT_ORIENTATIONS, 0, &what)? == 1;
         let arrow_names = if vertical {
             PORT_ARROWS_VERTICAL
@@ -568,7 +656,15 @@ fn build(server: &McpServer, arguments: &Value) -> Result<Built, Fail> {
             0
         };
         #[allow(clippy::cast_possible_truncation)]
-        doc.add_port(at, name, io as u8, arrows as u8, width, vertical);
+        doc.add_port(
+            at,
+            name,
+            io as u8,
+            arrows as u8,
+            width,
+            vertical,
+            &harness_type,
+        );
         let far_end = if vertical {
             (at.0, at.1 + width)
         } else {
@@ -646,6 +742,9 @@ fn build(server: &McpServer, arguments: &Value) -> Result<Built, Fail> {
         doc.add_text_frame(a, b, &frame);
     }
 
+    build_hierarchy(arguments, doc, &mut input)?;
+    build_buses(arguments, doc, &mut input)?;
+
     // Parts of a multi-part component left off the sheet; Altium's compile
     // warns of the same ("has unused sub-part(s)").
     let mut warnings = notes;
@@ -664,7 +763,6 @@ fn build(server: &McpServer, arguments: &Value) -> Result<Built, Fail> {
     }
 
     Ok(Built {
-        doc,
         components,
         input,
         errors,
@@ -672,10 +770,172 @@ fn build(server: &McpServer, arguments: &Value) -> Result<Built, Fail> {
     })
 }
 
+/// Sheet symbols and off-sheet connectors.
+fn build_hierarchy(arguments: &Value, doc: &mut SchDoc, input: &mut Input) -> Result<(), Fail> {
+    for (i, item) in items(arguments, "sheet_symbols")?.iter().enumerate() {
+        let what = format!("sheet_symbols[{i}]");
+        check_keys(item, SHEET_SYMBOL_KEYS, &what)?;
+        let mut symbol = SheetSymbol {
+            location: point(item, &what)?,
+            size: (
+                length(item, "width", &what)?,
+                length(item, "height", &what)?,
+            ),
+            designator: string(item, "designator", &what)?.to_string(),
+            file_name: string(item, "file_name", &what)?.to_string(),
+            entries: Vec::new(),
+        };
+        let entries = match item.get("entries") {
+            None => &[][..],
+            Some(Value::Array(list)) => list.as_slice(),
+            Some(_) => return Err(format!("{what}: 'entries' must be an array")),
+        };
+        for (j, entry) in entries.iter().enumerate() {
+            let what = format!("{what}.entries[{j}]");
+            check_keys(entry, SHEET_ENTRY_KEYS, &what)?;
+            #[allow(clippy::cast_possible_truncation)]
+            let side = choice(entry, "side", SIDES, 0, &what)? as u8;
+            let distance = length(entry, "distance", &what)?;
+            let span = if side < 2 {
+                symbol.size.1
+            } else {
+                symbol.size.0
+            };
+            if distance >= span {
+                return Err(format!(
+                    "{what}: distance {} is not inside the {} side ({} long)",
+                    to_units(distance),
+                    SIDES[usize::from(side)],
+                    to_units(span)
+                ));
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let io_type = choice(entry, "io_type", PORT_IO_TYPES, 0, &what)? as u8;
+            let entry = SheetEntry {
+                name: string(entry, "name", &what)?.to_string(),
+                side,
+                distance,
+                io_type,
+                harness_type: optional_string(entry, "harness_type", &what)?,
+            };
+            if symbol
+                .entries
+                .iter()
+                .any(|e| e.side == entry.side && e.distance == entry.distance)
+            {
+                return Err(format!(
+                    "{what}: another entry already sits at that side and distance"
+                ));
+            }
+            symbol.entries.push(entry);
+        }
+        for entry in &symbol.entries {
+            input.sheet_entries.push((
+                symbol.designator.clone(),
+                entry.name.clone(),
+                symbol.entry_point(entry),
+            ));
+        }
+        doc.add_sheet_symbol(&symbol);
+    }
+
+    for (i, item) in items(arguments, "off_sheet_connectors")?.iter().enumerate() {
+        let what = format!("off_sheet_connectors[{i}]");
+        check_keys(item, OFF_SHEET_KEYS, &what)?;
+        let net = string(item, "net", &what)?;
+        let at = point(item, &what)?;
+        let right = choice(item, "style", OFF_SHEET_STYLES, 0, &what)? == 1;
+        #[allow(clippy::cast_possible_truncation)]
+        let direction = choice(item, "direction", DIRECTIONS, 0, &what)? as u8;
+        doc.add_off_sheet_connector(at, net, right, direction);
+        input.off_sheet.push((net.to_string(), at));
+    }
+    Ok(())
+}
+
+/// Buses, bus entries, harness connectors and signal harnesses.
+fn build_buses(arguments: &Value, doc: &mut SchDoc, input: &mut Input) -> Result<(), Fail> {
+    for (i, item) in items(arguments, "buses")?.iter().enumerate() {
+        let what = format!("buses[{i}]");
+        check_keys(item, BUS_KEYS, &what)?;
+        let bus = points(item, "points", &what)?;
+        if bus.windows(2).any(|s| s[0] == s[1]) {
+            return Err(format!("{what}: two consecutive points are the same"));
+        }
+        doc.add_bus(&bus).map_err(|e| format!("{what}: {e}"))?;
+        input.buses.push(bus);
+    }
+    for (i, item) in items(arguments, "bus_entries")?.iter().enumerate() {
+        let what = format!("bus_entries[{i}]");
+        check_keys(item, BUS_ENTRY_KEYS, &what)?;
+        let ends = points(item, "points", &what)?;
+        let [a, b] = ends.as_slice() else {
+            return Err(format!("{what}: 'points' must hold its two ends"));
+        };
+        if a == b {
+            return Err(format!("{what}: the two ends are the same"));
+        }
+        doc.add_bus_entry(*a, *b);
+        input.bus_entries.push([*a, *b]);
+    }
+    for (i, item) in items(arguments, "harness_connectors")?.iter().enumerate() {
+        let what = format!("harness_connectors[{i}]");
+        check_keys(item, HARNESS_CONNECTOR_KEYS, &what)?;
+        let size = (
+            length(item, "width", &what)?,
+            length(item, "height", &what)?,
+        );
+        let primary_position = length(item, "primary_position", &what)?;
+        if primary_position >= size.1 {
+            return Err(format!(
+                "{what}: primary_position must lie inside the right edge"
+            ));
+        }
+        let mut connector = HarnessConnector {
+            location: point(item, &what)?,
+            size,
+            primary_position,
+            harness_type: optional_string(item, "harness_type", &what)?,
+            entries: Vec::new(),
+        };
+        let entries = match item.get("entries") {
+            None => &[][..],
+            Some(Value::Array(list)) => list.as_slice(),
+            Some(_) => return Err(format!("{what}: 'entries' must be an array")),
+        };
+        for (j, entry) in entries.iter().enumerate() {
+            let what = format!("{what}.entries[{j}]");
+            check_keys(entry, HARNESS_ENTRY_KEYS, &what)?;
+            let distance = length(entry, "distance", &what)?;
+            if distance >= size.1 {
+                return Err(format!("{what}: distance must lie inside the left edge"));
+            }
+            connector
+                .entries
+                .push((string(entry, "name", &what)?.to_string(), distance));
+        }
+        for (_, distance) in &connector.entries {
+            input.harness_entries.push(connector.entry_point(*distance));
+        }
+        doc.add_harness_connector(&connector);
+    }
+    for (i, item) in items(arguments, "signal_harnesses")?.iter().enumerate() {
+        let what = format!("signal_harnesses[{i}]");
+        check_keys(item, BUS_KEYS, &what)?;
+        let harness = points(item, "points", &what)?;
+        if harness.windows(2).any(|s| s[0] == s[1]) {
+            return Err(format!("{what}: two consecutive points are the same"));
+        }
+        doc.add_signal_harness(&harness)
+            .map_err(|e| format!("{what}: {e}"))?;
+    }
+    Ok(())
+}
+
 /// Points off the snap grid or outside the sheet.
-fn placement_warnings(doc: &SchDoc, input: &Input) -> Vec<String> {
-    let grid = doc.sheet.snap_grid * RAW_PER_UNIT;
-    let (w, h) = doc.sheet.area();
+pub(super) fn placement_warnings(sheet: &SheetSettings, input: &Input) -> Vec<String> {
+    let grid = sheet.snap_grid * RAW_PER_UNIT;
+    let (w, h) = sheet.area();
     let mut points: Vec<(String, (Raw, Raw))> = Vec::new();
     for (reference, _, tip) in &input.pins {
         points.push((format!("Pin {reference} tip"), *tip));
@@ -691,6 +951,22 @@ fn placement_warnings(doc: &SchDoc, input: &Input) -> Vec<String> {
     for (net, p) in &input.power_ports {
         points.push((format!("Power port {net}"), *p));
     }
+    for (net, p) in &input.off_sheet {
+        points.push((format!("Off-sheet connector {net}"), *p));
+    }
+    for (symbol, name, p) in &input.sheet_entries {
+        points.push((format!("Sheet entry {symbol}.{name}"), *p));
+    }
+    for (i, bus) in input.buses.iter().enumerate() {
+        for p in bus {
+            points.push((format!("Bus {} vertex", i + 1), *p));
+        }
+    }
+    for (i, ends) in input.bus_entries.iter().enumerate() {
+        for p in ends {
+            points.push((format!("Bus entry {} end", i + 1), *p));
+        }
+    }
     let mut warnings = Vec::new();
     for (what, (x, y)) in points {
         if x % grid != 0 || y % grid != 0 {
@@ -698,7 +974,7 @@ fn placement_warnings(doc: &SchDoc, input: &Input) -> Vec<String> {
                 "{what} at ({}, {}) is off the {} snap grid",
                 to_units(x),
                 to_units(y),
-                doc.sheet.snap_grid
+                sheet.snap_grid
             ));
         }
         if x < 0 || y < 0 || x > w || y > h {
@@ -745,12 +1021,20 @@ impl McpServer {
             ));
         }
 
-        let built = match build(self, arguments) {
+        let (sheet, parameters) = match sheet_settings(arguments) {
+            Ok(settings) => settings,
+            Err(e) => return ToolCallResult::error(e),
+        };
+        let mut doc = SchDoc::new(sheet);
+        for (name, value) in &parameters {
+            doc.set_parameter(name, value);
+        }
+        let built = match build(self, arguments, &mut doc, &Existing::new()) {
             Ok(built) => built,
             Err(e) => return ToolCallResult::error(e),
         };
         let nets = netlist::compute(&built.input);
-        let mut warnings = placement_warnings(&built.doc, &built.input);
+        let mut warnings = placement_warnings(&doc.sheet, &built.input);
         warnings.extend(built.warnings.iter().cloned());
         warnings.extend(nets.warnings.iter().cloned());
 
@@ -769,13 +1053,11 @@ impl McpServer {
         result.insert("components".into(), Value::Array(built.components));
         result.insert(
             "nets".into(),
-            Value::Array(
-                nets.nets
-                    .iter()
-                    .map(|n| json!({"name": n.name, "names": n.names, "ports": n.ports, "pins": n.pins}))
-                    .collect(),
-            ),
+            Value::Array(nets.nets.iter().map(net_json).collect()),
         );
+        if !nets.bus_labels.is_empty() {
+            result.insert("bus_labels".into(), json!(nets.bus_labels));
+        }
         result.insert("unconnected_pins".into(), json!(nets.unconnected_pins));
         result.insert("warnings".into(), json!(warnings));
         if !built.errors.is_empty() {
@@ -789,7 +1071,7 @@ impl McpServer {
                 Ok(backup) => backup,
                 Err(e) => return ToolCallResult::error(e),
             };
-            if let Err(e) = built.doc.save(filepath) {
+            if let Err(e) = doc.save(filepath) {
                 return ToolCallResult::error(format!("Failed to write {filepath}: {e}"));
             }
             if let Some(backup) = backup {

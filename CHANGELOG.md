@@ -36,7 +36,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counted. A sheet read and written back gives the same sheet. It reads
   point lists past 50 points, skips Altium's continuation records, and
   reads pipe stand-ins, text-frame escapes, old records without a leading
-  `|`, the OrCAD sheet sizes and fractional custom sizes.
+  `|`, the OrCAD sheet sizes and fractional custom sizes. It also reads
+  sheet symbols with their entries, off-sheet connectors, buses, bus
+  entries, harness connectors and signal harnesses (the `Additional`
+  stream), and gives every object its `index` for `edit_schdoc`.
+- **`write_schdoc` writes hierarchy, buses and harnesses (#648).** Sheet
+  symbols with entries on any side, off-sheet connectors, buses, bus
+  entries, harness connectors with their entries and type, signal
+  harnesses, and harness ports. Off-sheet connectors and sheet entries name
+  nets as Altium's default options do; net names join without regard to
+  case; a wire ending on a bus entry is not dangling, and a label on a bus
+  is reported as a bus label.
+- **`edit_schdoc` edits existing sheets (#648).** It sets designators,
+  comments, parameters, texts and sheet parameters, moves and deletes
+  objects with all their records, and adds any object `write_schdoc`
+  writes. Every record it does not touch is written back byte for byte:
+  a sheet read and written with no change gives the same streams for all
+  3,887 binary sheets of a test corpus. Owners are re-pointed and the
+  sheet's object numbering kept in order across both streams. The response
+  lists the pins whose net changed.
+- **`write_prjpcb` and `read_prjpcb` for PCB projects (#648).** The first
+  writes a `.PrjPcb` listing its documents and net-naming options; the
+  second reads one, lays out its sheet hierarchy and joins the nets of all
+  its sheets: ports, off-sheet connectors and power ports across a flat
+  project, sheet entries to their child sheet's ports (each use of a sheet
+  its own instance, bus ranges with their members) in a hierarchical one.
 
 ## [1.5.2] - 2026-12-20
 

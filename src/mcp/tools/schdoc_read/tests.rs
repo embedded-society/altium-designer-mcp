@@ -26,7 +26,8 @@ fn full_sheet(file: &str, lib: &str) -> Value {
             { "net": "GND", "x": 300, "y": 370, "style": "power_ground", "direction": "down", "show_net_name": false }
         ],
         "ports": [
-            { "name": "OUT", "x": 530, "y": 400, "width": 40, "io_type": "output", "arrows": "none", "orientation": "horizontal" },
+            { "name": "OUT", "x": 530, "y": 400, "width": 40, "io_type": "output", "arrows": "none", "orientation": "horizontal",
+              "harness_type": "Pair" },
             { "name": "UP", "x": 700, "y": 400, "width": 30, "orientation": "vertical", "arrows": "top_bottom", "io_type": "unspecified" }
         ],
         "junctions": [ { "x": 300, "y": 460 } ],
@@ -37,8 +38,38 @@ fn full_sheet(file: &str, lib: &str) -> Value {
         "rectangles": [ { "x1": 90, "y1": 190, "x2": 210, "y2": 270, "line_width": 1,
                           "color": 16_711_680, "fill_color": 12_632_256 } ],
         "text_frames": [ { "x1": 600, "y1": 100, "x2": 800, "y2": 160, "text": "Two\nlines",
-                           "border": true, "word_wrap": false, "alignment": "center" } ]
+                           "border": true, "word_wrap": false, "alignment": "center" } ],
+        "sheet_symbols": [ { "x": 100, "y": 800, "width": 100, "height": 60,
+                             "designator": "U_Child", "file_name": "Child.SchDoc",
+                             "entries": [
+                                 { "name": "IN", "side": "left", "distance": 10, "io_type": "input" },
+                                 { "name": "OUT", "side": "right", "distance": 15, "io_type": "output" },
+                                 { "name": "BUS", "side": "bottom", "distance": 50, "io_type": "bidirectional",
+                                   "harness_type": "Pair" }
+                             ] } ],
+        "off_sheet_connectors": [ { "net": "CLK", "x": 400, "y": 700, "style": "right", "direction": "left" } ],
+        "buses": [ { "points": [[600, 600], [600, 700]] } ],
+        "bus_entries": [ { "points": [[600, 650], [610, 660]] } ],
+        "harness_connectors": [ { "x": 800, "y": 800, "width": 60, "height": 40, "primary_position": 10,
+                                  "harness_type": "Pair",
+                                  "entries": [ { "name": "P", "distance": 10 }, { "name": "N", "distance": 20 } ] } ],
+        "signal_harnesses": [ { "points": [[860, 790], [900, 790]] } ]
     })
+}
+
+/// `value` without the `index` / `additional_index` keys `read_schdoc`
+/// adds to each object.
+fn strip(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(strip).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(k, _)| *k != "index" && *k != "additional_index")
+                .map(|(k, v)| (k.clone(), strip(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 fn read(server: &crate::mcp::server::McpServer, file: &str) -> Value {
@@ -75,8 +106,15 @@ fn a_written_sheet_reads_back_as_written() {
         "lines",
         "rectangles",
         "text_frames",
+        "sheet_symbols",
+        "off_sheet_connectors",
+        "buses",
+        "bus_entries",
+        "harness_connectors",
+        "signal_harnesses",
     ] {
-        assert_eq!(back[key], args[key], "{key}");
+        assert_eq!(strip(&back[key]), args[key], "{key}");
+        assert!(back[key][0]["index"].is_u64() || back[key][0]["additional_index"].is_u64());
     }
     assert_eq!(back["sheet"], args["sheet"]);
     for (i, given) in args["components"].as_array().unwrap().iter().enumerate() {

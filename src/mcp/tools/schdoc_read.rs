@@ -1,10 +1,13 @@
 //! `read_schdoc`: reads a schematic sheet (`.SchDoc`) into the JSON shape
 //! `write_schdoc` takes, with the nets its geometry makes (issue #648).
 //!
-//! Objects of kinds `write_schdoc` does not write (sheet symbols, buses,
-//! harnesses, images, …) are counted under `other_objects`, not returned.
-//! A component's library path is reported only when the sheet records one;
-//! to rewrite the sheet, give each component a `library_path`.
+//! Objects of kinds `write_schdoc` does not write (images, notes, parameter
+//! sets, …) are counted under `other_objects`, not returned. Every object
+//! carries its `index` in the `FileHeader` stream (or `additional_index` in
+//! the `Additional` stream, for harness objects), which `edit_schdoc`
+//! takes to select it. A component's library path is reported only when
+//! the sheet records one; to rewrite the sheet, give each component a
+//! `library_path`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -12,13 +15,16 @@ use std::path::Path;
 use serde_json::{json, Map, Value};
 
 use super::schdoc::{
-    units_number as n, units_point as units, ALIGNMENTS, DIRECTIONS, PORT_ARROWS,
-    PORT_ARROWS_VERTICAL, PORT_IO_TYPES,
+    net_json, units_number as n, units_point as units, ALIGNMENTS, DIRECTIONS, OFF_SHEET_STYLES,
+    PORT_ARROWS, PORT_ARROWS_VERTICAL, PORT_IO_TYPES,
 };
 use crate::altium::schdoc::netlist::{self, Input};
 use crate::altium::schdoc::read::{self, SheetRecords};
 use crate::altium::schdoc::record::{self, Raw, Record};
-use crate::altium::schdoc::{POWER_STYLES, SHEET_STYLES, STANDARD_PARAMETERS};
+use crate::altium::schdoc::{
+    read_distance, HarnessConnector, SheetEntry, SheetSymbol, POWER_STYLES, SHEET_STYLES, SIDES,
+    STANDARD_PARAMETERS,
+};
 use crate::mcp::server::{McpServer, ToolCallResult};
 
 /// A pin for the netlist: `(reference, name, tip)`.
@@ -44,14 +50,16 @@ fn kind_name(kind: &str) -> String {
         "32" => "sheet name",
         "33" => "sheet file name",
         "39" => "template",
-        "43" => "warning sign",
+        "43" => "parameter set",
         "209" => "note",
+        "210" => "probe",
         "211" => "compile mask",
         "215" => "harness connector",
         "216" => "harness entry",
         "217" => "harness type",
         "218" => "signal harness",
-        "226" => "blanket",
+        "225" => "blanket",
+        "226" => "hyperlink",
         "8" => "ellipse",
         "9" => "pie",
         "10" => "rounded rectangle",
@@ -100,7 +108,10 @@ fn sheet(sheet: &Record, parameters: Map<String, Value>) -> Value {
 /// Reads a sheet into `write_schdoc`'s shape, and its geometry into a
 /// netlist input.
 #[allow(clippy::too_many_lines)]
-fn describe(sheet_records: &SheetRecords, include_pins: bool) -> (Map<String, Value>, Input) {
+pub(super) fn describe(
+    sheet_records: &SheetRecords,
+    include_pins: bool,
+) -> (Map<String, Value>, Input) {
     let records = &sheet_records.records;
     let mut input = Input::default();
     let mut out: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
@@ -114,6 +125,7 @@ fn describe(sheet_records: &SheetRecords, include_pins: bool) -> (Map<String, Va
             continue;
         }
         let at = read::point(r, "Location.X", "Location.Y");
+        let before: usize = out.values().map(Vec::len).sum();
         match record::record_type(r) {
             "41" => {
                 let name = read::text(r, "Name");
@@ -144,6 +156,47 @@ fn describe(sheet_records: &SheetRecords, include_pins: bool) -> (Map<String, Va
                 }));
                 input.net_labels.push((text, at));
             }
+            "17" if record::get_bool(r, "IsCrossSheetConnector") => {
+                let net = read::text(r, "Text");
+                let style = usize::try_from(record::get_int(r, "Style")).unwrap_or(0);
+                let direction =
+                    usize::try_from(record::get_int(r, "Orientation").rem_euclid(4)).unwrap_or(0);
+                out.entry("off_sheet_connectors").or_default().push(json!({
+                    "net": net,
+                    "x": n(at.0),
+                    "y": n(at.1),
+                    "style": OFF_SHEET_STYLES.get(style).copied().unwrap_or("left"),
+                    "direction": DIRECTIONS[direction],
+                }));
+                input.off_sheet.push((net, at));
+            }
+            "15" => {
+                let symbol = sheet_symbol(sheet_records, index, r);
+                for entry in &symbol.entries {
+                    input.sheet_entries.push((
+                        symbol.designator.clone(),
+                        entry.name.clone(),
+                        symbol.entry_point(entry),
+                    ));
+                }
+                out.entry("sheet_symbols")
+                    .or_default()
+                    .push(sheet_symbol_json(&symbol));
+            }
+            "26" => {
+                let points = read::vertices(r);
+                out.entry("buses").or_default().push(json!({
+                    "points": points.iter().map(|&p| units(p)).collect::<Vec<_>>()
+                }));
+                input.buses.push(points);
+            }
+            "37" => {
+                let corner = read::point(r, "Corner.X", "Corner.Y");
+                out.entry("bus_entries")
+                    .or_default()
+                    .push(json!({"points": [units(at), units(corner)]}));
+                input.bus_entries.push([at, corner]);
+            }
             "17" => {
                 let net = read::text(r, "Text");
                 let style = usize::try_from(record::get_int(r, "Style")).unwrap_or(0);
@@ -173,7 +226,7 @@ fn describe(sheet_records: &SheetRecords, include_pins: bool) -> (Map<String, Va
                 } else {
                     PORT_ARROWS
                 };
-                out.entry("ports").or_default().push(json!({
+                let mut port = json!({
                     "name": name,
                     "x": n(at.0),
                     "y": n(at.1),
@@ -181,7 +234,12 @@ fn describe(sheet_records: &SheetRecords, include_pins: bool) -> (Map<String, Va
                     "io_type": PORT_IO_TYPES.get(io).copied().unwrap_or("unspecified"),
                     "arrows": arrows[style % 4],
                     "orientation": if vertical { "vertical" } else { "horizontal" },
-                }));
+                });
+                let harness_type = read::text(r, "HarnessType");
+                if !harness_type.is_empty() {
+                    port["harness_type"] = json!(harness_type);
+                }
+                out.entry("ports").or_default().push(port);
                 let far = if vertical {
                     (at.0, at.1 + width)
                 } else {
@@ -253,6 +311,40 @@ fn describe(sheet_records: &SheetRecords, include_pins: bool) -> (Map<String, Va
             }
             kind => *other.entry(kind_name(kind)).or_default() += 1,
         }
+        // The object just read, if any, carries its index.
+        if out.values().map(Vec::len).sum::<usize>() > before {
+            if let Some(item) = out
+                .values_mut()
+                .find_map(|list| list.last_mut().filter(|v| v.get("index").is_none()))
+            {
+                item["index"] = json!(index);
+            }
+        }
+    }
+
+    for (index, r) in sheet_records.additional.iter().enumerate() {
+        if SheetRecords::additional_owner(r).is_some() || read::ignored(r) {
+            continue;
+        }
+        match record::record_type(r) {
+            "215" => {
+                let connector = harness_connector(sheet_records, index, r);
+                for (_, distance) in &connector.entries {
+                    input.harness_entries.push(connector.entry_point(*distance));
+                }
+                let mut item = harness_connector_json(&connector);
+                item["additional_index"] = json!(index);
+                out.entry("harness_connectors").or_default().push(item);
+            }
+            "218" => {
+                let points = read::vertices(r);
+                out.entry("signal_harnesses").or_default().push(json!({
+                    "points": points.iter().map(|&p| units(p)).collect::<Vec<_>>(),
+                    "additional_index": index,
+                }));
+            }
+            kind => *other.entry(kind_name(kind)).or_default() += 1,
+        }
     }
 
     let mut result = Map::new();
@@ -264,6 +356,97 @@ fn describe(sheet_records: &SheetRecords, include_pins: bool) -> (Map<String, Va
         result.insert("other_objects".into(), json!(other));
     }
     (result, input)
+}
+
+/// A sheet symbol with its entries, designator and file name.
+pub(super) fn sheet_symbol(sheet: &SheetRecords, index: usize, r: &Record) -> SheetSymbol {
+    let mut symbol = SheetSymbol {
+        location: read::point(r, "Location.X", "Location.Y"),
+        size: (record::get_coord(r, "XSize"), record::get_coord(r, "YSize")),
+        ..SheetSymbol::default()
+    };
+    for (_, child) in sheet.children(index) {
+        match record::record_type(child) {
+            "16" => symbol.entries.push(SheetEntry {
+                name: read::text(child, "Name"),
+                side: u8::try_from(record::get_int(child, "Side").rem_euclid(4)).unwrap_or(0),
+                distance: read_distance(child),
+                io_type: u8::try_from(record::get_int(child, "IOType").rem_euclid(4)).unwrap_or(0),
+                harness_type: read::text(child, "HarnessType"),
+            }),
+            "32" => symbol.designator = read::text(child, "Text"),
+            "33" => symbol.file_name = read::text(child, "Text"),
+            _ => {}
+        }
+    }
+    symbol
+}
+
+fn sheet_symbol_json(symbol: &SheetSymbol) -> Value {
+    let entries: Vec<Value> = symbol
+        .entries
+        .iter()
+        .map(|e| {
+            let mut entry = json!({
+                "name": e.name,
+                "side": SIDES[usize::from(e.side % 4)],
+                "distance": n(e.distance),
+                "io_type": PORT_IO_TYPES[usize::from(e.io_type % 4)],
+            });
+            if !e.harness_type.is_empty() {
+                entry["harness_type"] = json!(e.harness_type);
+            }
+            entry
+        })
+        .collect();
+    json!({
+        "x": n(symbol.location.0),
+        "y": n(symbol.location.1),
+        "width": n(symbol.size.0),
+        "height": n(symbol.size.1),
+        "designator": symbol.designator,
+        "file_name": symbol.file_name,
+        "entries": entries,
+    })
+}
+
+/// A harness connector with its entries and type.
+fn harness_connector(sheet: &SheetRecords, index: usize, r: &Record) -> HarnessConnector {
+    let mut connector = HarnessConnector {
+        location: read::point(r, "Location.X", "Location.Y"),
+        size: (record::get_coord(r, "XSize"), record::get_coord(r, "YSize")),
+        primary_position: record::get_coord(r, "PrimaryConnectionPosition"),
+        ..HarnessConnector::default()
+    };
+    for (_, child) in sheet.additional_children(index) {
+        match record::record_type(child) {
+            "216" => connector
+                .entries
+                .push((read::text(child, "Name"), read_distance(child))),
+            // The type is held by the label marked -1 (§6.217).
+            "217" if record::get_int(child, "IndexInSheet") == -1 => {
+                let text = read::text(child, "Text");
+                connector.harness_type = if text == "*" { String::new() } else { text };
+            }
+            _ => {}
+        }
+    }
+    connector
+}
+
+fn harness_connector_json(connector: &HarnessConnector) -> Value {
+    let mut item = json!({
+        "x": n(connector.location.0),
+        "y": n(connector.location.1),
+        "width": n(connector.size.0),
+        "height": n(connector.size.1),
+        "primary_position": n(connector.primary_position),
+        "entries": connector.entries.iter().map(|(name, d)| json!({"name": name, "distance": n(*d)})).collect::<Vec<_>>(),
+    });
+    if !connector.harness_type.is_empty() {
+        item["harness_type"] = json!(connector.harness_type);
+    }
+    item
 }
 
 /// A placed component: its placement, texts and (if asked) its pins on
@@ -415,13 +598,11 @@ impl McpServer {
         result.extend(objects);
         result.insert(
             "nets".into(),
-            Value::Array(
-                nets.nets
-                    .iter()
-                    .map(|n| json!({"name": n.name, "names": n.names, "ports": n.ports, "pins": n.pins}))
-                    .collect(),
-            ),
+            Value::Array(nets.nets.iter().map(net_json).collect()),
         );
+        if !nets.bus_labels.is_empty() {
+            result.insert("bus_labels".into(), json!(nets.bus_labels));
+        }
         result.insert("unconnected_pins".into(), json!(nets.unconnected_pins));
         let mut warnings = nets.warnings;
         if sheet.binary_records > 0 {

@@ -292,7 +292,7 @@ fn wires_labels_ports_and_markers_are_written() {
     doc.add_power_port((0, 0), "GND", 4, 3, true);
     doc.add_junction((10 * U, 0));
     doc.add_no_erc((20 * U, 20 * U));
-    doc.add_port((30 * U, 0), "SDA", 3, 3, 50 * U, false);
+    doc.add_port((30 * U, 0), "SDA", 3, 3, 50 * U, false, "");
     doc.add_text((0, 40 * U), "note", 0);
     assert!(doc.add_wire(&[(0, 0)]).is_err());
     let records = read_back(&doc);
@@ -513,8 +513,8 @@ fn lines_rectangles_and_text_frames_are_sheet_objects() {
 #[test]
 fn a_vertical_port_uses_the_vertical_styles() {
     let mut doc = SchDoc::default();
-    doc.add_port((0, 0), "UP", 2, 1, 50 * U, true);
-    doc.add_port((0, 0), "FLAT", 2, 1, 50 * U, false);
+    doc.add_port((0, 0), "UP", 2, 1, 50 * U, true, "");
+    doc.add_port((0, 0), "FLAT", 2, 1, 50 * U, false, "");
     let records = read_back(&doc);
     let ports = of_type(&records, "18");
     assert_eq!(record::get_int(ports[0].1, "Style"), 5);

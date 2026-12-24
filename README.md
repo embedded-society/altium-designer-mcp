@@ -110,9 +110,10 @@ read and write the actual `.PcbLib` / `.SchLib` files.
 
 ## MCP Tools
 
-The server exposes **37 tools**, working on both `.PcbLib` (footprints) and
-`.SchLib` (symbols), plus `write_schdoc` and `read_schdoc` for schematic
-sheets (`.SchDoc`). Every tool's full parameters and examples live in
+The server exposes **40 tools**, working on both `.PcbLib` (footprints) and
+`.SchLib` (symbols), plus `write_schdoc`, `read_schdoc` and `edit_schdoc` for
+schematic sheets (`.SchDoc`) and `write_prjpcb` and `read_prjpcb` for PCB
+projects (`.PrjPcb`). Every tool's full parameters and examples live in
 **[docs/TOOLS.md](docs/TOOLS.md)** — this is the categorised overview.
 
 ### Read & write
@@ -125,6 +126,9 @@ sheets (`.SchDoc`). Every tool's full parameters and examples live in
 | [`write_schlib`](docs/TOOLS.md#write_schlib) | Write symbols to a `.SchLib`. |
 | [`write_schdoc`](docs/TOOLS.md#write_schdoc) | Write a schematic sheet (`.SchDoc`): place symbols, draw wires, labels and ports. |
 | [`read_schdoc`](docs/TOOLS.md#read_schdoc) | Read a schematic sheet in `write_schdoc`'s shape, with the nets its geometry makes. |
+| [`edit_schdoc`](docs/TOOLS.md#edit_schdoc) | Edit an existing sheet: set texts and parameters, move, delete and add objects, keeping every other record as it was. |
+| [`write_prjpcb`](docs/TOOLS.md#write_prjpcb) | Write a PCB project (`.PrjPcb`) listing its sheets. |
+| [`read_prjpcb`](docs/TOOLS.md#read_prjpcb) | Read a PCB project: its sheet hierarchy and the nets of all its sheets joined. |
 
 ### Inspect & visualise
 

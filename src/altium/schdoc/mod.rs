@@ -13,7 +13,10 @@
 //!   this list (`OwnerIndex`, counted from the sheet record as 0).
 //! - `Storage`: embedded images; here only its header (`|HEADER=Icon
 //!   storage`), as no image is written.
-//! - `Additional`: harness objects; here only its header.
+//! - `Additional`: harness objects (connectors, their entries and type
+//!   labels, signal harnesses), numbered on their own but sharing the
+//!   sheet's `IndexInSheet` sequence with `FileHeader` (`SCHDOC-FORMAT`
+//!   §2.4, §5.3).
 //!
 //! Coordinates are in DXP units (10 mil) with `_Frac` companions, y up,
 //! origin at the sheet's bottom left, as in a `SchLib`.
@@ -23,13 +26,16 @@
 //! `SchDocRecords`, `SchComponentPlacement`; key order and the values
 //! Altium gives a new sheet and a placed part). See issue #648.
 
+pub mod document;
 pub mod netlist;
 pub mod place;
+pub mod project;
 pub mod read;
 pub mod record;
 
 use std::path::Path;
 
+pub use document::{Document, NewGroup, Place};
 pub use place::{FontMap, PlacedPin, Placement, Transform};
 pub use record::{Raw, Record, RAW_PER_UNIT};
 
@@ -147,7 +153,7 @@ impl Font {
             .collect()
     }
 
-    fn push_to(&self, r: &mut Record, n: usize) {
+    pub(crate) fn push_to(&self, r: &mut Record, n: usize) {
         record::push(r, &format!("Size{n}"), &self.size.to_string());
         record::push_int(r, &format!("Rotation{n}"), self.rotation);
         for (set, key) in [
@@ -262,6 +268,119 @@ pub mod colour {
     pub const GRAPHIC: u32 = 0x00FF_0000;
     /// A text frame's or rectangle's fill when none is given: white.
     pub const FRAME_FILL: u32 = 0x00FF_FFFF;
+    /// Off-sheet connectors: red.
+    pub const OFF_SHEET: u32 = 0x0000_00FF;
+    /// A sheet symbol's fill: light green.
+    pub const SHEET_SYMBOL_FILL: u32 = 0x0080_FF80;
+    /// A harness connector's border.
+    pub const HARNESS: u32 = 13_213_327;
+    /// A harness connector's fill.
+    pub const HARNESS_FILL: u32 = 16_511_725;
+    /// A harness entry's border and text.
+    pub const HARNESS_ENTRY: u32 = 7_354_880;
+    /// A signal harness.
+    pub const SIGNAL_HARNESS: u32 = 15_187_117;
+}
+
+/// Sides of a sheet symbol (and a harness connector), in Altium's order
+/// (`TLeftRightSide`, `SCHDOC-FORMAT` §6.16).
+pub const SIDES: &[&str] = &["left", "right", "top", "bottom"];
+
+/// One entry of a sheet symbol (`RECORD=16`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SheetEntry {
+    /// Name; it joins the port of the same name in the child sheet.
+    pub name: String,
+    /// Side of the symbol: 0 left, 1 right, 2 top, 3 bottom.
+    pub side: u8,
+    /// Distance from the symbol's top edge (left and right sides) or left
+    /// edge (top and bottom), raw units.
+    pub distance: Raw,
+    /// I/O type: 0 unspecified, 1 output, 2 input, 3 bidirectional.
+    pub io_type: u8,
+    /// Harness type, for an entry that carries a harness.
+    pub harness_type: String,
+}
+
+/// A sheet symbol (`RECORD=15`) with its entries, designator (32) and file
+/// name (33).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SheetSymbol {
+    /// Top-left corner, raw units.
+    pub location: (Raw, Raw),
+    /// Width (to the right) and height (downwards), raw units.
+    pub size: (Raw, Raw),
+    /// The instance name, e.g. `U_Power`.
+    pub designator: String,
+    /// The child sheet, normally a file name in the project's folder.
+    pub file_name: String,
+    /// Its entries.
+    pub entries: Vec<SheetEntry>,
+}
+
+impl SheetSymbol {
+    /// Where an entry connects (`SCHDOC-FORMAT` §8.1).
+    #[must_use]
+    pub const fn entry_point(&self, entry: &SheetEntry) -> (Raw, Raw) {
+        let (left, top) = self.location;
+        let (width, height) = self.size;
+        let along = entry.distance;
+        match entry.side {
+            1 => (left + width, top - along),
+            2 => (left + along, top),
+            3 => (left + along, top - height),
+            _ => (left, top - along),
+        }
+    }
+}
+
+/// A harness connector (`RECORD=215`, `Additional`), its bundle on the
+/// right, its entries on the left.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HarnessConnector {
+    /// Top-left corner, raw units.
+    pub location: (Raw, Raw),
+    /// Width and height (downwards), raw units.
+    pub size: (Raw, Raw),
+    /// Where the bundle leaves the right edge, below the top, raw units.
+    pub primary_position: Raw,
+    /// The harness type (`*` for none).
+    pub harness_type: String,
+    /// Entries: name and distance below the top, raw units.
+    pub entries: Vec<(String, Raw)>,
+}
+
+impl HarnessConnector {
+    /// Where the bundle connects: on the right edge (`SCHDOC-FORMAT` §8.1).
+    #[must_use]
+    pub const fn bundle_point(&self) -> (Raw, Raw) {
+        (
+            self.location.0 + self.size.0,
+            self.location.1 - self.primary_position,
+        )
+    }
+
+    /// Where an entry `distance` below the top connects: on the left edge.
+    #[must_use]
+    pub const fn entry_point(&self, distance: Raw) -> (Raw, Raw) {
+        (self.location.0, self.location.1 - distance)
+    }
+}
+
+/// `DistanceFromTop` in Altium's 100-mil steps, plus the rest in raw units
+/// (`DistanceFromTop_Frac1`, `SCHDOC-FORMAT` §4.2).
+fn push_distance(r: &mut Record, distance: Raw) {
+    let step = 10 * RAW_PER_UNIT;
+    record::push_int(r, "DistanceFromTop", distance / step);
+    record::push_int(r, "DistanceFromTop_Frac1", distance % step);
+}
+
+/// A distance stored as `DistanceFromTop` and `DistanceFromTop_Frac1`, in
+/// raw units.
+#[must_use]
+pub fn read_distance(r: &Record) -> Raw {
+    record::get_int(r, "DistanceFromTop") * 10 * RAW_PER_UNIT
+        + record::get_int(r, "DistanceFromTop_Frac1")
 }
 
 /// A text frame's text and look.
@@ -309,6 +428,31 @@ impl SchDoc {
         }
     }
 
+    /// An empty sheet whose font table starts as `fonts` (an existing
+    /// sheet's, so that the objects built here can be added to it).
+    #[must_use]
+    pub fn with_fonts(sheet: SheetSettings, fonts: Vec<Font>) -> Self {
+        let mut doc = Self::new(sheet);
+        if !fonts.is_empty() {
+            doc.fonts = fonts;
+        }
+        doc
+    }
+
+    /// The objects built so far, to add to an existing sheet with
+    /// [`Document::insert`]; children name their owner by position in
+    /// their group.
+    #[must_use]
+    pub fn new_groups(&self) -> Vec<NewGroup> {
+        self.groups
+            .iter()
+            .map(|g| NewGroup {
+                additional: g.additional,
+                records: g.records.clone(),
+            })
+            .collect()
+    }
+
     /// The id of `font` in the sheet's table (1-based), adding it when the
     /// sheet lacks it.
     pub fn font_id(&mut self, font: &Font) -> usize {
@@ -347,6 +491,7 @@ impl SchDoc {
     fn add(&mut self, record: Record) {
         self.groups.push(place::Group {
             records: vec![(record, None)],
+            additional: false,
         });
     }
 
@@ -464,7 +609,9 @@ impl SchDoc {
     /// `width` long (raw units). `io_type` is 0 unspecified, 1 output, 2
     /// input, 3 bidirectional. `arrows` is 0 none, 1 left, 2 right, 3 both;
     /// on a vertical port (Altium's styles 4 to 7) 0 none, 1 top, 2
-    /// bottom, 3 both.
+    /// bottom, 3 both. `harness_type` (empty for none) makes it a harness
+    /// port.
+    #[allow(clippy::too_many_arguments)]
     pub fn add_port(
         &mut self,
         at: (Raw, Raw),
@@ -473,6 +620,7 @@ impl SchDoc {
         arrows: u8,
         width: Raw,
         vertical: bool,
+        harness_type: &str,
     ) {
         let mut r = record::new_record("18");
         record::push(&mut r, "OwnerPartId", "-1");
@@ -487,6 +635,9 @@ impl SchDoc {
         record::push_int(&mut r, "AreaColor", i64::from(colour::PORT_FILL));
         record::push_int(&mut r, "TextColor", i64::from(colour::POWER));
         record::push_text(&mut r, "Name", name);
+        if !harness_type.is_empty() {
+            record::push_text(&mut r, "HarnessType", harness_type);
+        }
         record::push(&mut r, "UniqueID", &crate::util::generate_unique_id());
         record::push_coord(&mut r, "Height", RAW_PER_UNIT * 10);
         self.add(r);
@@ -614,6 +765,221 @@ impl SchDoc {
         self.add(r);
     }
 
+    /// Adds a sheet symbol with its entries, designator and file name
+    /// (`SCHDOC-FORMAT` §6.15, §6.16, §6.32, §6.33): the designator 10
+    /// units above the top-left corner and the file name on it, as Altium
+    /// places them.
+    pub fn add_sheet_symbol(&mut self, symbol: &SheetSymbol) {
+        let (x, y) = symbol.location;
+        let mut r = record::new_record("15");
+        record::push(&mut r, "OwnerPartId", "-1");
+        record::push_coord(&mut r, "Location.X", x);
+        record::push_coord(&mut r, "Location.Y", y);
+        record::push_coord(&mut r, "XSize", symbol.size.0);
+        record::push_coord(&mut r, "YSize", symbol.size.1);
+        record::push_int(&mut r, "Color", i64::from(colour::POWER));
+        record::push_int(&mut r, "AreaColor", i64::from(colour::SHEET_SYMBOL_FILL));
+        record::push(&mut r, "IsSolid", "T");
+        record::push(&mut r, "UniqueID", &crate::util::generate_unique_id());
+        record::push(&mut r, "SymbolType", "Normal");
+        let mut records = vec![(r, None)];
+        for (n, entry) in symbol.entries.iter().enumerate() {
+            let mut e = record::new_record("16");
+            if n > 0 {
+                record::push(&mut e, "IndexInSheet", &n.to_string());
+            }
+            record::push(&mut e, "OwnerPartId", "-1");
+            if entry.side % 4 != 0 {
+                record::push_int(&mut e, "Side", i64::from(entry.side % 4));
+            }
+            push_distance(&mut e, entry.distance);
+            record::push_int(&mut e, "Color", i64::from(colour::POWER));
+            record::push_int(&mut e, "AreaColor", i64::from(colour::PORT_FILL));
+            record::push_int(&mut e, "TextColor", i64::from(colour::POWER));
+            record::push(&mut e, "TextFontID", "1");
+            record::push(&mut e, "TextStyle", "Full");
+            record::push_text(&mut e, "Name", &entry.name);
+            if !entry.harness_type.is_empty() {
+                record::push_text(&mut e, "HarnessType", &entry.harness_type);
+            }
+            record::push(&mut e, "UniqueID", &crate::util::generate_unique_id());
+            record::push_int(&mut e, "IOType", i64::from(entry.io_type % 4));
+            record::push(&mut e, "ArrowKind", "Block & Triangle");
+            records.push((e, Some(0)));
+        }
+        for (kind, text, at) in [
+            ("32", &symbol.designator, (x, y + 10 * RAW_PER_UNIT)),
+            ("33", &symbol.file_name, (x, y)),
+        ] {
+            let mut t = record::new_record(kind);
+            record::push(&mut t, "IndexInSheet", "-1");
+            record::push(&mut t, "OwnerPartId", "-1");
+            record::push_coord(&mut t, "Location.X", at.0);
+            record::push_coord(&mut t, "Location.Y", at.1);
+            record::push_int(&mut t, "Color", i64::from(colour::WIRE));
+            record::push(&mut t, "FontID", "1");
+            record::push_text(&mut t, "Text", text);
+            record::push(&mut t, "UniqueID", &crate::util::generate_unique_id());
+            records.push((t, Some(0)));
+        }
+        self.groups.push(place::Group {
+            records,
+            additional: false,
+        });
+    }
+
+    /// Adds an off-sheet connector (`RECORD=17` with
+    /// `IsCrossSheetConnector=T`, `SCHDOC-FORMAT` §6.17) for net `net` at
+    /// `at`; `right` selects the right-pointing style, `orientation` turns
+    /// it (0 right, 1 up, 2 left, 3 down).
+    pub fn add_off_sheet_connector(
+        &mut self,
+        at: (Raw, Raw),
+        net: &str,
+        right: bool,
+        orientation: u8,
+    ) {
+        let mut r = record::new_record("17");
+        record::push(&mut r, "OwnerPartId", "-1");
+        if right {
+            record::push(&mut r, "Style", "1");
+        }
+        record::push(&mut r, "ShowNetName", "T");
+        record::push_coord(&mut r, "Location.X", at.0);
+        record::push_coord(&mut r, "Location.Y", at.1);
+        if !orientation.is_multiple_of(4) {
+            record::push_int(&mut r, "Orientation", i64::from(orientation % 4));
+        }
+        record::push_int(&mut r, "Color", i64::from(colour::OFF_SHEET));
+        record::push(&mut r, "FontID", "1");
+        record::push_text(&mut r, "Text", net);
+        record::push(&mut r, "IsCrossSheetConnector", "T");
+        record::push(&mut r, "UniqueID", &crate::util::generate_unique_id());
+        self.add(r);
+    }
+
+    /// Adds a bus through `points` (raw units, `SCHDOC-FORMAT` §6.26).
+    ///
+    /// # Errors
+    ///
+    /// A bus with fewer than two points.
+    pub fn add_bus(&mut self, points: &[(Raw, Raw)]) -> AltiumResult<()> {
+        if points.len() < 2 {
+            return Err(AltiumError::InvalidParameter {
+                name: "buses".to_string(),
+                message: "a bus needs at least two points".to_string(),
+            });
+        }
+        let mut head = Record::new();
+        record::push(&mut head, "OwnerPartId", "-1");
+        record::push(&mut head, "LineWidth", "1");
+        record::push_int(&mut head, "Color", i64::from(colour::WIRE));
+        // A bus keeps its UniqueID after its points.
+        let mut tail = Record::new();
+        record::push(&mut tail, "UniqueID", &crate::util::generate_unique_id());
+        self.add_point_list("26", &head, points, &tail);
+        Ok(())
+    }
+
+    /// Adds a bus entry from `a` to `b` (`SCHDOC-FORMAT` §6.37): one end on
+    /// a bus, the other on a wire.
+    pub fn add_bus_entry(&mut self, a: (Raw, Raw), b: (Raw, Raw)) {
+        let mut r = record::new_record("37");
+        record::push(&mut r, "OwnerPartId", "-1");
+        record::push(&mut r, "UniqueID", &crate::util::generate_unique_id());
+        record::push_coord(&mut r, "Location.X", a.0);
+        record::push_coord(&mut r, "Location.Y", a.1);
+        record::push_coord(&mut r, "Corner.X", b.0);
+        record::push_coord(&mut r, "Corner.Y", b.1);
+        record::push(&mut r, "LineWidth", "1");
+        record::push_int(&mut r, "Color", i64::from(colour::WIRE));
+        self.add(r);
+    }
+
+    /// Adds a harness connector to the `Additional` stream with its entries
+    /// and its harness-type label (`SCHDOC-FORMAT` §6.215 to §6.217). The
+    /// bundle leaves the right edge (`HarnessConnectorSide=1`); the entries
+    /// sit on the left edge.
+    pub fn add_harness_connector(&mut self, connector: &HarnessConnector) {
+        let (x, y) = connector.location;
+        let mut r = record::new_record("215");
+        record::push(&mut r, "OwnerPartId", "-1");
+        record::push_coord(&mut r, "Location.X", x);
+        record::push_coord(&mut r, "Location.Y", y);
+        record::push_coord(&mut r, "XSize", connector.size.0);
+        record::push_coord(&mut r, "YSize", connector.size.1);
+        record::push(&mut r, "LineWidth", "1");
+        record::push_int(&mut r, "Color", i64::from(colour::HARNESS));
+        record::push_int(&mut r, "AreaColor", i64::from(colour::HARNESS_FILL));
+        record::push_coord(
+            &mut r,
+            "PrimaryConnectionPosition",
+            connector.primary_position,
+        );
+        record::push(&mut r, "HarnessConnectorSide", "1");
+        record::push(&mut r, "UniqueID", &crate::util::generate_unique_id());
+        let mut records = vec![(r, None)];
+        for (n, (name, distance)) in connector.entries.iter().enumerate() {
+            let mut e = record::new_record("216");
+            if n > 0 {
+                record::push(&mut e, "IndexInSheet", &n.to_string());
+            }
+            record::push(&mut e, "OwnerPartId", "-1");
+            push_distance(&mut e, *distance);
+            record::push_int(&mut e, "Color", i64::from(colour::HARNESS_ENTRY));
+            record::push_int(&mut e, "AreaColor", i64::from(colour::PORT_FILL));
+            record::push_int(&mut e, "TextColor", i64::from(colour::HARNESS_ENTRY));
+            record::push(&mut e, "TextFontID", "1");
+            record::push(&mut e, "TextStyle", "Full");
+            record::push_text(&mut e, "Name", name);
+            record::push(&mut e, "UniqueID", &crate::util::generate_unique_id());
+            records.push((e, Some(0)));
+        }
+        // One type label, outside the sheet's list, holds the type (§6.217).
+        let mut t = record::new_record("217");
+        record::push(&mut t, "IndexInSheet", "-1");
+        record::push(&mut t, "OwnerPartId", "-1");
+        record::push_coord(&mut t, "Location.X", x);
+        record::push_coord(&mut t, "Location.Y", y + 2 * RAW_PER_UNIT);
+        record::push_int(&mut t, "Color", i64::from(colour::WIRE));
+        record::push(&mut t, "FontID", "1");
+        let harness_type = if connector.harness_type.is_empty() {
+            "*"
+        } else {
+            connector.harness_type.as_str()
+        };
+        record::push_text(&mut t, "Text", harness_type);
+        record::push(&mut t, "UniqueID", &crate::util::generate_unique_id());
+        records.push((t, Some(0)));
+        self.groups.push(place::Group {
+            records,
+            additional: true,
+        });
+    }
+
+    /// Adds a signal harness through `points` to the `Additional` stream
+    /// (`SCHDOC-FORMAT` §6.218).
+    ///
+    /// # Errors
+    ///
+    /// A harness with fewer than two points.
+    pub fn add_signal_harness(&mut self, points: &[(Raw, Raw)]) -> AltiumResult<()> {
+        if points.len() < 2 {
+            return Err(AltiumError::InvalidParameter {
+                name: "signal_harnesses".to_string(),
+                message: "a signal harness needs at least two points".to_string(),
+            });
+        }
+        let mut head = Record::new();
+        record::push(&mut head, "OwnerPartId", "-1");
+        record::push(&mut head, "LineWidth", "2");
+        record::push_int(&mut head, "Color", i64::from(colour::SIGNAL_HARNESS));
+        let mut tail = Record::new();
+        record::push(&mut tail, "UniqueID", &crate::util::generate_unique_id());
+        self.add_point_list_to("218", &head, points, &tail, true);
+        Ok(())
+    }
+
     /// Adds a record of type `kind` with a point list: `head` (owner and
     /// style keys), the points, then `tail`.
     ///
@@ -627,6 +993,19 @@ impl SchDoc {
     /// continuations on load and writes them anew on save (`SCHDOC-FORMAT`
     /// §4.3, Altium's own 60-point sheet `G_POLY60`).
     fn add_point_list(&mut self, kind: &str, head: &Record, points: &[(Raw, Raw)], tail: &Record) {
+        self.add_point_list_to(kind, head, points, tail, false);
+    }
+
+    /// As [`Self::add_point_list`], in the `Additional` stream when
+    /// `additional`.
+    fn add_point_list_to(
+        &mut self,
+        kind: &str,
+        head: &Record,
+        points: &[(Raw, Raw)],
+        tail: &Record,
+        additional: bool,
+    ) {
         const MAX: usize = 50;
         fn push_points(r: &mut Record, points: &[(Raw, Raw)]) {
             record::push(r, "LocationCount", &points.len().min(MAX).to_string());
@@ -650,8 +1029,12 @@ impl SchDoc {
         main.extend(head.iter().cloned());
         push_points(&mut main, points);
         main.extend(tail.iter().cloned());
-        self.add(main);
+        let mut group = place::Group {
+            records: vec![(main, None)],
+            additional,
+        };
         if !long {
+            self.groups.push(group);
             return;
         }
         let mut start = MAX - 1;
@@ -663,9 +1046,12 @@ impl SchDoc {
             chunk.extend(head.iter().cloned());
             push_points(&mut chunk, &points[start..end]);
             chunk.extend(tail.iter().cloned());
-            self.add(chunk);
+            group.records.push((chunk, None));
             start = end - 1;
         }
+        // The continuations stay with their main record: top-level records
+        // of one group, as an edit keeps them together.
+        self.groups.push(group);
     }
 
     /// The sheet record (`RECORD=31`), in the key order Altium writes it.
@@ -716,7 +1102,7 @@ impl SchDoc {
     }
 
     /// A sheet parameter's record: hidden, read-only name, `*` for no value.
-    fn sheet_parameter(name: &str, value: &str, standard: bool) -> Record {
+    pub(crate) fn sheet_parameter(name: &str, value: &str, standard: bool) -> Record {
         let mut r = record::new_record("41");
         record::push(&mut r, "OwnerPartId", "-1");
         record::push(&mut r, "Color", "8388608");
@@ -735,7 +1121,24 @@ impl SchDoc {
     /// record, the sheet parameters, then each object with its children.
     #[must_use]
     pub fn records(&self) -> Vec<Record> {
+        self.streams().0
+    }
+
+    /// The records of the `Additional` stream after its header (harness
+    /// objects), numbered from 0 in that stream.
+    #[must_use]
+    pub fn additional_records(&self) -> Vec<Record> {
+        self.streams().1
+    }
+
+    /// The records of both streams. Top-level objects of either stream
+    /// share one `IndexInSheet` sequence, in the order they were added
+    /// (`SCHDOC-FORMAT` §5.3); a child names its owner by its index in its
+    /// own stream, flagged `OwnerIndexAdditionalList` in `Additional`
+    /// (§5.2).
+    fn streams(&self) -> (Vec<Record>, Vec<Record>) {
         let mut out = vec![self.sheet_record()];
+        let mut additional: Vec<Record> = Vec::new();
         let mut index_in_sheet: i64 = 0;
         let mut on_sheet = |mut r: Record, out: &mut Vec<Record>| {
             // A record outside the sheet's list (IndexInSheet=-1) takes no
@@ -769,24 +1172,32 @@ impl SchDoc {
         }
 
         for group in &self.groups {
-            let base = out.len();
+            let stream = if group.additional {
+                &mut additional
+            } else {
+                &mut out
+            };
+            let base = stream.len();
             for (r, owner) in &group.records {
                 match owner {
-                    None => on_sheet(r.clone(), &mut out),
+                    None => on_sheet(r.clone(), stream),
                     Some(owner) => {
                         let mut r = r.clone();
                         record::remove(&mut r, "OwnerIndex");
-                        record::insert_after_type(
-                            &mut r,
-                            "OwnerIndex",
-                            &(base + owner).to_string(),
-                        );
-                        out.push(r);
+                        record::remove(&mut r, "OwnerIndexAdditionalList");
+                        if group.additional {
+                            record::insert_after_type(&mut r, "OwnerIndexAdditionalList", "T");
+                        }
+                        let owner = base + owner;
+                        if !group.additional || owner != 0 {
+                            record::insert_after_type(&mut r, "OwnerIndex", &owner.to_string());
+                        }
+                        stream.push(r);
                     }
                 }
             }
         }
-        out
+        (out, additional)
     }
 
     /// The `FileHeader` stream: the header record, then [`Self::records`].
@@ -825,8 +1236,17 @@ impl SchDoc {
         let mut storage = Vec::new();
         write_text_record(&mut storage, "|HEADER=Icon storage")?;
         crate::altium::write_stream(&mut cfb, "/Storage", &storage)?;
+        let records = self.additional_records();
         let mut additional = Vec::new();
-        write_text_record(&mut additional, &format!("|HEADER={FILE_HEADER}"))?;
+        let header = if records.is_empty() {
+            format!("|HEADER={FILE_HEADER}")
+        } else {
+            format!("|HEADER={FILE_HEADER}|Weight={}", records.len())
+        };
+        write_text_record(&mut additional, &header)?;
+        for r in &records {
+            write_text_record(&mut additional, &record::to_text(r))?;
+        }
         crate::altium::write_stream(&mut cfb, "/Additional", &additional)?;
         cfb.flush()
             .map_err(|e| AltiumError::invalid_ole(format!("Failed to flush OLE file: {e}")))?;

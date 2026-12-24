@@ -22,6 +22,10 @@ pub struct SheetRecords {
     pub records: Vec<Record>,
     /// Records stored in binary rather than as text, skipped.
     pub binary_records: usize,
+    /// The records of the `Additional` stream after its header (harness
+    /// objects, `SCHDOC-FORMAT` §2.3), numbered from 0; empty when the
+    /// file has none.
+    pub additional: Vec<Record>,
 }
 
 impl SheetRecords {
@@ -47,7 +51,51 @@ impl SheetRecords {
         let data = crate::altium::read_stream_opt(&mut cfb, "/FileHeader").ok_or_else(|| {
             AltiumError::invalid_ole("no FileHeader stream: not a schematic document")
         })?;
-        Self::parse(&data)
+        let mut out = Self::parse(&data)?;
+        if let Some(data) = crate::altium::read_stream_opt(&mut cfb, "/Additional") {
+            out.additional = Self::parse_additional(&data);
+        }
+        Ok(out)
+    }
+
+    /// Parses an `Additional` stream: its text records after the header.
+    /// A stream cut short keeps the records read so far.
+    #[must_use]
+    pub fn parse_additional(data: &[u8]) -> Vec<Record> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        let mut first = true;
+        while let Some(frame) = data.get(at..at + 4) {
+            let length =
+                usize::from(frame[0]) | usize::from(frame[1]) << 8 | usize::from(frame[2]) << 16;
+            let Some(body) = data.get(at + 4..at + 4 + length) else {
+                break;
+            };
+            at += 4 + length;
+            if std::mem::take(&mut first) || frame[3] != 0 {
+                continue;
+            }
+            out.push(record::parse(&crate::altium::decode_windows1252(body)));
+        }
+        out
+    }
+
+    /// The owner of an `Additional` record in that stream, or `None` for
+    /// an object of the sheet (`SCHDOC-FORMAT` §5.2).
+    #[must_use]
+    pub fn additional_owner(r: &Record) -> Option<usize> {
+        if !record::get_bool(r, "OwnerIndexAdditionalList") {
+            return None;
+        }
+        usize::try_from(record::get_int(r, "OwnerIndex")).ok()
+    }
+
+    /// The `Additional` records owned by record `index` of that stream.
+    pub fn additional_children(&self, index: usize) -> impl Iterator<Item = (usize, &Record)> {
+        self.additional
+            .iter()
+            .enumerate()
+            .filter(move |(_, r)| Self::additional_owner(r) == Some(index))
     }
 
     /// Parses a `FileHeader` stream.

@@ -11,7 +11,7 @@ Every tool the **altium-designer-mcp** server exposes, rendered from the tool
 definitions served over `tools/list`. Coordinates are millimetres for `.PcbLib`
 footprints and schematic units (10 units = 1 grid square) for `.SchLib` symbols.
 
-_37 tools._
+_40 tools._
 
 ## `read_pcblib`
 
@@ -373,12 +373,13 @@ operation inside Altium Designer (Project > Compile Integrated Library).
 
 **Write a schematic sheet** — writes files (a backup is taken first)
 
-Write a schematic sheet (.SchDoc): place symbols from .SchLib files and draw wires, net labels, power ports, ports, junctions, No-ERC markers and text. The agent gives
-every coordinate, in schematic units (10 = 100 mil, y up, origin at the sheet's bottom left). A symbol is placed with its origin at x, y, turned anticlockwise by
-rotation, then mirrored left to right. Altium connects objects only where their points meet exactly: end a wire on a pin's tip, put a net label or power port on a wire
-vertex or a pin tip, and add a junction where a wire ends on another wire's middle. The response lists every placed pin's body_end and tip on the sheet, the nets the
-geometry makes, unconnected pins and warnings (dangling wire ends, floating labels, off-grid points, names in conflict). Use dry_run to get pin tips before drawing wires.
-This creates a new sheet; it does not edit an existing one (overwrite replaces it whole, keeping a .bak). Compile and run ERC in Altium Designer afterwards.
+Write a schematic sheet (.SchDoc): place symbols from .SchLib files and draw wires, net labels, power ports, ports, junctions, No-ERC markers and text, sheet symbols with
+entries, off-sheet connectors, buses and bus entries, harness connectors and signal harnesses. The agent gives every coordinate, in schematic units (10 = 100 mil, y up,
+origin at the sheet's bottom left). A symbol is placed with its origin at x, y, turned anticlockwise by rotation, then mirrored left to right. Altium connects objects
+only where their points meet exactly: end a wire on a pin's tip, put a net label or power port on a wire vertex or a pin tip, and add a junction where a wire ends on
+another wire's middle. The response lists every placed pin's body_end and tip on the sheet, the nets the geometry makes, unconnected pins and warnings (dangling wire
+ends, floating labels, off-grid points, names in conflict). Use dry_run to get pin tips before drawing wires. This creates a new sheet (overwrite replaces it whole,
+keeping a .bak); edit_schdoc changes an existing one, and write_prjpcb groups sheets into a project. Compile and run ERC in Altium Designer afterwards.
 
 **Example**
 
@@ -448,18 +449,24 @@ This creates a new sheet; it does not edit an existing one (overwrite replaces i
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
+| `bus_entries` | array<object> | no | Bus entries: one end on a bus, the other on a wire end (usually 10 units apart in x and y) |
+| `buses` | array<object> | no | Buses. A bus carries no net itself: name it with a net label such as D[0..7] on it, and its members by labels D0 … D7 on the wires at its bus entries. |
 | `components` | array<object> | no | Symbols to place. Each placed unit of a multi-unit part is its own item with the same designator. |
 | `dry_run` | boolean | no | Place everything and report pins, nets and warnings without writing the file |
 | `filepath` | string | yes | Path of the .SchDoc to write |
+| `harness_connectors` | array<object> | no | Harness connectors: entries on the left edge (wires end there), the bundle leaving the right edge at primary_position below the top (a signal harness starts there) |
 | `junctions` | array<object> | no | Junction dots: join the wires that pass through the point |
 | `lines` | array<object> | no | Graphic lines (no electrical meaning) |
 | `net_labels` | array<object> | no | Net labels; the label connects at x, y (on a wire or a pin tip). |
 | `no_erc` | array<object> | no | No-ERC markers, e.g. on a pin tip left unconnected on purpose |
+| `off_sheet_connectors` | array<object> | no | Off-sheet connectors: join same-named nets on other sheets of a flat design, and name the net they touch |
 | `overwrite` | boolean | no | Replace an existing file (a timestamped .bak is kept). Default false: an existing file is refused. |
 | `ports` | array<object> | no | Ports; a port connects at either end: (x, y) and (x + width, y), or (x, y + width) when vertical. Ports join same-named ports but do not name nets (Altium's default). |
 | `power_ports` | array<object> | no | Power ports; ports of the same net name are one net. |
 | `rectangles` | array<object> | no | Graphic rectangles (no electrical meaning) |
 | `sheet` | object | no | Sheet settings. Default: A4 landscape, 10-unit grids, border and title block on. |
+| `sheet_symbols` | array<object> | no | Sheet symbols: blocks standing for a child sheet. An entry connects at its hot spot on the symbol's edge (left: x, y - distance; right: x + width, y - distance; top: x + distance, y; bottom: x + distance, y - height) and joins the same-named port in the child sheet. |
+| `signal_harnesses` | array<object> | no | Signal harnesses: from a harness connector's bundle point to a harness port or sheet entry |
 | `text_frames` | array<object> | no | Text frames: notes in a box, several lines |
 | `texts` | array<object> | no | Free text, no electrical meaning |
 | `wires` | array<object> | no | Wires. A wire connects at its vertices; points must be distinct in sequence. |
@@ -470,10 +477,11 @@ This creates a new sheet; it does not edit an existing one (overwrite replaces i
 
 Read a schematic sheet (.SchDoc), one Altium saved or one write_schdoc wrote, in the JSON shape write_schdoc takes: sheet settings and parameters, components (library
 name, designator, comment, placement, parameters, footprint and, unless include_pins is false, each pin's body_end and tip on the sheet), wires, net labels, power ports,
-ports, junctions, No-ERC markers, texts, lines, rectangles and text frames. Objects of other kinds (sheet symbols, buses, harnesses, images, …) are counted under
-other_objects. It also returns the nets the geometry makes, unconnected pins and the same warnings write_schdoc gives, using Altium's default project options: net labels
-name nets before power ports, ports do not name nets, and nets are worked out within this sheet only. To write a sheet back, give each component its library_path
-(reported only when the sheet records one).
+ports, junctions, No-ERC markers, texts, lines, rectangles, text frames, sheet symbols with their entries, off-sheet connectors, buses, bus entries, harness connectors
+and signal harnesses. Each object carries its index (additional_index for harness objects), which edit_schdoc takes. Objects of other kinds (images, notes, …) are counted
+under other_objects. It also returns the nets the geometry makes, bus labels, unconnected pins and the same warnings write_schdoc gives, using Altium's default project
+options: net labels name nets before off-sheet connectors, power ports and sheet entries, ports do not name nets, and nets are worked out within this sheet only
+(read_prjpcb joins the sheets of a project). To write a sheet back, give each component its library_path (reported only when the sheet records one).
 
 **Example**
 
@@ -492,6 +500,132 @@ name nets before power ports, ports do not name nets, and nets are worked out wi
 | --- | --- | --- | --- |
 | `filepath` | string | yes | Path of the .SchDoc to read |
 | `include_pins` | boolean | no | List each component's pins (default true); false keeps a large sheet's answer short, nets still listed |
+
+## `edit_schdoc`
+
+**Edit a schematic sheet** — writes files (a backup is taken first)
+
+Edit an existing schematic sheet (.SchDoc), one Altium saved or one this server wrote. Every record the edit does not touch is written back byte for byte, unknown keys
+included. Select objects by the index (or additional_index, for harness objects) that read_schdoc reports, or components by designator; every selector refers to the file
+as read. Changes apply in the order set (texts, designators, comments, parameters, a sheet symbol's file name), move (objects with all their parts, by dx, dy schematic
+units), delete (objects with their children), then add (the same object lists write_schdoc takes). The response gives the nets after the edit, net_changes (pins whose net
+changed, nets added or removed), added components' pins, unconnected pins and warnings. Pass output_path to write a copy instead of replacing the file (a replaced file
+keeps a .bak). Moving a component does not drag the wires on its pins: move or redraw them too, and check net_changes. Compile and run ERC in Altium Designer afterwards.
+
+**Example**
+
+```json
+{
+    "arguments": {
+        "add": {
+            "net_labels": [
+                {
+                    "text": "EN",
+                    "x": 320,
+                    "y": 430
+                }
+            ]
+        },
+        "delete": [
+            {
+                "index": 61
+            }
+        ],
+        "filepath": "./Power.SchDoc",
+        "move": [
+            {
+                "dx": 10,
+                "dy": 0,
+                "index": 52
+            }
+        ],
+        "set": [
+            {
+                "comment": "4k7",
+                "designator": "R1",
+                "parameters": {
+                    "Tolerance": "1%"
+                }
+            }
+        ]
+    },
+    "name": "edit_schdoc"
+}
+```
+
+**Parameters**
+
+| Name | Type | Required | Description |
+| --- | --- | --- | --- |
+| `add` | object | no | Objects to add, as in write_schdoc |
+| `delete` | array<object> | no | Objects to delete, with their children |
+| `dry_run` | boolean | no | Report what the edit gives without writing |
+| `filepath` | string | yes | Path of the .SchDoc to edit |
+| `include_pins` | boolean | no | Also list every component on the sheet after the edit, with its pins (default false) |
+| `move` | array<object> | no | Objects to move |
+| `output_path` | string | no | Write the result here instead (a .SchDoc); default: replace filepath |
+| `set` | array<object> | no | Changes to existing objects |
+| `sheet_parameters` | object | no | Sheet parameters to set, name: text; a new name is added |
+
+## `write_prjpcb`
+
+**Write a PCB project** — writes files (a backup is taken first)
+
+Write a PCB project (.PrjPcb) listing its documents (schematic sheets, and any others such as a .PcbDoc), each stored relative to the project file. options sets the
+net-naming project options (default: Altium's defaults); Altium fills in every other setting when it opens the project. A sheet with sheet symbols makes a hierarchical
+design: list every child sheet too. Check the result with read_prjpcb.
+
+**Example**
+
+```json
+{
+    "arguments": {
+        "documents": [
+            "./Top.SchDoc",
+            "./Power.SchDoc"
+        ],
+        "filepath": "./Board.PrjPcb"
+    },
+    "name": "write_prjpcb"
+}
+```
+
+**Parameters**
+
+| Name | Type | Required | Description |
+| --- | --- | --- | --- |
+| `documents` | array<string> | yes | The project's documents, in order |
+| `filepath` | string | yes | Path of the .PrjPcb to write |
+| `options` | object | no | Net-naming options (omitted: Altium's default) |
+| `overwrite` | boolean | no | Replace an existing file (a timestamped .bak is kept). Default false. |
+
+## `read_prjpcb`
+
+**Read a PCB project and its nets** — read-only
+
+Read a PCB project (.PrjPcb): its documents, net-naming options and sheet hierarchy, and the nets of all its schematic sheets joined, as Altium's default (Automatic)
+net-identifier scope joins them. Without sheet symbols the project is flat: ports, off-sheet connectors and power ports join same-named nets across sheets, net labels
+stay on their sheet. With sheet symbols it is hierarchical: each sheet entry joins the same-named port of its child sheet (a sheet used by two symbols is two instances,
+its pins given with the instance path), bus-range entries join their member nets, and power ports stay global. Warnings list entries without a port, ports without an
+entry, missing sheets, designators used twice and each sheet's own findings. This is a check before Altium compiles the project, not a replacement for its compile and
+ERC.
+
+**Example**
+
+```json
+{
+    "arguments": {
+        "filepath": "./Board.PrjPcb"
+    },
+    "name": "read_prjpcb"
+}
+```
+
+**Parameters**
+
+| Name | Type | Required | Description |
+| --- | --- | --- | --- |
+| `filepath` | string | yes | Path of the .PrjPcb to read |
 
 ## `delete_component`
 
