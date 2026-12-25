@@ -721,6 +721,16 @@ The indices in the following streams are zero-based primitive positions.
   `SharedUnion` links the pad to one solder and two paste regions.
   Both streams start with a little-endian record count followed by
   length-prefixed, NUL-terminated parameter strings.
+- A pad may be custom on one mask layer only. Pad 2 of `TWO_CUSTOM_PADS`
+  in the [second sample](../scripts/samples/manual/test_pads_two_custom.PcbLib)
+  has a custom solder opening and paste on Rule. Only its solder expansion
+  holds the sentinel, `CustomMaskShapes` lists `TOPSOLDER` alone, and
+  `SharedUnion` links only the solder region. Its copper region keeps a
+  `TYPE=Mask` record that gives the custom side `EXPANSIONMODE=None` and the
+  other side `EXPANSIONMODE=Manual` with the pad's manual offset (zero for a
+  rule, as in the rule example). A pad custom on both layers has no such
+  record. The cached solder expansion after the custom-shape flag is zero
+  whenever the solder side is custom.
 
 **Stack modes (@62):**
 

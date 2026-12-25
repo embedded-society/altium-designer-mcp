@@ -881,12 +881,13 @@ fn build_pad_extended_tail(pad: &Pad) -> Vec<u8> {
 }
 
 /// AD26 mirrors the solder expansion at 121 and marks a custom opening at
-/// 120. Preserve the unrelated tail bytes when converting an existing pad.
-pub(super) fn set_custom_pad_mask(pad: &mut Pad, custom: bool) {
+/// 120. A custom solder opening mirrors 0. Preserve the unrelated tail bytes
+/// when converting an existing pad.
+pub(super) fn set_custom_pad_mask(pad: &mut Pad, custom: bool, custom_solder: bool) {
     let mut tail = build_pad_extended_tail(pad);
     let start = PAD_EXTENDED_TAIL_START;
     tail[120 - start] = u8::from(custom);
-    let cache = if custom {
+    let cache = if custom_solder {
         0.0
     } else {
         pad.solder_mask_expansion.unwrap_or_default()

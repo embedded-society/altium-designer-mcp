@@ -56,9 +56,11 @@ anchor for a custom pad.
   accepts up to 4,096 vertices including its holes.
 - For rule-based openings omit the mask settings. For manual expansion set
   `solder_mask_expansion` and `paste_mask_expansion` on the pad in mm.
-  For independent openings supply both `custom_shape.solder_mask` and
-  `custom_shape.paste_mask`. Each is an array of polygons with an `outline`
-  and optional `holes`, so a single land can have several paste windows.
+  For independent openings supply `custom_shape.solder_mask`,
+  `custom_shape.paste_mask` or both. Each is an array of polygons with an
+  `outline` and optional `holes`, so a single land can have several paste
+  windows. A layer you leave out keeps the pad's rule or manual expansion,
+  so paste windows can sit inside a rule-based solder mask opening.
 - To convert an existing pad, pass `{"custom_shape":{"region_index":0}}`
   as the `updates` in `update_pad`. This links the first unclaimed copper
   region at index 0 on the pad layer. Indices start at zero. Use `dry_run`

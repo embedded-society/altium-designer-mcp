@@ -137,6 +137,17 @@ impl Footprint {
                 .position(|&slot| slot == (kind, i))
                 .expect("write_sequence includes every primitive")
         };
+        // Each mask layer is custom only when it has openings. AD 26.12.2
+        // stores a pad with a custom solder opening and rule paste (pad 2 of
+        // TWO_CUSTOM_PADS in test_pads.PcbLib) with one SPM entry and the
+        // paste expansion left on its rule.
+        let on = |layers: [Layer; 2]| {
+            openings
+                .iter()
+                .any(|&i| layers.contains(&self.regions[i].layer))
+        };
+        let solder = on([Layer::TopSolder, Layer::BottomSolder]);
+        let paste = on([Layer::TopPaste, Layer::BottomPaste]);
         let pad = &mut self.pads[index];
         pad.width = super::units::MM_PER_MIL;
         pad.height = pad.width;
@@ -145,9 +156,10 @@ impl Footprint {
         pad.raw_size_shape_block = None;
         pad.raw_size_shape_basis = None;
         let streams = &mut self.carried_streams;
-        if openings.is_empty() {
+        // With both layers custom, AD 26.12.2 writes no region mask entry.
+        if !(solder && paste) {
             let r = position(PrimitiveKind::Region, region);
-            let record = expansion_record(pad, r);
+            let record = expansion_record(pad, r, solder, paste);
             let mut data = take_stream(streams, EXT);
             let mut count = 0u32;
             let mut offset = 0;
@@ -167,25 +179,37 @@ impl Footprint {
             take_stream(streams, HEADER);
             streams.push((HEADER.into(), (count + 1).to_le_bytes().to_vec()));
             streams.push((EXT.into(), data));
-        } else {
+        }
+        if solder || paste {
             // AD 26.12.2 test_pads.PcbLib suppresses the ordinary openings
             // with this sentinel (-999989999 internal units).
-            let sentinel = super::units::to_mm(-999_989_999);
-            pad.solder_mask_expansion = Some(sentinel);
-            pad.paste_mask_expansion = Some(sentinel);
-            pad.solder_mask_expansion_mode = MaskExpansionMode::Manual;
-            pad.paste_mask_expansion_mode = MaskExpansionMode::Manual;
+            let sentinel = Some(super::units::to_mm(-999_989_999));
+            if solder {
+                pad.solder_mask_expansion = sentinel;
+                pad.solder_mask_expansion_mode = MaskExpansionMode::Manual;
+            }
+            if paste {
+                pad.paste_mask_expansion = sentinel;
+                pad.paste_mask_expansion_mode = MaskExpansionMode::Manual;
+            }
             let side = if pad.layer == Layer::TopLayer {
                 "TOP"
             } else {
                 "BOTTOM"
             };
             let p = position(PrimitiveKind::Pad, index);
-            let mask = format!(
-                "|PRIMITIVEINDEX={p}\
-                 |SPM0.LAYER={side}PASTE|SPM0.SHAPE=CUSTOM|SPM0.XSIZE=0|SPM0.YSIZE=0\
-                 |SPM1.LAYER={side}SOLDER|SPM1.SHAPE=CUSTOM|SPM1.XSIZE=0|SPM1.YSIZE=0"
-            );
+            // Paste first, as Altium lists them.
+            let mut mask = format!("|PRIMITIVEINDEX={p}");
+            for (n, layer) in [(paste, "PASTE"), (solder, "SOLDER")]
+                .into_iter()
+                .filter_map(|(custom, layer)| custom.then_some(layer))
+                .enumerate()
+            {
+                let _ = write!(
+                    mask,
+                    "|SPM{n}.LAYER={side}{layer}|SPM{n}.SHAPE=CUSTOM|SPM{n}.XSIZE=0|SPM{n}.YSIZE=0"
+                );
+            }
             let mut union = format!(
                 "|PRIMITIVEINDEX={p}|OBJECTID=Pad|PRIMITIVESCOUNT={}",
                 openings.len()
@@ -197,7 +221,7 @@ impl Footprint {
             append_counted(streams, MASK, &mask)?;
             append_counted(streams, UNION, &union)?;
         }
-        super::writer::set_custom_pad_mask(pad, !openings.is_empty());
+        super::writer::set_custom_pad_mask(pad, solder || paste, solder);
         self.carried_streams_sequence = self.kind_sequence();
         Ok(())
     }
@@ -232,19 +256,32 @@ fn append_counted(
     Ok(())
 }
 
-fn expansion_record(pad: &Pad, region: usize) -> String {
-    let expansion = |mode, value: Option<f64>| {
-        super::writer::format_mil_coord(if mode == MaskExpansionMode::Manual {
+/// The copper region's mask entry. A layer with a custom opening is `None`
+/// (AD 26.12.2, pad 2 of `TWO_CUSTOM_PADS`); the others carry the pad's
+/// expansion, a rule expansion as Manual 0mil.
+fn expansion_record(pad: &Pad, region: usize, solder_custom: bool, paste_custom: bool) -> String {
+    let expansion = |key, custom, mode, value: Option<f64>| {
+        if custom {
+            return format!("|{key}MASKEXPANSIONMODE=None");
+        }
+        let mil = super::writer::format_mil_coord(if mode == MaskExpansionMode::Manual {
             value.unwrap_or_default()
         } else {
             0.0
-        })
+        });
+        format!("|{key}MASKEXPANSIONMODE=Manual|{key}MASKEXPANSION_MANUAL={mil}")
     };
-    let solder = expansion(pad.solder_mask_expansion_mode, pad.solder_mask_expansion);
-    let paste = expansion(pad.paste_mask_expansion_mode, pad.paste_mask_expansion);
-    format!(
-        "|PRIMITIVEINDEX={region}|PRIMITIVEOBJECTID=Region|TYPE=Mask\
-         |SOLDERMASKEXPANSIONMODE=Manual|SOLDERMASKEXPANSION_MANUAL={solder}\
-         |PASTEMASKEXPANSIONMODE=Manual|PASTEMASKEXPANSION_MANUAL={paste}"
-    )
+    let solder = expansion(
+        "SOLDER",
+        solder_custom,
+        pad.solder_mask_expansion_mode,
+        pad.solder_mask_expansion,
+    );
+    let paste = expansion(
+        "PASTE",
+        paste_custom,
+        pad.paste_mask_expansion_mode,
+        pad.paste_mask_expansion,
+    );
+    format!("|PRIMITIVEINDEX={region}|PRIMITIVEOBJECTID=Region|TYPE=Mask{solder}{paste}")
 }
