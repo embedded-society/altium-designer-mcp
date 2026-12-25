@@ -289,7 +289,7 @@ fn set_region(
 /// Inscribed arc chords deviate by at most 0.001 mm from the circular arc.
 fn path_outline(fp: &Footprint, edges: &[Edge]) -> Result<Vec<Vertex>, String> {
     let mut points = Vec::new();
-    let close = |a: Vertex, b: Vertex| (a.x - b.x).hypot(a.y - b.y) <= 0.000_003;
+    let close = |a: Vertex, b: Vertex| a.distance_to(b) <= 0.000_003;
     for edge in edges {
         let mut segment = match (edge.track, edge.arc) {
             (Some(i), None) => {
