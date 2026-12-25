@@ -261,14 +261,19 @@ impl McpServer {
         for text in &footprint.text {
             canvas.plot(text.x, text.y, 'T');
         }
-        for pad in &footprint.pads {
-            canvas.rect_fill(
-                pad.x - pad.width / 2.0,
-                pad.y - pad.height / 2.0,
-                pad.x + pad.width / 2.0,
-                pad.y + pad.height / 2.0,
-                '#',
-            );
+        let links = footprint.custom_pad_regions();
+        for (i, pad) in footprint.pads.iter().enumerate() {
+            if let Some(r) = links[i] {
+                canvas.custom_pad(&footprint.regions[r]);
+            } else {
+                canvas.rect_fill(
+                    pad.x - pad.width / 2.0,
+                    pad.y - pad.height / 2.0,
+                    pad.x + pad.width / 2.0,
+                    pad.y + pad.height / 2.0,
+                    '#',
+                );
+            }
             canvas.label_centred(pad.x, pad.y, &pad.designator);
         }
         canvas.origin();
@@ -733,6 +738,26 @@ impl Canvas {
         let cx = ((x - self.min_x) * self.scale_x).round().max(0.0) as usize;
         let dy = (((y - self.min_y) * self.scale_y).round().max(0.0) as usize).min(self.height - 1);
         (cx.min(self.width - 1), self.height - 1 - dy)
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn custom_pad(&mut self, region: &crate::altium::pcblib::Region) {
+        let (left, bottom, right, top) = region.bounds();
+        let (x0, y0) = self.cell(left, top);
+        let (x1, y1) = self.cell(right, bottom);
+        for row in y0..=y1 {
+            let y = self.min_y + (self.height - 1 - row) as f64 / self.scale_y;
+            for col in x0..=x1 {
+                let x = self.min_x + col as f64 / self.scale_x;
+                if region.contains_copper(crate::altium::pcblib::Vertex { x, y }) {
+                    self.cells[row][col] = '#';
+                }
+            }
+        }
+        for contour in region.contours() {
+            let points: Vec<_> = contour.iter().map(|p| (p.x, p.y)).collect();
+            self.polyline(&points, true, '#');
+        }
     }
 
     fn plot(&mut self, x: f64, y: f64, ch: char) {

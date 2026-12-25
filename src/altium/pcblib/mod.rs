@@ -35,6 +35,8 @@
 //!
 //! Record types: Arc(1), Pad(2), Via(3), Track(4), Text(5), Fill(6), Region(11), ComponentBody(12)
 
+mod contour;
+mod custom_pad;
 mod flags;
 pub mod layer_kind;
 pub(crate) mod layer_stack;
@@ -410,7 +412,8 @@ impl Footprint {
     /// - pads with no layer in common (a Top-only and a Bottom-only pad may sit
     ///   at identical coordinates; `MultiLayer` shares both).
     ///
-    /// Non-rectangular and rotated pads are compared by their axis-aligned
+    /// Custom pads use their linked copper, including cut-outs. Other
+    /// non-rectangular and rotated pads are compared by their axis-aligned
     /// bounding box, so the test errs toward reporting: a false positive costs a
     /// glance, a missed short costs a board. Pads that merely touch (zero gap)
     /// are reported, since Altium merges those too.
@@ -444,21 +447,49 @@ impl Footprint {
             (at && bt) || (ab && bb)
         }
 
+        let links = self.custom_pad_regions();
+        let copper = |i: usize| links[i].map(|r| &self.regions[r]);
+        let bounds: Vec<_> = self
+            .pads
+            .iter()
+            .enumerate()
+            .map(|(i, pad)| {
+                if let Some(region) = copper(i) {
+                    return region.bounds();
+                }
+                let (w, h) = spans(pad);
+                (
+                    pad.x - w / 2.0,
+                    pad.y - h / 2.0,
+                    pad.x + w / 2.0,
+                    pad.y + h / 2.0,
+                )
+            })
+            .collect();
+        let rectangle = |i: usize| {
+            let (l, b, r, t) = bounds[i];
+            Region::rectangle(l, b, r, t, self.pads[i].layer)
+        };
         let mut hits = Vec::new();
         for (i, a) in self.pads.iter().enumerate() {
             for (j, b) in self.pads.iter().enumerate().skip(i + 1) {
                 if a.designator == b.designator || !shares_layer(a, b) {
                     continue;
                 }
-                let (aw, ah) = spans(a);
-                let (bw, bh) = spans(b);
-                // Intersection extent, not penetration depth: when one pad sits
-                // wholly inside the other's span on an axis, the overlap there is
-                // the smaller pad's size, which is what a reader expects to see.
-                let ox = (f64::midpoint(aw, bw) - (a.x - b.x).abs()).min(aw).min(bw);
-                let oy = (f64::midpoint(ah, bh) - (a.y - b.y).abs()).min(ah).min(bh);
+                let (al, ab, ar, at) = bounds[i];
+                let (bl, bb, br, bt) = bounds[j];
+                let ox = ar.min(br) - al.max(bl);
+                let oy = at.min(bt) - ab.max(bb);
                 if ox >= -TOUCH_TOL && oy >= -TOUCH_TOL {
-                    hits.push((i, j, ox.max(0.0), oy.max(0.0)));
+                    let contact = match (copper(i), copper(j)) {
+                        (None, None) => true,
+                        (Some(x), None) => x.contacts(&rectangle(j)),
+                        (None, Some(y)) => y.contacts(&rectangle(i)),
+                        (Some(x), Some(y)) => x.contacts(y),
+                    };
+                    if contact {
+                        hits.push((i, j, ox.max(0.0), oy.max(0.0)));
+                    }
                 }
             }
         }
@@ -2727,7 +2758,7 @@ mod tests {
             "default is_designator must stay template 0x00"
         );
         assert_eq!(geom[44], 0x00, "default bold must stay template 0x00");
-        assert_eq!(geom[132], 1, "bottom-left anchor");
+        assert_eq!(geom[132], 3, "bottom-left anchor, the template byte");
         assert_eq!(geom[240], 1, "anchor enabled");
         // Font-name field (46-109): "Arial" UTF-16 LE + zero fill, exactly the template.
         let mut expected_font = [0u8; 64];

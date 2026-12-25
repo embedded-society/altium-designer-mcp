@@ -880,6 +880,22 @@ fn build_pad_extended_tail(pad: &Pad) -> Vec<u8> {
     tail
 }
 
+/// AD26 mirrors the solder expansion at 121 and marks a custom opening at
+/// 120. A custom solder opening mirrors 0. Preserve the unrelated tail bytes
+/// when converting an existing pad.
+pub(super) fn set_custom_pad_mask(pad: &mut Pad, custom: bool, custom_solder: bool) {
+    let mut tail = build_pad_extended_tail(pad);
+    let start = PAD_EXTENDED_TAIL_START;
+    tail[120 - start] = u8::from(custom);
+    let cache = if custom_solder {
+        0.0
+    } else {
+        pad.solder_mask_expansion.unwrap_or_default()
+    };
+    tail[121 - start..125 - start].copy_from_slice(&from_mm(cache).to_le_bytes());
+    pad.raw_tail = Some(tail);
+}
+
 /// Encodes the 202-byte geometry block (`SubRecord-5`) for a pad.
 ///
 /// Offsets 0-60 are typed geometry (common header, location, sizes, hole,
@@ -1195,18 +1211,19 @@ fn encode_font_name_field(dst: &mut [u8], name: &str) {
     dst[i..i + 2].copy_from_slice(&[0, 0]);
 }
 
-/// PCB text anchors run from bottom to top in each column (#629).
+/// PCB text anchors run from top to bottom in each column (#643), so the
+/// from-scratch `BottomLeft` is the template's 3.
 const fn pcb_justification_to_id(j: TextJustification) -> u8 {
     match j {
-        TextJustification::BottomLeft => 1,
+        TextJustification::TopLeft => 1,
         TextJustification::MiddleLeft => 2,
-        TextJustification::TopLeft => 3,
-        TextJustification::BottomCenter => 4,
+        TextJustification::BottomLeft => 3,
+        TextJustification::TopCenter => 4,
         TextJustification::MiddleCenter => 5,
-        TextJustification::TopCenter => 6,
-        TextJustification::BottomRight => 7,
+        TextJustification::BottomCenter => 6,
+        TextJustification::TopRight => 7,
         TextJustification::MiddleRight => 8,
-        TextJustification::TopRight => 9,
+        TextJustification::BottomRight => 9,
     }
 }
 
@@ -1455,12 +1472,28 @@ pub fn encode_text_geometry(text: &Text, wide_index: Option<u32>) -> Vec<u8> {
     // zero fill — byte-identical to the "Arial\0…" template for a from-scratch text.
     encode_font_name_field(&mut block[46..110], &text.font_name);
 
-    // Preserve the stored anchor and cached offset on an untouched text.
-    // Altium needs the flag at 240 to honour a new or edited anchor (#629).
-    if original.is_none_or(|raw| super::reader::text_justification(raw) != text.justification) {
+    // Preserve the stored justification and flag on an untouched text.
+    // Altium needs the flag at 240 to honour a new or edited justification (#629).
+    let realigned =
+        original.is_none_or(|raw| super::reader::text_justification(raw) != text.justification);
+    if realigned {
         block[132] = pcb_justification_to_id(text.justification);
         block[240] = 1;
-        block[248..252].fill(0);
+    }
+
+    // With the flag set, Altium places the text at the anchor at 244/248 and
+    // recomputes the corner at 13/17 from it, so the anchor carries the
+    // position (#643). A text that keeps its anchor and justification also
+    // keeps the corner Altium cached for it.
+    if block[240] == 1 {
+        let (x, y) = (from_mm(text.x), from_mm(text.y));
+        if let Some(raw) =
+            original.filter(|raw| !realigned && super::reader::text_anchor(*raw) == Some((x, y)))
+        {
+            block[13..21].copy_from_slice(&raw[13..21]);
+        }
+        block[244..248].copy_from_slice(&x.to_le_bytes());
+        block[248..252].copy_from_slice(&y.to_le_bytes());
     }
 
     // Barcode block (offsets verified by diffing two authored barcodes). Each field
@@ -1951,7 +1984,18 @@ fn resolve_body_outline(body: &ComponentBody, footprint: &Footprint) -> Vec<(f64
     let mut max_y = f64::NEG_INFINITY;
     // Last resort (an external reference, or a model the extent reader cannot
     // read): the pads' box, each pad turned by its rotation (#644).
-    for pad in &footprint.pads {
+    // Linked copper is already in footprint coordinates. Its 1 mil anchor
+    // alone misses most of a custom land, and mask openings are not copper.
+    let links = footprint.custom_pad_regions();
+    for (pad, link) in footprint.pads.iter().zip(links) {
+        if let Some(index) = link {
+            let (left, bottom, right, top) = footprint.regions[index].bounds();
+            min_x = min_x.min(left);
+            min_y = min_y.min(bottom);
+            max_x = max_x.max(right);
+            max_y = max_y.max(top);
+            continue;
+        }
         let (sin, cos) = pad.rotation.to_radians().sin_cos();
         let half_w = (pad.width / 2.0).mul_add(cos.abs(), pad.height / 2.0 * sin.abs());
         let half_h = (pad.width / 2.0).mul_add(sin.abs(), pad.height / 2.0 * cos.abs());
@@ -4107,21 +4151,41 @@ mod tests {
     fn pcb_justification_ids_are_column_major() {
         let mut text = Text::new(0.0, 0.0, ".Designator", 0.45, Layer::TopOverlay);
         for (justification, want) in [
-            (TextJustification::BottomLeft, 1),
+            (TextJustification::TopLeft, 1),
             (TextJustification::MiddleLeft, 2),
-            (TextJustification::TopLeft, 3),
-            (TextJustification::BottomCenter, 4),
+            (TextJustification::BottomLeft, 3),
+            (TextJustification::TopCenter, 4),
             (TextJustification::MiddleCenter, 5),
-            (TextJustification::TopCenter, 6),
-            (TextJustification::BottomRight, 7),
+            (TextJustification::BottomCenter, 6),
+            (TextJustification::TopRight, 7),
             (TextJustification::MiddleRight, 8),
-            (TextJustification::TopRight, 9),
+            (TextJustification::BottomRight, 9),
         ] {
             text.justification = justification;
             let block = encode_text_geometry(&text, None);
             assert_eq!(block[132], want, "{justification:?}");
             assert_eq!(block[240], 1);
             assert_eq!(&block[248..252], &[0; 4]);
+        }
+    }
+
+    #[test]
+    fn new_text_writes_its_position_into_the_anchor() {
+        // Regression for #643: the flag at 240 makes Altium place the text at
+        // the anchor, so a zero anchor put every authored text at (0, 0).
+        for justification in [
+            TextJustification::BottomLeft,
+            TextJustification::MiddleCenter,
+            TextJustification::TopRight,
+        ] {
+            let mut text = Text::new(2.0, -3.0, "EDGE", 0.4, Layer::TopOverlay);
+            text.justification = justification;
+            let block = encode_text_geometry(&text, None);
+            assert_eq!(block[240], 1, "{justification:?}");
+            assert_eq!(&block[244..248], &from_mm(2.0).to_le_bytes());
+            assert_eq!(&block[248..252], &from_mm(-3.0).to_le_bytes());
+            assert_eq!(&block[13..17], &from_mm(2.0).to_le_bytes());
+            assert_eq!(&block[17..21], &from_mm(-3.0).to_le_bytes());
         }
     }
 

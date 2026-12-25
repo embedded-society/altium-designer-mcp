@@ -902,7 +902,6 @@ impl McpServer {
     /// Exports a `PcbLib` file to JSON or CSV.
     #[allow(clippy::too_many_lines)]
     pub(crate) fn export_pcblib(filepath: &str, format: &str, compact: bool) -> ToolCallResult {
-        use crate::altium::pcblib::primitives::PadStackMode;
         use crate::altium::PcbLib;
 
         // Read the library
@@ -923,65 +922,15 @@ impl McpServer {
             let footprints: Vec<Value> = library
                 .iter()
                 .map(|fp| {
-                    // If compact mode, strip per-layer data when it's redundant
-                    let pads: Vec<Value> = if compact {
-                        fp.pads
-                            .iter()
-                            .map(|pad| {
-                                let mut pad_json = serde_json::to_value(pad).unwrap();
-                                // Only a Simple pad's per-layer arrays are redundant; a
-                                // stacked pad keeps them and its stack_mode even when
-                                // every layer matches (see read_pcblib's compact mode).
-                                if pad.stack_mode == PadStackMode::Simple {
-                                    if let Value::Object(ref mut obj) = pad_json {
-                                        obj.remove("per_layer_sizes");
-                                        obj.remove("per_layer_shapes");
-                                        obj.remove("per_layer_corner_radii");
-                                        obj.remove("per_layer_offsets");
-                                    }
-                                }
-                                pad_json
-                            })
-                            .collect()
-                    } else {
-                        fp.pads
-                            .iter()
-                            .map(|p| serde_json::to_value(p).unwrap())
-                            .collect()
-                    };
-
-                    let mut fp_json = json!({
-                        "name": fp.name,
-                        "description": fp.description,
-                        "height": fp.height,
-                        "pads": pads,
-                        "vias": fp.vias,
-                        "tracks": fp.tracks,
-                        "arcs": fp.arcs,
-                        "regions": fp.regions,
-                        "fills": fp.fills,
-                        "text": fp.text,
-                        "model_3d": fp.model_3d,
-                        "component_bodies": fp.component_bodies,
-                    });
-                    // Footprint-level fidelity fields, mirroring the struct's
-                    // serde shape (present only when carried) — export→import
-                    // is the backup/restore loop, so the kind-85 identity and
-                    // the interleaved stream order must survive it.
-                    if let Some(guid) = &fp.guid {
-                        fp_json["guid"] = json!(guid);
+                    // Export the native records for serde import, including
+                    // the streams linking pads to their mask openings.
+                    let mut fp_json = super::read_write::native_footprint_json(fp, compact);
+                    // Preserve the explicit empty values of older JSON backups.
+                    if fp.component_bodies.is_empty() {
+                        fp_json["component_bodies"] = json!([]);
                     }
-                    if let Some(storage) = &fp.storage_name {
-                        fp_json["storage_name"] = json!(storage);
-                    }
-                    if !fp.primitive_order.is_empty() {
-                        fp_json["primitive_order"] = json!(fp.primitive_order);
-                    }
-                    if !fp.additional_parameters.is_empty() {
-                        fp_json["additional_parameters"] = json!(fp.additional_parameters);
-                    }
-                    if !fp.param_key_order.is_empty() {
-                        fp_json["param_key_order"] = json!(fp.param_key_order);
+                    if fp.model_3d.is_none() {
+                        fp_json["model_3d"] = Value::Null;
                     }
                     fp_json
                 })

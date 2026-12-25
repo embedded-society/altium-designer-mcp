@@ -83,7 +83,7 @@ impl PcbLibKeys {
     pub fn new() -> Self {
         Self {
             footprint: with_extras(serde_field_names::<pcblib::Footprint>(), &["step_model"]),
-            pad: serde_field_names::<pcblib::Pad>().to_vec(),
+            pad: with_extras(serde_field_names::<pcblib::Pad>(), &["custom_shape"]),
             track: serde_field_names::<pcblib::Track>().to_vec(),
             arc: serde_field_names::<pcblib::Arc>().to_vec(),
             via: serde_field_names::<pcblib::Via>().to_vec(),

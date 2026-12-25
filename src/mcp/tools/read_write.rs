@@ -115,6 +115,7 @@ fn segment_intersects_rect(
 fn silk_over_pad_warnings(fp: &crate::altium::pcblib::Footprint) -> Vec<Value> {
     use crate::altium::pcblib::Layer;
     let mut warnings = Vec::new();
+    let links = fp.custom_pad_regions();
     for track in &fp.tracks {
         let (top, bottom) = match track.layer {
             Layer::TopOverlay => (true, false),
@@ -122,7 +123,7 @@ fn silk_over_pad_warnings(fp: &crate::altium::pcblib::Footprint) -> Vec<Value> {
             _ => continue,
         };
         let half = track.width / 2.0;
-        for pad in &fp.pads {
+        for (i, pad) in fp.pads.iter().enumerate() {
             let pad_top = matches!(pad.layer, Layer::TopLayer | Layer::MultiLayer);
             let pad_bottom = matches!(pad.layer, Layer::BottomLayer | Layer::MultiLayer);
             if !((top && pad_top) || (bottom && pad_bottom)) {
@@ -130,16 +131,22 @@ fn silk_over_pad_warnings(fp: &crate::altium::pcblib::Footprint) -> Vec<Value> {
             }
             let hw = pad.width / 2.0 + half;
             let hh = pad.height / 2.0 + half;
-            if segment_intersects_rect(
-                track.x1,
-                track.y1,
-                track.x2,
-                track.y2,
-                pad.x - hw,
-                pad.y - hh,
-                pad.x + hw,
-                pad.y + hh,
-            ) {
+            let hit = links[i].map_or_else(
+                || {
+                    segment_intersects_rect(
+                        track.x1,
+                        track.y1,
+                        track.x2,
+                        track.y2,
+                        pad.x - hw,
+                        pad.y - hh,
+                        pad.x + hw,
+                        pad.y + hh,
+                    )
+                },
+                |r| fp.regions[r].touches_track(track),
+            );
+            if hit {
                 warnings.push(json!({
                     "footprint": fp.name,
                     "type": "silk_over_pad",
@@ -243,6 +250,32 @@ fn body_3d_summary(fp: &crate::altium::pcblib::Footprint, assumed_height: bool) 
     })
 }
 
+/// Native serde format shared by the read tool and JSON backups. Only a
+/// simple pad has redundant per-layer arrays. A uniform stack is still a stack.
+pub(super) fn native_footprint_json(fp: &crate::altium::pcblib::Footprint, compact: bool) -> Value {
+    use crate::altium::pcblib::PadStackMode;
+    let mut value = json!(fp);
+    if compact {
+        if let Some(pads) = value["pads"].as_array_mut() {
+            for (pad, entry) in fp.pads.iter().zip(pads) {
+                if pad.stack_mode == PadStackMode::Simple {
+                    if let Some(obj) = entry.as_object_mut() {
+                        for key in [
+                            "per_layer_sizes",
+                            "per_layer_shapes",
+                            "per_layer_corner_radii",
+                            "per_layer_offsets",
+                        ] {
+                            obj.remove(key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    value
+}
+
 impl McpServer {
     // ==================== Tool Handlers ====================
 
@@ -250,7 +283,6 @@ impl McpServer {
     /// Supports pagination via limit/offset and filtering by `component_name`.
     #[allow(clippy::too_many_lines)] // Complex formatting logic for compact mode
     pub(crate) fn call_read_pcblib(&self, arguments: &Value) -> ToolCallResult {
-        use crate::altium::pcblib::primitives::PadStackMode;
         use crate::altium::PcbLib;
 
         let Some(filepath) = arguments.get("filepath").and_then(Value::as_str) else {
@@ -299,35 +331,8 @@ impl McpServer {
                     .skip(offset)
                     .take(limit.unwrap_or(usize::MAX))
                     .map(|fp| {
-                        // The struct's own serde shape — the one write_pcblib
-                        // and update_component accept in full, and the one
-                        // get_component and export_library emit — so every
-                        // fidelity carrier (identities, raw blocks, record
-                        // order) reaches the caller without a hand-kept list.
-                        let mut fp_json = serde_json::to_value(fp).unwrap_or(Value::Null);
-                        // Compact mode: a Simple pad's per-layer arrays carry
-                        // nothing the main size/shape do not, so they go. A
-                        // stacked pad keeps them — and its stack_mode — even
-                        // when every layer happens to match: the mode is a
-                        // stored property Altium shows, and rewriting it to
-                        // "simple" here silently changed the pad on the next
-                        // write.
-                        if compact {
-                            if let Some(pads) =
-                                fp_json.get_mut("pads").and_then(Value::as_array_mut)
-                            {
-                                for (pad, pad_json) in fp.pads.iter().zip(pads.iter_mut()) {
-                                    if pad.stack_mode == PadStackMode::Simple {
-                                        if let Value::Object(obj) = pad_json {
-                                            obj.remove("per_layer_sizes");
-                                            obj.remove("per_layer_shapes");
-                                            obj.remove("per_layer_corner_radii");
-                                            obj.remove("per_layer_offsets");
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        let mut fp_json = native_footprint_json(fp, compact);
+                        super::custom_pad::describe(fp, &mut fp_json);
                         fp_json
                     })
                     .collect();
@@ -538,10 +543,14 @@ impl McpServer {
                 .any(|t| t.text.trim().eq_ignore_ascii_case(".designator"));
             if auto_designator && !is_read_echo && !has_designator {
                 use crate::altium::pcblib::{Layer, PcbFlags, Text, TextJustification, TextKind};
+                let links = footprint.custom_pad_regions();
                 let top = footprint
                     .pads
                     .iter()
-                    .map(|p| p.y + p.height / 2.0)
+                    .enumerate()
+                    .map(|(i, p)| {
+                        links[i].map_or(p.y + p.height / 2.0, |r| footprint.regions[r].bounds().3)
+                    })
                     .fold(f64::NEG_INFINITY, f64::max);
                 let y = if top.is_finite() { top + 0.6 } else { 0.0 };
                 footprint.add_text(Text {
@@ -4412,6 +4421,36 @@ mod tests {
                     "footprints": [fp],
                 }));
                 assert_error_mentions(&r, expected);
+            }
+        }
+
+        #[test]
+        fn step_fallback_includes_custom_copper_but_excludes_mask_openings() {
+            let dir = test_temp_dir();
+            let server = create_test_server(dir.path());
+            let path = dir.path().join("CustomBody.PcbLib");
+            let model = step_file(dir.path());
+            let shape = json!({
+                "outline": [{"x":-2,"y":-1},{"x":4,"y":-1},{"x":4,"y":1},
+                            {"x":1,"y":1},{"x":1,"y":3},{"x":-2,"y":3}],
+                "solder_mask":[{"outline":[{"x":-3,"y":-2},{"x":5,"y":-2},
+                                            {"x":5,"y":4},{"x":-3,"y":4}]}]
+            });
+            for embed in [false, true] {
+                let result = server.call_write_pcblib(&json!({
+                    "filepath":path, "append":false,
+                    "footprints":[{"name":"FP","step_model":{"filepath":model,"embed":embed},
+                        "pads":[{"designator":"7","x":0,"y":0,"width":6,"height":4,
+                                 "shape":"custom","custom_shape":shape}]}]
+                }));
+                assert!(!result.is_error, "{}", get_result_text(&result));
+                let lib = crate::altium::PcbLib::open(&path).unwrap();
+                let outline = &lib.get("FP").unwrap().component_bodies[0].outline;
+                let expected = [(-2.0, 3.0), (-2.0, -1.0), (4.0, -1.0), (4.0, 3.0)];
+                assert_eq!(outline.len(), expected.len());
+                for ((x, y), (a, b)) in outline.iter().zip(expected) {
+                    assert!((x - a).abs() < 0.000_002 && (y - b).abs() < 0.000_002);
+                }
             }
         }
 

@@ -3026,6 +3026,45 @@ fn samples_manual_layer_kinds_special_string_keeps_its_entry() {
     assert_eq!(index_of(&back), 0, "the rewrite keeps it");
 }
 
+/// `manual/layer_kinds.PcbLib` (#643): Altium saved the `.Designator` with
+/// the anchor flag set, its position (0, -0.2) mm in the anchor at 244/248 and
+/// a recomputed corner (-2.2528, -0.0125) mm at 13/17. The reader reports the
+/// anchor, an unchanged rewrite keeps the record byte for byte, and a moved
+/// text carries its new position in the anchor.
+#[test]
+fn samples_manual_layer_kinds_text_position_is_the_anchor() {
+    use std::io::Cursor;
+
+    let mut lib = PcbLib::open(sample("manual/layer_kinds.PcbLib"))
+        .expect("failed to open manual/layer_kinds.PcbLib");
+    let text = lib.get("R 0805 Normal").expect("footprint").text[0].clone();
+    let raw = text.raw_geometry.clone().expect("raw geometry");
+    assert_eq!(raw[240], 1, "Altium set the anchor flag");
+    assert!(approx_eq(text.x, 0.0, 1e-5), "x {}", text.x);
+    assert!(approx_eq(text.y, -0.2, 1e-5), "y {}", text.y);
+
+    let mut out = Cursor::new(Vec::new());
+    lib.write(&mut out).expect("write");
+    out.set_position(0);
+    let mut back = PcbLib::read(&mut out).expect("read back");
+    let again = &back.get("R 0805 Normal").expect("footprint").text[0];
+    assert_eq!(again.raw_geometry.as_deref(), Some(raw.as_slice()));
+
+    let fp = back.get_mut("R 0805 Normal").expect("footprint");
+    fp.text[0].x = 1.5;
+    fp.text[0].y = -2.0;
+    let mut out = Cursor::new(Vec::new());
+    back.write(&mut out).expect("write moved");
+    out.set_position(0);
+    let moved = PcbLib::read(&mut out).expect("read moved");
+    let text = &moved.get("R 0805 Normal").expect("footprint").text[0];
+    assert!(approx_eq(text.x, 1.5, 1e-5), "x {}", text.x);
+    assert!(approx_eq(text.y, -2.0, 1e-5), "y {}", text.y);
+    let geom = text.raw_geometry.as_ref().expect("raw geometry");
+    assert_eq!(geom[240], 1);
+    assert_eq!(geom[132], raw[132], "justification unchanged");
+}
+
 /// `manual/layer_kinds.PcbLib` (#555): the library's own layer stack gives
 /// its mechanical layers names and kinds of its own — the table in the
 /// reporter's Layers panel. Mechanical 2 shows why the kind matters as well as

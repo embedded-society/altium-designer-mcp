@@ -28,6 +28,54 @@ The assistant will:
 2. Generate pad coordinates, silkscreen, and courtyard
 3. Call `write_pcblib` to create the file
 
+#### Custom pad shapes
+
+For an L-shaped land, give `write_pcblib` a single pad in the footprint's
+`pads` array. Use millimetres from the footprint origin for every vertex.
+Altium closes the last edge automatically. The pad's `x` and `y` locate
+the electrical anchor. The outline determines the copper. The usual positive
+`width` and `height` inputs are required, but the writer stores a 1 mil round
+anchor for a custom pad.
+
+```json
+{
+    "designator": "7", "x": 0, "y": 0, "width": 3, "height": 3,
+    "shape": "custom",
+    "custom_shape": {
+        "outline": [
+            {"x": -0.5, "y": -0.5}, {"x": 2.5, "y": -0.5},
+            {"x": 2.5, "y": 0.5}, {"x": 0.5, "y": 0.5},
+            {"x": 0.5, "y": 2.5}, {"x": -0.5, "y": 2.5}
+        ]
+    }
+}
+```
+
+- Use simple surface-mount pads on Top Layer or Bottom Layer. Optional
+  `holes` are an array of closed contours inside the outline. Each polygon
+  accepts up to 4,096 vertices including its holes.
+- For rule-based openings omit the mask settings. For manual expansion set
+  `solder_mask_expansion` and `paste_mask_expansion` on the pad in mm.
+  For independent openings supply `custom_shape.solder_mask`,
+  `custom_shape.paste_mask` or both. Each is an array of polygons with an
+  `outline` and optional `holes`, so a single land can have several paste
+  windows. A layer you leave out keeps the pad's rule or manual expansion,
+  so paste windows can sit inside a rule-based solder mask opening.
+- To convert an existing pad, pass `{"custom_shape":{"region_index":0}}`
+  as the `updates` in `update_pad`. This links the first unclaimed copper
+  region at index 0 on the pad layer. Indices start at zero. Use `dry_run`
+  to check the request before saving.
+- Alternatively, `{"custom_shape":{"path":[{"arc":0},{"track":0,"reverse":true}]}}`
+  copies an ordered, closed path from the footprint. This example follows
+  the first arc and returns along the first track in reverse. The writer
+  follows the centre lines and approximates arcs with straight chords to
+  within 0.001 mm. The source tracks and arcs stay in the footprint.
+- `read_pcblib` and `get_component` return the polygon on the pad and keep
+  the linked regions in their original slots. Edit `custom_shape` and keep
+  the returned `region_index` and primitive order when writing back. To
+  replace the copper alone, pass the new `custom_shape.outline` to
+  `update_pad`. Existing custom openings can be reshaped in place.
+
 ### 2. Create a matching schematic symbol
 
 ```text
