@@ -986,7 +986,7 @@ impl PcbLib {
         // The streams this crate does not read, back as read while the
         // primitives they name are where they were.
         if !footprint.carried_streams.is_empty() {
-            if footprint.kind_sequence() == footprint.carried_streams_sequence {
+            if footprint.can_replay_streams() {
                 for (path, bytes) in &footprint.carried_streams {
                     // A path of plain names below the footprint, naming no
                     // stream already written: a carried stream never stands

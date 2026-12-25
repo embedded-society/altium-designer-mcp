@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Custom SMD pads.** `write_pcblib` and `update_pad` can give one pad a
+  polygonal copper outline, including cut-outs and separate mask and paste
+  openings, on the solder and paste layers together or on one of them while
+  the other keeps its rule or manual expansion. Supply vertices, link a
+  copper region or copy a closed path of tracks and arcs. Reading, rendering
+  and pad overlap checks use the linked copper outline. Thanks to @kipman725
+  for the request and Altium examples in #637 and the single-layer mask
+  support in #645.
+
 ### Fixed
 
 - **PCB text appears where you put it.** Since 1.5.1, `write_pcblib` told

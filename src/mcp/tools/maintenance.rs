@@ -13,6 +13,7 @@ pub const UPDATE_PAD_KEYS: &[&str] = &[
     "rotation",
     "hole_size",
     "shape",
+    "custom_shape",
 ];
 
 /// The primitive kinds `update_primitive` addresses, in the order its
@@ -768,10 +769,10 @@ impl McpServer {
         };
 
         // Find pad by designator
-        let Some(pad) = footprint
+        let Some(index) = footprint
             .pads
-            .iter_mut()
-            .find(|p| p.designator == designator)
+            .iter()
+            .position(|p| p.designator == designator)
         else {
             let available: Vec<&str> = footprint
                 .pads
@@ -783,10 +784,29 @@ impl McpServer {
             ));
         };
 
-        let changes = match Self::apply_pad_updates(pad, updates) {
-            Ok(changes) => changes,
-            Err(e) => return ToolCallResult::error(e),
+        let linked = footprint.custom_pad_regions()[index].is_some();
+        let changes = if let Some(shape) = updates.get("custom_shape") {
+            if updates.get("shape").is_some_and(|s| s != "custom")
+                || updates
+                    .as_object()
+                    .is_some_and(|obj| obj.keys().any(|k| k != "shape" && k != "custom_shape"))
+            {
+                return ToolCallResult::error("Supply custom_shape alone or with shape 'custom'. Its outline sets the copper geometry.");
+            }
+            if let Err(e) = super::custom_pad::apply(footprint, index, shape) {
+                return ToolCallResult::error(e);
+            }
+            vec![json!({"property":"custom_shape","new":shape})]
+        } else {
+            if linked || updates.get("shape").is_some_and(|v| v == "custom") {
+                return ToolCallResult::error("Supply custom_shape to edit a custom pad. Changing just its anchor would leave the copper behind.");
+            }
+            match Self::apply_pad_updates(&mut footprint.pads[index], updates) {
+                Ok(changes) => changes,
+                Err(e) => return ToolCallResult::error(e),
+            }
         };
+        let pad = &footprint.pads[index];
 
         // Reject invalid geometry the create path enforces — update bypassed it,
         // and out-of-range values would silently saturate in from_mm() on save.
@@ -1089,6 +1109,16 @@ impl McpServer {
                         index,
                         footprint.regions.len()
                     ));
+                }
+                if footprint.regions[index].pad_index().is_some()
+                    || footprint
+                        .custom_openings()
+                        .iter()
+                        .any(|indices| indices.contains(&index))
+                {
+                    return ToolCallResult::error(
+                        "Cannot move a linked custom pad region to another layer",
+                    );
                 }
                 let region = &mut footprint.regions[index];
 
