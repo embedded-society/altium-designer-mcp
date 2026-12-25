@@ -9,38 +9,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-25
+
+You can now draw a polygonal copper land with one pad designator and several
+paste windows. This release also fixes PCB text placement and gives embedded
+STEP models a 2D outline and height based on the model.
+
+**If you wrote PCB text with v1.5.1 or v1.5.2**, check the positions and
+alignment in Altium, including the automatic `.Designator`. For affected
+footprints, reapply the intended coordinates and justification from your
+original input or a known-good copy. Opening and saving the library alone
+preserves the stored anchors.
+
 ### Added
 
-- **Custom SMD pads.** `write_pcblib` and `update_pad` can give one pad a
-  polygonal copper outline, including cut-outs and separate mask and paste
-  openings, on the solder and paste layers together or on one of them while
-  the other keeps its rule or manual expansion. Supply vertices, link a
-  copper region or copy a closed path of tracks and arcs. Reading, rendering
-  and pad overlap checks use the linked copper outline. Thanks to @kipman725
-  for the request and Altium examples in #637 and the single-layer mask
-  support in #645.
+- **Custom SMD pads.** In `write_pcblib` or `update_pad`, supply a polygon
+  with optional cut-outs, link a copper region or copy a closed path of tracks
+  and arcs. The preview and overlap checks follow the copper outline (#641).
+- **Independent solder mask and paste openings.** Give either layer custom
+  openings and leave the other on its rule or manual expansion. Thanks to
+  @kipman725 for the Altium examples in #637, the multi-pad and paste-window
+  tests, and the implementation in #645.
 
 ### Fixed
 
-- **PCB text appears where you put it.** Since 1.5.1, `write_pcblib` told
-  Altium to place each text at its anchor but left the anchor at zero, so
-  Altium showed every text, the automatic `.Designator` included, at (0, 0).
-  The writer now stores the text's `x`/`y` in the anchor, and `read_pcblib`
-  reports the anchor as the position when Altium uses it, instead of the
-  text-box corner Altium recomputes. An unchanged text keeps its record byte
-  for byte. Libraries written by 1.5.1 or 1.5.2 read their texts at (0, 0),
-  where Altium shows them; write them again to place them (#643).
-- **Top and bottom PCB text alignment are no longer swapped.** Since 1.5.1 the
-  writer stored `top_*` alignments as Altium's bottom ones and the reverse, so a
-  top-left text hung above its point instead of below it. Altium numbers each
-  column of the alignment grid from top to bottom; the reader and writer now
-  follow it. Middle alignments were not affected (#643).
-- **Embedded STEP models supply the body outline and height.** The writer
-  estimates the model's bounding box after rotation and offsets and uses the
-  model's top for the overall height. Supply `outline` in `step_model` or
-  `model_3d` for an exact 2D projection. If the file is external or the
-  estimate is unavailable, the fallback now includes pad rotation and custom
-  copper outlines. Thanks to @kipman725 for the report and fix in #644 and #647.
+- **PCB text placement and alignment.** `write_pcblib` now writes the
+  requested coordinates into the anchor that Altium uses. `read_pcblib`
+  reports that anchor when enabled. Top and bottom alignments now follow
+  Altium's numbering. Thanks to @kipman725 for tracing the regression in
+  #643, fixing it in #646 and verifying the positions in Altium.
+- **STEP body dimensions.** The writer estimates the bounding box of an
+  embedded model after rotation and offsets, and uses the model's top for
+  the overall height. For an exact 2D outline, supply `outline` in
+  `step_model` or `model_3d`. For external references and models it cannot
+  measure, the writer bounds the pads, including rotations and custom
+  copper. Thanks to @kipman725 for the report, implementation and Altium
+  comparisons in #644 and #647.
 
 ## [1.5.2] - 2026-12-20
 

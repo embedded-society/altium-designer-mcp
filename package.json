@@ -1,6 +1,6 @@
 {
     "name": "altium-designer-mcp",
-    "version": "1.5.2",
+    "version": "1.6.0",
     "private": true,
     "description": "An AI-operated Altium Designer libraries editor.",
     "scripts": {
