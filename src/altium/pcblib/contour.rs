@@ -3,6 +3,16 @@ use super::{Region, Vertex};
 
 const EPS: f64 = 1e-6;
 
+impl Vertex {
+    /// PCB coordinates are bounded, so squaring their differences is safe.
+    /// Avoid libm's `hypot`, which binds to `GLIBC_2.35` on the release runner.
+    pub(crate) fn distance_to(self, other: Self) -> f64 {
+        let dx = self.x - other.x;
+        let dy = self.y - other.y;
+        dx.mul_add(dx, dy * dy).sqrt()
+    }
+}
+
 fn edges(points: &[Vertex]) -> impl Iterator<Item = (Vertex, Vertex)> + '_ {
     points
         .iter()
@@ -19,7 +29,7 @@ fn on_edge(a: Vertex, b: Vertex, p: Vertex) -> bool {
         && p.x <= a.x.max(b.x) + EPS
         && p.y >= a.y.min(b.y) - EPS
         && p.y <= a.y.max(b.y) + EPS
-        && side(a, b, p).abs() <= EPS * (b.x - a.x).hypot(b.y - a.y)
+        && side(a, b, p).abs() <= EPS * a.distance_to(b)
 }
 
 fn crosses((a, b): (Vertex, Vertex), (c, d): (Vertex, Vertex)) -> bool {
@@ -33,12 +43,15 @@ fn crosses((a, b): (Vertex, Vertex), (c, d): (Vertex, Vertex)) -> bool {
 
 fn distance_to_segment(p: Vertex, a: Vertex, b: Vertex) -> f64 {
     let (dx, dy) = (b.x - a.x, b.y - a.y);
-    let length = dx.hypot(dy);
-    if length <= EPS {
-        return (p.x - a.x).hypot(p.y - a.y);
+    let length_squared = dx.mul_add(dx, dy * dy);
+    if length_squared <= EPS * EPS {
+        return p.distance_to(a);
     }
-    let projection = ((p.x - a.x).mul_add(dx, (p.y - a.y) * dy) / length.powi(2)).clamp(0.0, 1.0);
-    (dx.mul_add(projection, a.x) - p.x).hypot(dy.mul_add(projection, a.y) - p.y)
+    let projection = ((p.x - a.x).mul_add(dx, (p.y - a.y) * dy) / length_squared).clamp(0.0, 1.0);
+    p.distance_to(Vertex {
+        x: dx.mul_add(projection, a.x),
+        y: dy.mul_add(projection, a.y),
+    })
 }
 
 // Even-odd fill is independent of the winding Altium chose for each contour.
@@ -120,7 +133,7 @@ impl Region {
             }
             let mut area = 0.0;
             for (j, (a, b)) in edges(ring).enumerate() {
-                if (b.x - a.x).hypot(b.y - a.y) <= EPS {
+                if a.distance_to(b) <= EPS {
                     return Err("Duplicate adjacent vertices in custom pad polygon".into());
                 }
                 area += a.x.mul_add(b.y, -(b.x * a.y));
@@ -146,5 +159,32 @@ impl Region {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distances_cover_the_pcb_range_and_degenerate_tracks() {
+        let a = Vertex {
+            x: -5000.0,
+            y: -5000.0,
+        };
+        let b = Vertex {
+            x: 1000.0,
+            y: 3000.0,
+        };
+        assert!((a.distance_to(b) - 10_000.0).abs() < EPS);
+        assert!((distance_to_segment(a, b, b) - 10_000.0).abs() < EPS);
+        assert!(distance_to_segment(a, a, b).abs() < EPS);
+        let origin = Vertex { x: 0.0, y: 0.0 };
+        let near = Vertex {
+            x: 0.000_001,
+            y: 0.000_001,
+        };
+        assert!(origin.distance_to(near) > EPS);
+        assert!(origin.distance_to(near) < 0.000_003);
     }
 }
