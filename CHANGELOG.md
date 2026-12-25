@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **PCB text appears where you put it.** Since 1.5.1, `write_pcblib` told
+  Altium to place each text at its anchor but left the anchor at zero, so
+  Altium showed every text, the automatic `.Designator` included, at (0, 0).
+  The writer now stores the text's `x`/`y` in the anchor, and `read_pcblib`
+  reports the anchor as the position when Altium uses it, instead of the
+  text-box corner Altium recomputes. An unchanged text keeps its record byte
+  for byte. Libraries written by 1.5.1 or 1.5.2 read their texts at (0, 0),
+  where Altium shows them; write them again to place them (#643).
+- **Top and bottom PCB text alignment are no longer swapped.** Since 1.5.1 the
+  writer stored `top_*` alignments as Altium's bottom ones and the reverse, so a
+  top-left text hung above its point instead of below it. Altium numbers each
+  column of the alignment grid from top to bottom; the reader and writer now
+  follow it. Middle alignments were not affected (#643).
+
 ## [1.5.2] - 2026-12-20
 
 This patch fixes STEP model placement in footprint libraries with custom layer

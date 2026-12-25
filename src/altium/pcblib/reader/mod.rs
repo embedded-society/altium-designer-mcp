@@ -59,6 +59,27 @@ pub(super) fn text_justification(block: &[u8]) -> TextJustification {
     })
 }
 
+/// The anchor at 244/248, in internal units, when the flag at 240 tells
+/// Altium to use it (#643). Altium places such a text at its anchor and
+/// recomputes the corner at 13/17 from it, so the anchor is the text's
+/// position. `None` when the flag is clear or the record is too short.
+pub(super) fn text_anchor(block: &[u8]) -> Option<(i32, i32)> {
+    if block.get(240) != Some(&1) {
+        return None;
+    }
+    let x = block
+        .get(244..248)?
+        .try_into()
+        .ok()
+        .map(i32::from_le_bytes)?;
+    let y = block
+        .get(248..252)?
+        .try_into()
+        .ok()
+        .map(i32::from_le_bytes)?;
+    Some((x, y))
+}
+
 /// Result type for internal parse functions.
 ///
 /// Returns the parsed primitive along with the new offset on success,
