@@ -4425,6 +4425,59 @@ mod tests {
         }
 
         #[test]
+        fn step_fallback_includes_custom_copper_but_excludes_mask_openings() {
+            let dir = test_temp_dir();
+            let server = create_test_server(dir.path());
+            let path = dir.path().join("CustomBody.PcbLib");
+            let model = step_file(dir.path());
+            let shape = json!({
+                "outline": [{"x":-2,"y":-1},{"x":4,"y":-1},{"x":4,"y":1},
+                            {"x":1,"y":1},{"x":1,"y":3},{"x":-2,"y":3}],
+                "solder_mask":[{"outline":[{"x":-3,"y":-2},{"x":5,"y":-2},
+                                            {"x":5,"y":4},{"x":-3,"y":4}]}]
+            });
+            for embed in [false, true] {
+                let result = server.call_write_pcblib(&json!({
+                    "filepath":path, "append":false,
+                    "footprints":[{"name":"FP","step_model":{"filepath":model,"embed":embed},
+                        "pads":[{"designator":"7","x":0,"y":0,"width":6,"height":4,
+                                 "shape":"custom","custom_shape":shape}]}]
+                }));
+                assert!(!result.is_error, "{}", get_result_text(&result));
+                let lib = crate::altium::PcbLib::open(&path).unwrap();
+                let outline = &lib.get("FP").unwrap().component_bodies[0].outline;
+                let expected = [(-2.0, 3.0), (-2.0, -1.0), (4.0, -1.0), (4.0, 3.0)];
+                assert_eq!(outline.len(), expected.len());
+                for ((x, y), (a, b)) in outline.iter().zip(expected) {
+                    assert!((x - a).abs() < 0.000_002 && (y - b).abs() < 0.000_002);
+                }
+            }
+        }
+
+        #[test]
+        fn step_outline_rejects_bad_vertices_before_writing() {
+            let dir = test_temp_dir();
+            let server = create_test_server(dir.path());
+            let path = dir.path().join("BadOutline.PcbLib");
+            let model = step_file(dir.path());
+            for key in ["step_model", "model_3d"] {
+                for outline in [
+                    json!([[0, 0], [1, 0]]),
+                    json!([[0, 0], [1, 0], {"x": 1}, [0, 1]]),
+                    json!([[0, 0], [1, 0], [0, 6000]]),
+                ] {
+                    let mut fp = footprint("FP");
+                    fp[key] = json!({"filepath":model,"outline":outline});
+                    let result = server.call_write_pcblib(&json!({
+                        "filepath":path,"footprints":[fp]
+                    }));
+                    assert_error_mentions(&result, "outline");
+                    assert!(!path.exists());
+                }
+            }
+        }
+
+        #[test]
         fn write_pcblib_gates_embedded_step_models_against_the_allowlist() {
             // The embed source is read from disk at save time, so a path
             // outside the allow-list would be an arbitrary-file read.

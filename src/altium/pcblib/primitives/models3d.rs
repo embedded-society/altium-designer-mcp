@@ -20,6 +20,14 @@ pub struct Model3D {
     /// Rotation around Z axis in degrees.
     #[serde(default, serialize_with = "crate::altium::serde_round::serialize")]
     pub rotation: f64,
+    /// The body's 2D outline in footprint coordinates (mm), when the caller
+    /// gives one. Empty: the writer takes the model's own extent (#644).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "crate::altium::serde_round::xy_points"
+    )]
+    pub outline: Vec<(f64, f64)>,
 }
 
 /// An embedded 3D model stored in the `/Library/Models/` storage.
@@ -151,8 +159,9 @@ pub struct ComponentBody {
     /// mm; serialised as `{x, y}` objects, the shape the tool schema documents.
     ///
     /// Altium stores a closed polygon giving the body's 2D extent. When this is
-    /// empty the writer synthesises a bounding box from the footprint, since
-    /// Altium needs a non-degenerate outline to place and render the body.
+    /// empty the writer synthesises a bounding box from the pads, since Altium
+    /// needs a non-degenerate outline to place and render the body. A freshly
+    /// embedded STEP model gets the box of the model itself (#644).
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",

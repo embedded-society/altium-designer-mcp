@@ -290,6 +290,7 @@ impl PcbLib {
                     y_offset: body.model_2d_y,
                     z_offset: body.z_offset,
                     rotation: body.rotation_z,
+                    outline: Vec::new(),
                 });
 
                 tracing::trace!(

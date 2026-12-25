@@ -1982,11 +1982,27 @@ fn resolve_body_outline(body: &ComponentBody, footprint: &Footprint) -> Vec<(f64
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
-    for pad in &footprint.pads {
-        min_x = min_x.min(pad.x - pad.width / 2.0);
-        max_x = max_x.max(pad.x + pad.width / 2.0);
-        min_y = min_y.min(pad.y - pad.height / 2.0);
-        max_y = max_y.max(pad.y + pad.height / 2.0);
+    // Last resort (an external reference, or a model the extent reader cannot
+    // read): the pads' box, each pad turned by its rotation (#644).
+    // Linked copper is already in footprint coordinates. Its 1 mil anchor
+    // alone misses most of a custom land, and mask openings are not copper.
+    let links = footprint.custom_pad_regions();
+    for (pad, link) in footprint.pads.iter().zip(links) {
+        if let Some(index) = link {
+            let (left, bottom, right, top) = footprint.regions[index].bounds();
+            min_x = min_x.min(left);
+            min_y = min_y.min(bottom);
+            max_x = max_x.max(right);
+            max_y = max_y.max(top);
+            continue;
+        }
+        let (sin, cos) = pad.rotation.to_radians().sin_cos();
+        let half_w = (pad.width / 2.0).mul_add(cos.abs(), pad.height / 2.0 * sin.abs());
+        let half_h = (pad.width / 2.0).mul_add(sin.abs(), pad.height / 2.0 * cos.abs());
+        min_x = min_x.min(pad.x - half_w);
+        max_x = max_x.max(pad.x + half_w);
+        min_y = min_y.min(pad.y - half_h);
+        max_y = max_y.max(pad.y + half_h);
     }
     if !min_x.is_finite() {
         // No pads to bound — use a small default square.

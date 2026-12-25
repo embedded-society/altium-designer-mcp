@@ -417,7 +417,7 @@ mod tests {
         let fields = serde_field_names::<pcblib::Model3D>();
         assert_eq!(
             fields,
-            ["filepath", "x_offset", "y_offset", "z_offset", "rotation"]
+            ["filepath", "x_offset", "y_offset", "z_offset", "rotation", "outline"]
         );
         // Skipped-when-default fields are in the table too.
         assert!(serde_field_names::<pcblib::Text>().contains(&"barcode_font_name"));

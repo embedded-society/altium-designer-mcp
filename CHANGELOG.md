@@ -35,6 +35,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   top-left text hung above its point instead of below it. Altium numbers each
   column of the alignment grid from top to bottom; the reader and writer now
   follow it. Middle alignments were not affected (#643).
+- **Embedded STEP models supply the body outline and height.** The writer
+  estimates the model's bounding box after rotation and offsets and uses the
+  model's top for the overall height. Supply `outline` in `step_model` or
+  `model_3d` for an exact 2D projection. If the file is external or the
+  estimate is unavailable, the fallback now includes pad rotation and custom
+  copper outlines. Thanks to @kipman725 for the report and fix in #644 and #647.
 
 ## [1.5.2] - 2026-12-20
 

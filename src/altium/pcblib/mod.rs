@@ -44,6 +44,7 @@ mod polygon_connect;
 pub mod primitives;
 mod read_io;
 mod reader;
+pub mod step_extent;
 mod units;
 mod write_io;
 mod writer;
