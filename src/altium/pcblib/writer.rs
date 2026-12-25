@@ -1211,18 +1211,19 @@ fn encode_font_name_field(dst: &mut [u8], name: &str) {
     dst[i..i + 2].copy_from_slice(&[0, 0]);
 }
 
-/// PCB text anchors run from bottom to top in each column (#629).
+/// PCB text anchors run from top to bottom in each column (#643), so the
+/// from-scratch `BottomLeft` is the template's 3.
 const fn pcb_justification_to_id(j: TextJustification) -> u8 {
     match j {
-        TextJustification::BottomLeft => 1,
+        TextJustification::TopLeft => 1,
         TextJustification::MiddleLeft => 2,
-        TextJustification::TopLeft => 3,
-        TextJustification::BottomCenter => 4,
+        TextJustification::BottomLeft => 3,
+        TextJustification::TopCenter => 4,
         TextJustification::MiddleCenter => 5,
-        TextJustification::TopCenter => 6,
-        TextJustification::BottomRight => 7,
+        TextJustification::BottomCenter => 6,
+        TextJustification::TopRight => 7,
         TextJustification::MiddleRight => 8,
-        TextJustification::TopRight => 9,
+        TextJustification::BottomRight => 9,
     }
 }
 
@@ -1471,12 +1472,28 @@ pub fn encode_text_geometry(text: &Text, wide_index: Option<u32>) -> Vec<u8> {
     // zero fill — byte-identical to the "Arial\0…" template for a from-scratch text.
     encode_font_name_field(&mut block[46..110], &text.font_name);
 
-    // Preserve the stored anchor and cached offset on an untouched text.
-    // Altium needs the flag at 240 to honour a new or edited anchor (#629).
-    if original.is_none_or(|raw| super::reader::text_justification(raw) != text.justification) {
+    // Preserve the stored justification and flag on an untouched text.
+    // Altium needs the flag at 240 to honour a new or edited justification (#629).
+    let realigned =
+        original.is_none_or(|raw| super::reader::text_justification(raw) != text.justification);
+    if realigned {
         block[132] = pcb_justification_to_id(text.justification);
         block[240] = 1;
-        block[248..252].fill(0);
+    }
+
+    // With the flag set, Altium places the text at the anchor at 244/248 and
+    // recomputes the corner at 13/17 from it, so the anchor carries the
+    // position (#643). A text that keeps its anchor and justification also
+    // keeps the corner Altium cached for it.
+    if block[240] == 1 {
+        let (x, y) = (from_mm(text.x), from_mm(text.y));
+        if let Some(raw) =
+            original.filter(|raw| !realigned && super::reader::text_anchor(*raw) == Some((x, y)))
+        {
+            block[13..21].copy_from_slice(&raw[13..21]);
+        }
+        block[244..248].copy_from_slice(&x.to_le_bytes());
+        block[248..252].copy_from_slice(&y.to_le_bytes());
     }
 
     // Barcode block (offsets verified by diffing two authored barcodes). Each field
@@ -4118,21 +4135,41 @@ mod tests {
     fn pcb_justification_ids_are_column_major() {
         let mut text = Text::new(0.0, 0.0, ".Designator", 0.45, Layer::TopOverlay);
         for (justification, want) in [
-            (TextJustification::BottomLeft, 1),
+            (TextJustification::TopLeft, 1),
             (TextJustification::MiddleLeft, 2),
-            (TextJustification::TopLeft, 3),
-            (TextJustification::BottomCenter, 4),
+            (TextJustification::BottomLeft, 3),
+            (TextJustification::TopCenter, 4),
             (TextJustification::MiddleCenter, 5),
-            (TextJustification::TopCenter, 6),
-            (TextJustification::BottomRight, 7),
+            (TextJustification::BottomCenter, 6),
+            (TextJustification::TopRight, 7),
             (TextJustification::MiddleRight, 8),
-            (TextJustification::TopRight, 9),
+            (TextJustification::BottomRight, 9),
         ] {
             text.justification = justification;
             let block = encode_text_geometry(&text, None);
             assert_eq!(block[132], want, "{justification:?}");
             assert_eq!(block[240], 1);
             assert_eq!(&block[248..252], &[0; 4]);
+        }
+    }
+
+    #[test]
+    fn new_text_writes_its_position_into_the_anchor() {
+        // Regression for #643: the flag at 240 makes Altium place the text at
+        // the anchor, so a zero anchor put every authored text at (0, 0).
+        for justification in [
+            TextJustification::BottomLeft,
+            TextJustification::MiddleCenter,
+            TextJustification::TopRight,
+        ] {
+            let mut text = Text::new(2.0, -3.0, "EDGE", 0.4, Layer::TopOverlay);
+            text.justification = justification;
+            let block = encode_text_geometry(&text, None);
+            assert_eq!(block[240], 1, "{justification:?}");
+            assert_eq!(&block[244..248], &from_mm(2.0).to_le_bytes());
+            assert_eq!(&block[248..252], &from_mm(-3.0).to_le_bytes());
+            assert_eq!(&block[13..17], &from_mm(2.0).to_le_bytes());
+            assert_eq!(&block[17..21], &from_mm(-3.0).to_le_bytes());
         }
     }
 

@@ -879,21 +879,35 @@ Text has 2 blocks:
 | 225 | 1 | Barcode show-text flag (u8 bool) | yes (barcode only) |
 | 226-229 | 4 | V7 layer id (u32, derived from layer) | yes (write) |
 | 230-239 | 10 | Frame and snapping fields | template / replay |
-| 240 | 1 | Enable the justification at 132 | 1 for new or realigned text |
-| 241-247 | 7 | Other snapping fields | template / replay |
-| 248-251 | 4 | Cached offset | zero for new or realigned text |
+| 240 | 1 | Use the anchor: enables the justification at 132 and the anchor at 244/248 | 1 for new or realigned text |
+| 241-243 | 3 | Other snapping fields | template / replay |
+| 244-247 | 4 | Anchor X (i32) | yes, when 240 = 1 |
+| 248-251 | 4 | Anchor Y (i32) | yes, when 240 = 1 |
 
-**Text justification (@132)** runs from bottom to top in each column.
+**Text justification (@132)** runs from top to bottom in each column. Checked in Altium
+Designer 26.12.2 (#643): a text written with id 1 is drawn hanging below its anchor and the
+Properties panel shows it as left/top; ids 6 and 9 sit above the anchor and show as bottom.
+Versions 1.5.1-1.5.2 used the reverse order, so their top and bottom texts come out flipped.
 
 | ID | Position | ID | Position | ID | Position |
 |----|----------|----|----------|----|----------|
-| 1 | Bottom Left | 4 | Bottom Centre | 7 | Bottom Right |
+| 1 | Top Left | 4 | Top Centre | 7 | Top Right |
 | 2 | Middle Left | 5 | Middle Centre | 8 | Middle Right |
-| 3 | Top Left | 6 | Top Centre | 9 | Top Right |
+| 3 | Bottom Left | 6 | Bottom Centre | 9 | Bottom Right |
 
 When byte 240 is zero, Altium ignores byte 132 and uses bottom left. The reader reports
-that effective position. A save preserves the original anchor, flag and cached offset
-unless the alignment changes. Short records without the flag use the anchor byte.
+that effective position. A save preserves the original justification and flag unless the
+alignment changes. Short records without the flag use the anchor byte.
+
+**Text position (#643).** When byte 240 is 1, Altium places the text at the anchor at
+244/248 (the justified point) and recomputes 13/17 as the corner of the text box, ignoring
+what is stored there. `manual/layer_kinds.PcbLib` shows it: a bottom-centre `.Designator` with
+anchor (0, -0.2) mm and corner (-2.2528, -0.0125) mm. Altium-saved records with 240 = 0 carry
+the same point in both. The reader reports the anchor as the text's `x`/`y` when 240 is 1,
+and 13/17 otherwise. The writer puts the position in the anchor whenever 240 is 1, and in
+13/17 as well; a text that keeps its anchor and justification also keeps Altium's cached
+corner, so it round-trips byte for byte. Versions 1.5.1-1.5.2 set 240 but left the anchor
+at zero, so Altium showed their texts at (0, 0); this reader reports such texts there too.
 
 **Text kinds (@160):**
 
