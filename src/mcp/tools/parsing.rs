@@ -462,17 +462,30 @@ fn enum_field<T: serde::de::DeserializeOwned>(
 
 /// The optional `outline` of a `step_model` / `model_3d` (#644): vertices in
 /// any spelling the tools accept (`{x, y}` or `[x, y]`); empty when absent.
-fn step_model_outline(model_json: &Value) -> Vec<(f64, f64)> {
-    model_json
-        .get("outline")
-        .and_then(Value::as_array)
-        .map(|verts| {
-            verts
-                .iter()
-                .filter_map(crate::altium::serde_round::pair_from_json)
-                .collect()
+fn step_model_outline(model_json: &Value) -> Result<Vec<(f64, f64)>, ToolCallResult> {
+    let Some(value) = model_json.get("outline") else {
+        return Ok(Vec::new());
+    };
+    let vertices = value
+        .as_array()
+        .filter(|v| v.len() >= 3)
+        .ok_or_else(|| ToolCallResult::error("STEP outline needs at least three vertices"))?;
+    vertices
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let (x, y) = crate::altium::serde_round::pair_from_json(v).ok_or_else(|| {
+                ToolCallResult::error(format!(
+                    "STEP outline vertex {i} needs two numeric coordinates"
+                ))
+            })?;
+            McpServer::validate_coordinate(x, &format!("STEP outline vertex {i} x"))
+                .map_err(ToolCallResult::error)?;
+            McpServer::validate_coordinate(y, &format!("STEP outline vertex {i} y"))
+                .map_err(ToolCallResult::error)?;
+            Ok((x, y))
         })
-        .unwrap_or_default()
+        .collect()
 }
 
 /// One contour of a region: every vertex must carry both coordinates, since
@@ -1409,7 +1422,7 @@ impl McpServer {
                             .get("rotation")
                             .and_then(Value::as_f64)
                             .unwrap_or(0.0),
-                        outline: step_model_outline(model_json),
+                        outline: step_model_outline(model_json)?,
                     });
                 } else {
                     // External reference only: a model-backed body whose file
@@ -1448,7 +1461,7 @@ impl McpServer {
                         layer: Layer::Top3DBody,
                         // Not read from disk: only an outline the caller gives
                         // replaces the pads' box (#644).
-                        outline: step_model_outline(model_json),
+                        outline: step_model_outline(model_json)?,
                         unique_id: None,
                         guid: None,
                         model_checksum: 0, // External reference: no embedded model.
@@ -1527,7 +1540,7 @@ impl McpServer {
                         .get("rotation")
                         .and_then(Value::as_f64)
                         .unwrap_or(0.0),
-                    outline: step_model_outline(model_json),
+                    outline: step_model_outline(model_json)?,
                 });
             }
         }

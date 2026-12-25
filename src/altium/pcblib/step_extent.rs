@@ -36,6 +36,11 @@ pub struct Extent {
 /// `None` if the data is not a STEP file this reader understands.
 #[must_use]
 pub fn model_extent(data: &[u8], rotation_z: f64) -> Option<Extent> {
+    // Estimation is optional. Keep the original STEP payload available for
+    // embedding if the model exceeds the parser or assembly work limits.
+    if data.len() > 64 * 1024 * 1024 || !rotation_z.is_finite() {
+        return None;
+    }
     let text = String::from_utf8_lossy(data);
     let entities = parse_data(&text)?;
     let scale = length_scale(&entities);
@@ -43,15 +48,23 @@ pub fn model_extent(data: &[u8], rotation_z: f64) -> Option<Extent> {
     let body = Tf::rotation_z(rotation_z.to_radians());
     let reps = shape_representations(&entities);
     let parents = parent_links(&entities);
-    let mut worlds = HashMap::new();
+    let mut instances = 100_000;
+    let mut visits = 4_000_000;
     for &rep in &reps {
         let items = entities
             .simple(rep)
             .and_then(|(_, args)| args.get(1))
             .map(refs)
             .unwrap_or_default();
-        for world in world_transforms(rep, &parents, &mut worlds, 0) {
-            walk(&entities, &items, &body.then(&world), &mut bounds, 0);
+        for world in world_transforms(rep, &parents, &mut instances)? {
+            walk(
+                &entities,
+                &items,
+                &body.then(&world),
+                &mut bounds,
+                0,
+                &mut visits,
+            )?;
         }
     }
     bounds.extent(scale)
@@ -183,6 +196,7 @@ fn collect_refs(p: &Param, out: &mut Vec<u32>) {
 struct Lexer<'a> {
     s: &'a [u8],
     i: usize,
+    remaining: usize,
 }
 
 impl Lexer<'_> {
@@ -237,22 +251,32 @@ impl Lexer<'_> {
         {
             self.i += 1;
         }
+        let value: f64 = std::str::from_utf8(&self.s[start..self.i])
+            .ok()?
+            .parse()
+            .ok()?;
+        value.is_finite().then_some(value)
+    }
+
+    fn id(&mut self) -> Option<u32> {
+        let start = self.i;
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.i += 1;
+        }
         std::str::from_utf8(&self.s[start..self.i])
             .ok()?
             .parse()
             .ok()
     }
 
-    fn param(&mut self) -> Option<Param> {
+    fn param(&mut self, depth: u8) -> Option<Param> {
+        self.remaining = self.remaining.checked_sub(1)?;
         self.skip();
         let c = self.peek()?;
         match c {
             b'#' => {
                 self.i += 1;
-                let n = self.number()?;
-                // Entity ids are whole numbers well inside u32.
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                Some(Param::Ref(n as u32))
+                self.id().map(Param::Ref)
             }
             b'\'' => {
                 self.i += 1;
@@ -279,7 +303,7 @@ impl Lexer<'_> {
             }
             b'(' => {
                 self.i += 1;
-                Some(Param::List(self.params()?))
+                Some(Param::List(self.params(depth + 1)?))
             }
             b'$' | b'*' => {
                 self.i += 1;
@@ -288,14 +312,17 @@ impl Lexer<'_> {
             c if c.is_ascii_alphabetic() => {
                 let w = self.word();
                 self.eat(b'(')?;
-                Some(Param::Typed(w, self.params()?))
+                Some(Param::Typed(w, self.params(depth + 1)?))
             }
             _ => self.number().map(Param::Num),
         }
     }
 
     /// Parameters up to and including the closing `)`.
-    fn params(&mut self) -> Option<Vec<Param>> {
+    fn params(&mut self, depth: u8) -> Option<Vec<Param>> {
+        if depth > 32 {
+            return None;
+        }
         let mut out = Vec::new();
         self.skip();
         if self.peek() == Some(b')') {
@@ -303,7 +330,7 @@ impl Lexer<'_> {
             return Some(out);
         }
         loop {
-            out.push(self.param()?);
+            out.push(self.param(depth)?);
             self.skip();
             match self.peek()? {
                 b',' => self.i += 1,
@@ -319,7 +346,7 @@ impl Lexer<'_> {
     /// `#id = RECORD(...);` or `#id = ( A(...) B(...) );`.
     fn entity(&mut self) -> Option<(u32, Vec<Record>)> {
         self.eat(b'#')?;
-        let id = self.number()?;
+        let id = self.id()?;
         self.eat(b'=')?;
         self.skip();
         let records = if self.peek() == Some(b'(') {
@@ -333,17 +360,17 @@ impl Lexer<'_> {
                 }
                 let name = self.word();
                 self.eat(b'(')?;
-                records.push((name, self.params()?));
+                self.remaining = self.remaining.checked_sub(1)?;
+                records.push((name, self.params(0)?));
             }
             records
         } else {
             let name = self.word();
             self.eat(b'(')?;
-            vec![(name, self.params()?)]
+            vec![(name, self.params(0)?)]
         };
         self.eat(b';')?;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        Some((id as u32, records))
+        Some((id, records))
     }
 }
 
@@ -362,6 +389,7 @@ fn parse_data(text: &str) -> Option<Entities> {
     let mut lx = Lexer {
         s,
         i: find(s, 0, b"DATA;")? + 5,
+        remaining: 4_000_000,
     };
     let mut map = HashMap::new();
     loop {
@@ -370,9 +398,11 @@ fn parse_data(text: &str) -> Option<Entities> {
             break; // ENDSEC
         }
         let (id, records) = lx.entity()?;
-        map.insert(id, records);
+        if map.len() >= 500_000 || map.insert(id, records).is_some() {
+            return None;
+        }
     }
-    (!map.is_empty()).then_some(Entities(map))
+    (!map.is_empty() && s[lx.i..].starts_with(b"ENDSEC;")).then_some(Entities(map))
 }
 
 /// mm per length unit of the file: the length unit its geometry context
@@ -545,7 +575,12 @@ impl Bounds {
     }
 
     fn extent(&self, scale: f64) -> Option<Extent> {
-        let finite = self.min.iter().chain(&self.max).all(|v| v.is_finite());
+        let finite = scale > 0.0
+            && self
+                .min
+                .iter()
+                .chain(&self.max)
+                .all(|v| (v * scale).is_finite());
         finite.then(|| Extent {
             min: self.min.map(|v| v * scale),
             max: self.max.map(|v| v * scale),
@@ -562,10 +597,21 @@ fn is_shape_rep(records: &[Record]) -> bool {
 }
 
 fn shape_representations(e: &Entities) -> Vec<u32> {
+    // A mapped component is defined in its own local frame. Its placement
+    // comes from MAPPED_ITEM, so counting it again at the origin enlarges
+    // the box of a translated assembly.
+    let mapped: HashSet<_> =
+        e.0.keys()
+            .filter_map(|&id| {
+                let map = as_ref(e.record(id, "MAPPED_ITEM")?.get(1)?)?;
+                as_ref(e.record(map, "REPRESENTATION_MAP")?.get(1)?)
+            })
+            .collect();
     let mut reps: Vec<u32> =
         e.0.iter()
             .filter(|(_, r)| r.len() == 1 && is_shape_rep(r))
             .map(|(&id, _)| id)
+            .filter(|id| !mapped.contains(id))
             .collect();
     reps.sort_unstable();
     reps
@@ -611,36 +657,42 @@ fn item_defined_transform(e: &Entities, id: u32) -> Option<Tf> {
 fn world_transforms(
     rep: u32,
     parents: &HashMap<u32, Vec<(u32, Tf)>>,
-    memo: &mut HashMap<u32, Vec<Tf>>,
-    depth: u32,
-) -> Vec<Tf> {
-    if let Some(known) = memo.get(&rep) {
-        return known.clone();
-    }
-    let out = match parents.get(&rep) {
-        Some(links) if depth < 32 => {
-            let mut out = Vec::new();
-            for &(parent, tf) in links {
-                for world in world_transforms(parent, parents, memo, depth + 1) {
-                    out.push(world.then(&tf));
-                }
+    remaining: &mut usize,
+) -> Option<Vec<Tf>> {
+    let mut stack = vec![(rep, Tf::IDENTITY, 0)];
+    let mut out = Vec::new();
+    while let Some((id, local, depth)) = stack.pop() {
+        if let Some(links) = parents.get(&id) {
+            if depth >= 32 {
+                return None;
             }
-            out
+            *remaining = remaining.checked_sub(links.len())?;
+            for &(parent, tf) in links {
+                stack.push((parent, tf.then(&local), depth + 1));
+            }
+        } else {
+            out.push(local);
         }
-        _ => vec![Tf::IDENTITY],
-    };
-    memo.insert(rep, out.clone());
-    out
+    }
+    Some(out)
 }
 
 /// Bounds everything reachable from `items` under `tf`.
-fn walk(e: &Entities, items: &[u32], tf: &Tf, bounds: &mut Bounds, depth: u32) {
+fn walk(
+    e: &Entities,
+    items: &[u32],
+    tf: &Tf,
+    bounds: &mut Bounds,
+    depth: u32,
+    visits: &mut usize,
+) -> Option<()> {
     if depth > 16 {
-        return;
+        return None;
     }
     let mut seen = HashSet::new();
     let mut stack: Vec<u32> = items.to_vec();
     while let Some(id) = stack.pop() {
+        *visits = visits.checked_sub(1)?;
         if !seen.insert(id) {
             continue;
         }
@@ -649,7 +701,7 @@ fn walk(e: &Entities, items: &[u32], tf: &Tf, bounds: &mut Bounds, depth: u32) {
             continue; // placed by its own transforms
         }
         if let Some(args) = e.record(id, "MAPPED_ITEM") {
-            mapped_item(e, args, tf, bounds, depth);
+            mapped_item(e, args, tf, bounds, depth, visits)?;
             continue;
         }
         if let Some(args) = e.record(id, "VERTEX_POINT") {
@@ -713,34 +765,36 @@ fn walk(e: &Entities, items: &[u32], tf: &Tf, bounds: &mut Bounds, depth: u32) {
             }
         }
     }
+    Some(())
 }
 
 /// `MAPPED_ITEM(name, REPRESENTATION_MAP(origin, rep), target)`.
-fn mapped_item(e: &Entities, args: &[Param], tf: &Tf, bounds: &mut Bounds, depth: u32) {
-    let Some(map) = args.get(1).and_then(as_ref) else {
-        return;
-    };
-    let Some(map_args) = e.record(map, "REPRESENTATION_MAP") else {
-        return;
-    };
+fn mapped_item(
+    e: &Entities,
+    args: &[Param],
+    tf: &Tf,
+    bounds: &mut Bounds,
+    depth: u32,
+    visits: &mut usize,
+) -> Option<()> {
+    let map = args.get(1).and_then(as_ref)?;
+    let map_args = e.record(map, "REPRESENTATION_MAP")?;
     let origin = map_args
         .first()
         .and_then(as_ref)
         .and_then(|p| e.placement(p));
     let target = args.get(2).and_then(as_ref).and_then(|p| e.placement(p));
     let (Some(origin), Some(target)) = (origin, target) else {
-        return;
+        return None;
     };
-    let Some(rep) = map_args.get(1).and_then(as_ref) else {
-        return;
-    };
+    let rep = map_args.get(1).and_then(as_ref)?;
     let items = e
         .simple(rep)
         .and_then(|(_, a)| a.get(1))
         .map(refs)
         .unwrap_or_default();
     let inner = tf.then(&target.then(&origin.inverse()));
-    walk(e, &items, &inner, bounds, depth + 1);
+    walk(e, &items, &inner, bounds, depth + 1, visits)
 }
 
 /// A B-spline curve's control points: index 2 in a simple entity (after the

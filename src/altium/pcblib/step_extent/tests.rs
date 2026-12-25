@@ -180,10 +180,30 @@ fn a_mapped_item_places_its_representation() {
          #51=REPRESENTATION_MAP(#52,#20);\n\
          #52=AXIS2_PLACEMENT_3D('',#1,$,$);\n\
          #53=AXIS2_PLACEMENT_3D('',#54,$,$);\n\
-         #54=CARTESIAN_POINT('',(0.,0.,5.));\n",
+         #54=CARTESIAN_POINT('',(7.,0.,5.));\n",
     );
-    // the part on its own (#20 is a root too), and its mapped copy 5 higher
-    assert_extent(model_extent(&data, 0.0), [0.0, 0.0, 0.0], [1.0, 1.0, 6.0]);
+    // The map defines a reusable part. Only the placed instance contributes.
+    assert_extent(model_extent(&data, 0.0), [7.0, 0.0, 5.0], [8.0, 1.0, 6.0]);
+}
+
+#[test]
+fn incomplete_or_excessively_nested_data_does_not_give_a_partial_box() {
+    let nested = format!(
+        "{BOX_EDGE}#29=GROUP({}1{});",
+        "(".repeat(64),
+        ")".repeat(64)
+    );
+    assert!(model_extent(&step(&nested), 0.0).is_none());
+    assert!(model_extent(&step(&format!("{BOX_EDGE}missing entity")), 0.0).is_none());
+    assert!(model_extent(&step(&BOX_EDGE.replace("3.,4.", "1E400,4.")), 0.0).is_none());
+}
+
+#[test]
+fn assembly_cycles_have_no_extent() {
+    let cycle = "#21=SHAPE_REPRESENTATION_RELATIONSHIP('','',#10,#22);
+                 #22=SHAPE_REPRESENTATION('',(),#90);
+                 #23=SHAPE_REPRESENTATION_RELATIONSHIP('','',#22,#10);";
+    assert!(model_extent(&step(&format!("{BOX_EDGE}{cycle}")), 0.0).is_none());
 }
 
 #[test]

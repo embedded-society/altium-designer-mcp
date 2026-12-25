@@ -1051,7 +1051,14 @@ body has the outline +-1.000 x +-0.625 mm (shifted by `MODEL.2D.X/Y` = -0.0013/-
 (`step_extent.rs`: edge vertices, exact circle and ellipse arc extremes, B-spline control
 points, assembly transforms and the file's length unit). A model it cannot read, and an
 external reference (never read from disk), fall back to the pads' box, each pad turned by its
-rotation. `step_model.outline` overrides the box.
+rotation. `step_model.outline` overrides the box. Supply at least three complete
+vertices in footprint coordinates (mm).
+
+The estimate uses the model's edges. A curved face can extend beyond its edges,
+and spline control points can overestimate the curve. Use an explicit outline
+when the exact projection matters. A mapped part contributes at its placed
+position. The parser limits input size (64 MiB), nesting and assembly work.
+When it cannot establish a box within those limits, the STEP file still embeds.
 
 Unmodelled keys captured on read are re-emitted verbatim **at their read position** — the key
 order is carried as `param_key_order`, as for regions, because Altium interleaves them

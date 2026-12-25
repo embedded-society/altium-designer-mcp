@@ -4416,6 +4416,29 @@ mod tests {
         }
 
         #[test]
+        fn step_outline_rejects_bad_vertices_before_writing() {
+            let dir = test_temp_dir();
+            let server = create_test_server(dir.path());
+            let path = dir.path().join("BadOutline.PcbLib");
+            let model = step_file(dir.path());
+            for key in ["step_model", "model_3d"] {
+                for outline in [
+                    json!([[0, 0], [1, 0]]),
+                    json!([[0, 0], [1, 0], {"x": 1}, [0, 1]]),
+                    json!([[0, 0], [1, 0], [0, 6000]]),
+                ] {
+                    let mut fp = footprint("FP");
+                    fp[key] = json!({"filepath":model,"outline":outline});
+                    let result = server.call_write_pcblib(&json!({
+                        "filepath":path,"footprints":[fp]
+                    }));
+                    assert_error_mentions(&result, "outline");
+                    assert!(!path.exists());
+                }
+            }
+        }
+
+        #[test]
         fn write_pcblib_gates_embedded_step_models_against_the_allowlist() {
             // The embed source is read from disk at save time, so a path
             // outside the allow-list would be an arbitrary-file read.
