@@ -55,12 +55,13 @@ page with limit and offset: the result reports total_count, returned_count, offs
 
 Read an Altium .SchLib file: every symbol with its primitives (pins, rectangles, round_rects, lines, polylines, polygons, arcs, pies, images, text_frames, beziers,
 ellipses, elliptical_arcs, labels, ieee_symbols), parameters and footprint links as structured JSON. Coordinates are in schematic units (10 units = 1 grid square, not
-mm). Use it to study a library's symbol style or to fetch data for a read-modify-write. For one symbol whose name you know, get_component is cheaper; to find symbols by
-name pattern across libraries, search_components; for names alone, list_components. Each symbol is the same JSON shape get_component, export_library and write_schlib use,
-so a symbol read here can be passed to write_schlib or update_component as it is. Fields such as unique_id, primitive_order, header_params, raw_params, all_pin_count,
-extra_streams and storage_name preserve the symbol's original records, extra streams and record order. Pass these fields back unchanged when editing a symbol and omit
-them when authoring one from scratch. Empty lists and optional fields with no value are omitted. For a large library, page with limit and offset: the result reports
-total_count, returned_count, offset and has_more. component_name fetches one symbol and turns paging off.
+mm). Use it to study a library's symbol style or to fetch data for a read-modify-write. If status is 'partial', inspect read_warnings and avoid writing the result back.
+For one symbol whose name you know, get_component is cheaper; to find symbols by name pattern across libraries, search_components; for names alone, list_components. Each
+symbol is the same JSON shape get_component, export_library and write_schlib use, so a symbol read here can be passed to write_schlib or update_component as it is. Fields
+such as unique_id, primitive_order, header_params, raw_params, all_pin_count, extra_streams and storage_name preserve the symbol's original records, extra streams and
+record order. Pass these fields back unchanged when editing a symbol and omit them when authoring one from scratch. Empty lists and optional fields with no value are
+omitted. For a large library, page with limit and offset: the result reports total_count, returned_count, offset and has_more. component_name fetches one symbol and turns
+paging off.
 
 **Example**
 
@@ -267,12 +268,12 @@ separator of Altium's record format, which cannot hold it.
 
 **Write a SchLib** — writes files (a backup is taken first)
 
-Write schematic symbols to an Altium .SchLib file (set 'append': true to add to an existing library instead of replacing it). Each symbol is defined by its primitives:
-pins, rectangles, round_rects, lines, polylines, polygons, arcs, pies, images, text_frames, beziers, ellipses, elliptical_arcs, labels, and text — plus its designator,
-parameters (Value, Manufacturer, ...) and footprint links ('footprints', name + optional library_path). Multi-part symbols set 'part_count' and tag each pin with
-'owner_part_id'. Coordinates must be in schematic units (10 units = 1 grid square, not mm); a pin's (x, y) is its body-attach end and 'orientation' is the direction it
-points outward — the response echoes each pin's computed body_end and tip. No text field may contain '|', the separator of Altium's record format; Altium's own editor
-stores it as '¦' (U+00A6).
+Write schematic symbols to an Altium .SchLib file (set 'append': true to add to an existing library instead of replacing it). Appending stops before backup or save if the
+reader skipped data. Each symbol is defined by its primitives: pins, rectangles, round_rects, lines, polylines, polygons, arcs, pies, images, text_frames, beziers,
+ellipses, elliptical_arcs, labels, and text — plus its designator, parameters (Value, Manufacturer, ...) and footprint links ('footprints', name + optional library_path).
+Multi-part symbols set 'part_count' and tag each pin with 'owner_part_id'. Coordinates must be in schematic units (10 units = 1 grid square, not mm); a pin's (x, y) is
+its body-attach end and 'orientation' is the direction it points outward — the response echoes each pin's computed body_end and tip. No text field may contain '|', the
+separator of Altium's record format; Altium's own editor stores it as '¦' (U+00A6).
 
 **Example**
 
@@ -405,8 +406,8 @@ deleted, not_found, or error. Use dry_run=true to preview changes without modify
 **Validate a library** — read-only
 
 Validate an Altium library file for common issues. Checks for: empty components (no pads/pins), duplicate designators, invalid coordinates, zero-size primitives,
-overlapping pads, 3D bodies whose embedded model the library does not contain, embedded models no footprint references, and other integrity problems. Returns a list of
-warnings and errors.
+overlapping pads, 3D bodies whose embedded model the library does not contain, embedded models no footprint references, skipped SchLib records and other integrity
+problems. Returns a list of warnings and errors.
 
 **Example**
 

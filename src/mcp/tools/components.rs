@@ -155,7 +155,7 @@ impl McpServer {
         use crate::altium::SchLib;
 
         // Read the library
-        let mut library = match SchLib::open(filepath) {
+        let mut library = match SchLib::open_complete(filepath) {
             Ok(lib) => lib,
             Err(e) => return ToolCallResult::error(format!("Failed to read library: {e}")),
         };
@@ -355,7 +355,7 @@ impl McpServer {
         use crate::altium::SchLib;
 
         // Read the library
-        let mut library = match SchLib::open(filepath) {
+        let mut library = match SchLib::open_complete(filepath) {
             Ok(lib) => lib,
             Err(e) => return ToolCallResult::error(format!("Failed to read library: {e}")),
         };
@@ -706,7 +706,7 @@ impl McpServer {
         use crate::altium::SchLib;
 
         // Read the source library
-        let source_library = match SchLib::open(source_filepath) {
+        let source_library = match SchLib::open_complete(source_filepath) {
             Ok(lib) => lib,
             Err(e) => return ToolCallResult::error(format!("Failed to read source library: {e}")),
         };
@@ -733,7 +733,7 @@ impl McpServer {
 
         // Read or create the target library
         let mut target_library = if std::path::Path::new(target_filepath).exists() {
-            match SchLib::open(target_filepath) {
+            match SchLib::open_complete(target_filepath) {
                 Ok(lib) => lib,
                 Err(e) => {
                     return ToolCallResult::error(format!("Failed to read target library: {e}"))
@@ -1098,7 +1098,7 @@ impl McpServer {
 
         // Read or create target library
         let mut target_library = if std::path::Path::new(target_filepath).exists() {
-            match SchLib::open(target_filepath) {
+            match SchLib::open_complete(target_filepath) {
                 Ok(lib) => lib,
                 Err(e) => {
                     return ToolCallResult::error(format!("Failed to read target library: {e}"))
@@ -1122,7 +1122,7 @@ impl McpServer {
         let mut source_details: Vec<Value> = Vec::new();
 
         for source_path in source_paths {
-            let source_library = match SchLib::open(source_path) {
+            let source_library = match SchLib::open_complete(source_path) {
                 Ok(lib) => lib,
                 Err(e) => {
                     return ToolCallResult::error(format!(
@@ -1388,7 +1388,7 @@ impl McpServer {
         use crate::altium::SchLib;
 
         // Read the library
-        let mut library = match SchLib::open(filepath) {
+        let mut library = match SchLib::open_complete(filepath) {
             Ok(lib) => lib,
             Err(e) => {
                 let result = json!({

@@ -72,7 +72,7 @@ impl McpServer {
                         "count": params.len(),
                     });
 
-                    return ToolCallResult::text(serde_json::to_string_pretty(&result).unwrap());
+                    return super::schlib_result(&library, result);
                 }
 
                 // Get single parameter
@@ -97,7 +97,7 @@ impl McpServer {
                             "operation": "get",
                             "parameter": serde_json::to_value(p).unwrap_or(Value::Null),
                         });
-                        ToolCallResult::text(serde_json::to_string_pretty(&result).unwrap())
+                        super::schlib_result(&library, result)
                     }
                     None => ToolCallResult::error(format!(
                         "Parameter '{parameter_name}' not found in symbol '{component_name}'"
@@ -107,7 +107,7 @@ impl McpServer {
 
             "set" | "add" | "delete" => {
                 // These operations require modifying the library
-                let mut library = match SchLib::open(filepath) {
+                let mut library = match SchLib::open_complete(filepath) {
                     Ok(lib) => lib,
                     Err(e) => return ToolCallResult::error(format!("Failed to read library: {e}")),
                 };
@@ -392,7 +392,7 @@ impl McpServer {
                     "count": footprints.len(),
                 });
 
-                ToolCallResult::text(serde_json::to_string_pretty(&result).unwrap())
+                super::schlib_result(&library, result)
             }
 
             "add" | "remove" => {
@@ -404,7 +404,7 @@ impl McpServer {
                 };
 
                 // Read the library
-                let mut library = match SchLib::open(filepath) {
+                let mut library = match SchLib::open_complete(filepath) {
                     Ok(lib) => lib,
                     Err(e) => return ToolCallResult::error(format!("Failed to read library: {e}")),
                 };

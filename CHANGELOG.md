@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- SchLib edits now stop before backup or save if the reader skipped a symbol
+  or record. You can still inspect the readable symbols. `read_schlib` reports
+  what it skipped and `validate_library` flags the omissions as errors.
+- Appending a symbol now preserves elliptical arcs with a secondary radius
+  below one schematic unit. Previously a radius of 0.5 could become 5.
+- `write_schlib` includes fractional pin positions and lengths in its geometry
+  report. The bounding box now covers every supported graphic, including
+  symbols drawn without pins or rectangles.
+
 ## [1.6.0] - 2026-12-25
 
 You can now draw a polygonal copper land with one pad designator and several

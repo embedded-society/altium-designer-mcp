@@ -5,6 +5,22 @@ use serde_json::{json, Value};
 use crate::mcp::server::{McpServer, ToolCallResult};
 use crate::mcp::tools::parsing::DESCRIPTION_MAX_LEN;
 
+/// A library with skipped records cannot pass either validation pass.
+fn incomplete_read_issues(library: &crate::altium::SchLib) -> Vec<Value> {
+    library
+        .read_warnings()
+        .iter()
+        .map(|message| {
+            json!({
+                "severity": "error",
+                "kind": "incomplete_read",
+                "component": null,
+                "issue": message,
+            })
+        })
+        .collect()
+}
+
 /// The footprint kinds a CSV export counts, in reading order — every kind,
 /// pads first (a test holds this to `PrimitiveKind::WRITE_ORDER`).
 const PCB_CSV_KINDS: [crate::altium::pcblib::PrimitiveKind;
@@ -258,7 +274,7 @@ impl McpServer {
         use crate::altium::SchLib;
 
         // Read the library
-        let mut library = match SchLib::open(filepath) {
+        let mut library = match SchLib::open_complete(filepath) {
             Ok(lib) => lib,
             Err(e) => {
                 let result = json!({
@@ -596,7 +612,7 @@ impl McpServer {
             }
         };
 
-        let mut issues: Vec<Value> = Vec::new();
+        let mut issues = incomplete_read_issues(&library);
         let component_count = library.len();
 
         // Check for empty library
@@ -806,7 +822,7 @@ impl McpServer {
         use crate::altium::SchLib;
 
         let library = SchLib::open(filepath).ok()?;
-        let mut issues: Vec<Value> = Vec::new();
+        let mut issues: Vec<Value> = incomplete_read_issues(&library);
 
         for symbol in library.iter() {
             let name = &symbol.name;
@@ -1025,6 +1041,11 @@ impl McpServer {
         };
 
         if format == "json" {
+            if let Err(e) = library.ensure_complete() {
+                return ToolCallResult::error(format!(
+                    "Cannot export a partial SchLib as JSON. {e}"
+                ));
+            }
             // Full JSON export: the struct's own serde shape, which is the
             // shape write_schlib/import_library accept in full — every fidelity
             // carrier included (record order, header key order, identities) —
@@ -1083,7 +1104,7 @@ impl McpServer {
                 "csv": csv_content,
             });
 
-            ToolCallResult::text(serde_json::to_string_pretty(&result).unwrap())
+            super::schlib_result(&library, result)
         }
     }
 
@@ -1424,7 +1445,7 @@ impl McpServer {
 
         // If append mode and file exists, read existing library; otherwise create new
         let mut library = if append && std::path::Path::new(output_path).exists() {
-            match SchLib::open(output_path) {
+            match SchLib::open_complete(output_path) {
                 Ok(lib) => lib,
                 Err(e) => {
                     return ToolCallResult::error(format!(

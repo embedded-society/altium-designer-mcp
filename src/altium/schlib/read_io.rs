@@ -3,15 +3,31 @@
 //! out of `mod.rs` for navigability; same `impl SchLib`.
 
 use cfb::CompoundFile;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
-use tracing::warn;
 
-use super::{pin_aux, reader, storage, AltiumError, AltiumResult, SchLib, Symbol};
+use super::{pin_aux, reader, storage, AltiumError, AltiumResult, ReadWarnings, SchLib, Symbol};
 use crate::altium::inflate::Budget;
+
+impl ReadWarnings {
+    /// An absent optional stream is ordinary. Losing an existing one to a
+    /// read error makes the library unsafe to rewrite.
+    fn read_stream<R: Read + Seek>(
+        &mut self,
+        cfb: &mut CompoundFile<R>,
+        path: &str,
+    ) -> Option<Vec<u8>> {
+        let bytes = crate::altium::read_stream_opt(cfb, path);
+        if bytes.is_none() && cfb.is_stream(path) {
+            self.report(path, format_args!("could not read the stream"));
+        }
+        bytes
+    }
+}
 
 impl SchLib {
     /// Reads a `SchLib` from any reader implementing `Read + Seek`.
+    /// Inspect [`Self::read_warnings`] for records that could not be retained.
     ///
     /// # Errors
     ///
@@ -29,6 +45,7 @@ impl SchLib {
         let mut cfb = crate::altium::open_ole(reader)?;
 
         let mut lib = Self::new();
+        let warnings = &mut lib.read_warnings;
 
         // Read FileHeader to get component list
         let header = read_file_header(&mut cfb)?;
@@ -36,8 +53,8 @@ impl SchLib {
         lib.file_header.clone_from(&header.segments);
 
         // Components are discovered by walking the storages that actually hold a
-        // `Data` stream, with the FileHeader's LibRef list used only for ordering
-        // — the same approach the PcbLib reader takes.
+        // `Data` stream, with the FileHeader's LibRef list used for ordering
+        // and to detect missing components.
         //
         // The header cannot be trusted for lookup: it is a Windows-1252 parameter
         // block, while a CFB storage name is UTF-16, so for a name outside that
@@ -47,13 +64,9 @@ impl SchLib {
         // storage name, so the mapping also depends on the locale that authored
         // the file. Enumerating storages sidesteps all of it.
         let storages: Vec<String> = cfb
-            .walk()
+            .read_root_storage()
             .filter(cfb::Entry::is_storage)
-            .filter_map(|e| {
-                let path = e.path().to_path_buf();
-                let name = path.file_name()?.to_string_lossy().to_string();
-                (!name.is_empty()).then_some(name)
-            })
+            .map(|entry| entry.name().to_string())
             .filter(|name| cfb.is_stream(format!("/{name}/Data")))
             .collect();
 
@@ -62,29 +75,9 @@ impl SchLib {
         // bytes the header lists it under, whatever locale authored the file.
         let mut read: Vec<(String, Symbol)> = Vec::with_capacity(storages.len());
         for comp_name in storages {
-            let stream_path = format!("{comp_name}/Data");
-
-            let mut stream = match cfb.open_stream(&stream_path) {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!(
-                        component = %comp_name,
-                        error = %e,
-                        "Failed to open component stream, skipping"
-                    );
-                    continue;
-                }
-            };
-
-            let mut data = Vec::new();
-            if let Err(e) = stream.read_to_end(&mut data) {
-                warn!(
-                    component = %comp_name,
-                    error = %e,
-                    "Failed to read component data, skipping"
-                );
+            let Some(data) = warnings.read_stream(&mut cfb, &format!("{comp_name}/Data")) else {
                 continue;
-            }
+            };
 
             let mut symbol = Symbol::new(&comp_name);
             // Remember the storage so a rewrite keeps the symbol where Altium
@@ -96,10 +89,9 @@ impl SchLib {
                 .cloned()
                 .unwrap_or_default();
 
-            reader::parse_data_stream(&mut symbol, &data);
-
-            apply_pin_aux_streams(&mut cfb, &comp_name, &mut symbol, &mut budget)?;
-            carry_extra_streams(&mut cfb, &comp_name, &mut symbol);
+            reader::parse_data_stream_with_warnings(&mut symbol, &data, &comp_name, warnings);
+            apply_pin_aux_streams(&mut cfb, &comp_name, &mut symbol, &mut budget, warnings)?;
+            carry_extra_streams(&mut cfb, &comp_name, &mut symbol, warnings);
             read.push((comp_name, symbol));
         }
 
@@ -113,12 +105,14 @@ impl SchLib {
         // is the authoritative map back). An Altium file authored on another
         // locale widens its storage names through a code page we cannot
         // reconstruct, which is why the declared name comes first.
-        let section_keys = crate::altium::read_stream_opt(&mut cfb, "/SectionKeys")
-            .map(|data| section_keys_map(&data))
+        lib.section_keys_read = warnings.read_stream(&mut cfb, "/SectionKeys");
+        let section_keys = lib
+            .section_keys_read
+            .as_deref()
+            .map(section_keys_map)
             .unwrap_or_default();
-        let order = order_by_header(&header.component_names, &read, &section_keys);
-
-        lib.aliases = read_aliases(&mut cfb, &read);
+        lib.aliases = read_aliases(&mut cfb, &read, warnings);
+        let order = order_by_header(&header, &read, &section_keys, &lib.aliases, warnings);
 
         let mut slots: Vec<Option<Symbol>> = read.into_iter().map(|(_, s)| Some(s)).collect();
         for i in order {
@@ -131,7 +125,12 @@ impl SchLib {
                 }
                 // Keyed by the symbol's actual name (from LibReference), which
                 // handles long names truncated in the OLE storage path.
-                lib.symbols.insert(symbol.name.clone(), symbol);
+                if let Some(previous) = lib.symbols.insert(symbol.name.clone(), symbol) {
+                    warnings.report(
+                        &previous.name,
+                        format_args!("duplicate symbol name in two Data streams"),
+                    );
+                }
             }
         }
 
@@ -143,7 +142,7 @@ impl SchLib {
         // An EMPTY payload (the writer's placeholder for a bytes-less embedded
         // image) still consumes its ordinal slot but maps back to `None`, so a
         // bytes-less image round-trips without stealing the next payload.
-        if let Some(raw) = crate::altium::read_stream_opt(&mut cfb, "/Storage") {
+        if let Some(raw) = warnings.read_stream(&mut cfb, "/Storage") {
             let mut payloads = storage::parse_icon_storage(&raw, &mut budget)?.into_iter();
             'attach: for symbol in lib.symbols.values_mut() {
                 for image in symbol.images.iter_mut().filter(|i| i.embed_image) {
@@ -171,7 +170,6 @@ impl SchLib {
         lib.file_header_list_basis = super::writer::component_list_segments(&symbols);
         let ole_names = Self::storage_plan(&symbols);
         lib.section_keys_basis = Self::section_keys_stream(&symbols, &ole_names);
-        lib.section_keys_read = crate::altium::read_stream_opt(&mut cfb, "/SectionKeys");
 
         Ok(lib)
     }
@@ -182,6 +180,7 @@ impl SchLib {
 fn read_aliases<R: Read + Seek>(
     cfb: &mut CompoundFile<R>,
     read: &[(String, Symbol)],
+    warnings: &mut ReadWarnings,
 ) -> Vec<super::Alias> {
     let storages: Vec<String> = cfb
         .read_root_storage()
@@ -206,7 +205,8 @@ fn read_aliases<R: Read + Seek>(
         let streams: Vec<(String, Vec<u8>)> = names
             .into_iter()
             .filter_map(|name| {
-                crate::altium::read_stream_opt(&mut *cfb, format!("{storage}/{name}"))
+                warnings
+                    .read_stream(cfb, &format!("{storage}/{name}"))
                     .map(|bytes| (name, bytes))
             })
             .collect();
@@ -246,10 +246,25 @@ fn redirection_section(bytes: &[u8]) -> Option<String> {
 /// the name's wire form, or through `SectionKeys`; then every storage the
 /// header does not mention, in storage order.
 fn order_by_header(
-    header_names: &[String],
+    header: &FileHeader,
     read: &[(String, Symbol)],
     section_keys: &HashMap<String, String>,
+    aliases: &[super::Alias],
+    warnings: &mut ReadWarnings,
 ) -> Vec<usize> {
+    let redirects: HashSet<&str> = aliases
+        .iter()
+        .filter(|alias| alias.target.is_some())
+        .map(|alias| alias.storage.as_str())
+        .collect();
+    for alias in aliases {
+        if alias.streams.is_empty() {
+            warnings.report(
+                &alias.storage,
+                format_args!("empty storage without a Data stream or Redirection"),
+            );
+        }
+    }
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, (_, symbol)) in read.iter().enumerate() {
         by_name
@@ -264,7 +279,7 @@ fn order_by_header(
         .collect();
     let mut taken = vec![false; read.len()];
     let mut order: Vec<usize> = Vec::with_capacity(read.len());
-    for n in header_names {
+    for n in &header.component_names {
         let wire = crate::altium::to_wire_text(n);
         let found = by_name
             .get(&crate::altium::folded_name(n))
@@ -283,7 +298,31 @@ fn order_by_header(
         if let Some(i) = found {
             taken[i] = true;
             order.push(i);
+        } else if !n.is_empty()
+            && !redirects.contains(n.as_str())
+            && !redirects.contains(wire.as_str())
+            && !section_keys
+                .get(n)
+                .is_some_and(|sk| redirects.contains(sk.as_str()))
+        {
+            warnings.report(
+                n,
+                format_args!("FileHeader entry has no matching Data stream"),
+            );
         }
+    }
+    // Some writers omit LibRef for anonymous entries. Count them only if
+    // fewer storages are available than the header promises.
+    if header.component_names.len() < header.component_count
+        && header.component_count > read.len() + redirects.len()
+    {
+        warnings.report(
+            "FileHeader",
+            format_args!(
+                "CompCount declares {} entries but some symbols have no Data stream",
+                header.component_count
+            ),
+        );
     }
     order.extend((0..read.len()).filter(|&i| !taken[i]));
     order
@@ -336,23 +375,19 @@ fn apply_pin_aux_streams<R: Read + Seek>(
     comp_name: &str,
     symbol: &mut Symbol,
     budget: &mut Budget,
+    warnings: &mut ReadWarnings,
 ) -> AltiumResult<()> {
-    if let Some(frac) = crate::altium::read_stream_opt(&mut *cfb, format!("{comp_name}/PinFrac")) {
+    let mut read = |name| warnings.read_stream(cfb, &format!("{comp_name}/{name}"));
+    if let Some(frac) = read("PinFrac") {
         pin_aux::apply_pin_frac(&mut symbol.pins, &frac, budget)?;
     }
-    if let Some(widths) =
-        crate::altium::read_stream_opt(&mut *cfb, format!("{comp_name}/PinSymbolLineWidth"))
-    {
+    if let Some(widths) = read("PinSymbolLineWidth") {
         pin_aux::apply_pin_symbol_line_widths(&mut symbol.pins, &widths, budget)?;
     }
-    if let Some(wide) =
-        crate::altium::read_stream_opt(&mut *cfb, format!("{comp_name}/PinWideText"))
-    {
+    if let Some(wide) = read("PinWideText") {
         pin_aux::apply_pin_wide_text(&mut symbol.pins, &wide, budget)?;
     }
-    if let Some(functions) =
-        crate::altium::read_stream_opt(&mut *cfb, format!("{comp_name}/PinFunctionData"))
-    {
+    if let Some(functions) = read("PinFunctionData") {
         pin_aux::apply_pin_functions(&mut symbol.pins, &functions, budget)?;
     }
     Ok(())
@@ -374,6 +409,7 @@ fn carry_extra_streams<R: Read + Seek>(
     cfb: &mut CompoundFile<R>,
     comp_name: &str,
     symbol: &mut Symbol,
+    warnings: &mut ReadWarnings,
 ) {
     let extra: Vec<String> = cfb
         .read_storage(format!("/{comp_name}"))
@@ -386,9 +422,7 @@ fn carry_extra_streams<R: Read + Seek>(
         })
         .unwrap_or_default();
     for name in extra {
-        if let Some(bytes) =
-            crate::altium::read_stream_opt(&mut *cfb, format!("{comp_name}/{name}"))
-        {
+        if let Some(bytes) = warnings.read_stream(cfb, &format!("{comp_name}/{name}")) {
             symbol.extra_streams.push((name, bytes));
         }
     }
@@ -396,6 +430,7 @@ fn carry_extra_streams<R: Read + Seek>(
 
 /// Parsed file header information.
 struct FileHeader {
+    component_count: usize,
     component_names: Vec<String>,
     component_descriptions: HashMap<String, String>,
     /// Each listed component's aliases (`AliasCount{i}`, `Comp{i}Alias{j}`),
@@ -550,6 +585,7 @@ fn read_file_header<R: Read + Seek>(cfb: &mut CompoundFile<R>) -> AltiumResult<F
     }
 
     Ok(FileHeader {
+        component_count: comp_count,
         component_names,
         component_descriptions,
         component_aliases,
@@ -584,6 +620,121 @@ mod tests {
             .expect("write redirection");
         cfb.flush().expect("flush");
         cfb.into_inner().into_inner()
+    }
+
+    /// Replace the symbol's records, retaining a genuine header and alias.
+    fn with_data(data: &[u8]) -> Vec<u8> {
+        let mut cfb = cfb::CompoundFile::open(std::io::Cursor::new(library_with_alias())).unwrap();
+        cfb.create_stream("/REAL/Data")
+            .unwrap()
+            .write_all(data)
+            .unwrap();
+        cfb.flush().unwrap();
+        cfb.into_inner().into_inner()
+    }
+
+    #[test]
+    fn partial_read_allows_inspection_and_protects_both_write_paths() {
+        let mut data = header_block("|RECORD=1|LibReference=REAL");
+        let offset = data.len();
+        data.extend(header_block("|RECORD=99|Text=unrecognised"));
+        data.extend(header_block("|RECORD=34|Text=R?"));
+        let bytes = with_data(&data);
+        let dir = temp_dir();
+        let path = dir.path().join("Partial.SchLib");
+        std::fs::write(&path, &bytes).unwrap();
+        let mut lib = SchLib::open(&path).unwrap();
+        assert_eq!(lib.get("REAL").unwrap().designator, "R?");
+        let [warning] = lib.read_warnings() else {
+            panic!("expected one warning, got {:?}", lib.read_warnings());
+        };
+        assert!(warning.contains("REAL") && warning.contains("RECORD=99"));
+        assert!(warning.contains(&format!("byte {offset}")));
+        assert!(!warning.contains("unrecognised"));
+        assert!(SchLib::open_complete(&path).is_err());
+        assert!(lib.rename("REAL", "RENAMED"));
+        assert!(lib
+            .save(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("RECORD=99"));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let mut output = std::io::Cursor::new(bytes.clone());
+        assert!(lib.write(&mut output).is_err());
+        assert_eq!(output.into_inner(), bytes);
+    }
+
+    #[test]
+    fn skipped_records_and_broken_framing_are_reported() {
+        for (data, reason) in [
+            (header_block("|RECORD=6|LocationCount=0"), "RECORD=6"),
+            (header_block("|RECORD=2|Name=A"), "RECORD=2"),
+            (header_block("|RECORD=45"), "RECORD=45"),
+            (header_block("|Text=absent ID"), "missing"),
+            (vec![1, 0, 0, 1, 2], "binary pin"),
+            (vec![1, 0, 0, 7, 2], "flag 0x7"),
+            (vec![12, 0, 0, 0, 2], "truncated"),
+            (vec![0, 0, 0, 0, 2], "truncated"),
+            (vec![1, 0], "truncated"),
+            (vec![], "empty"),
+        ] {
+            let lib = SchLib::read(std::io::Cursor::new(with_data(&data))).unwrap();
+            let err = lib.ensure_complete().unwrap_err().to_string();
+            assert!(err.contains(reason), "expected {reason} in {err}");
+        }
+    }
+
+    #[test]
+    fn repeated_omissions_have_bounded_diagnostics() {
+        let data = header_block("|RECORD=99").repeat(1_000);
+        let lib = SchLib::read(std::io::Cursor::new(with_data(&data))).unwrap();
+        assert_eq!(lib.read_warnings().len(), 33);
+        assert!(lib.read_warnings().last().unwrap().contains("omitted"));
+    }
+
+    #[test]
+    fn a_listed_redirection_is_not_a_missing_component() {
+        let mut cfb = cfb::CompoundFile::open(std::io::Cursor::new(library_with_alias())).unwrap();
+        cfb.create_stream("/FileHeader")
+            .unwrap()
+            .write_all(&header_block(
+                "|HEADER=Schematic Library|CompCount=2|LibRef0=OLD_NAME|LibRef1=REAL",
+            ))
+            .unwrap();
+        cfb.flush().unwrap();
+        let lib = SchLib::read(cfb.into_inner()).unwrap();
+        assert_eq!(lib.names(), ["REAL"]);
+        lib.ensure_complete().unwrap();
+    }
+
+    #[test]
+    fn two_storages_declaring_the_same_symbol_cannot_be_rewritten() {
+        let mut cfb = cfb::CompoundFile::open(std::io::Cursor::new(library_with_alias())).unwrap();
+        cfb.create_storage("/COPY").unwrap();
+        cfb.create_stream("/COPY/Data")
+            .unwrap()
+            .write_all(&header_block("|RECORD=1|LibReference=REAL"))
+            .unwrap();
+        cfb.flush().unwrap();
+        let lib = SchLib::read(cfb.into_inner()).unwrap();
+        assert_eq!(lib.names(), ["REAL"]);
+        let err = lib.ensure_complete().unwrap_err().to_string();
+        assert!(err.contains("duplicate") && err.contains("REAL"), "{err}");
+    }
+
+    #[test]
+    fn unknown_records_kept_verbatim_under_their_owner_are_safe() {
+        let mut data = header_block("|RECORD=1|LibReference=REAL");
+        data.extend(header_block("|RECORD=44"));
+        data.extend(header_block("|RECORD=45|OwnerIndex=1|ModelName=MODEL"));
+        data.extend(header_block("|RECORD=48|OwnerIndex=2"));
+        data.extend(header_block("|RECORD=99|OwnerIndex=3|Custom=preserved"));
+        let lib = SchLib::read(std::io::Cursor::new(with_data(&data))).unwrap();
+        lib.ensure_complete().unwrap();
+        let mut out = std::io::Cursor::new(Vec::new());
+        lib.write(&mut out).unwrap();
+        let text = stream(&out.into_inner(), "/REAL/Data").unwrap();
+        assert!(text.contains("|Custom=preserved"));
     }
 
     fn stream(bytes: &[u8], path: &str) -> Option<String> {
@@ -661,13 +812,7 @@ mod tests {
             let mut stream = compound
                 .create_stream(format!("/{name}/Data"))
                 .expect("create component Data");
-            // A name block naming the symbol, then no records.
-            let mut data = u32::try_from(name.len() + 1)
-                .unwrap()
-                .to_le_bytes()
-                .to_vec();
-            data.push(u8::try_from(name.len()).unwrap());
-            data.extend_from_slice(name.as_bytes());
+            let data = header_block(&format!("|RECORD=1|LibReference={name}"));
             stream.write_all(&data).expect("write component Data");
         }
         compound.flush().expect("flush compound document");
@@ -783,6 +928,11 @@ mod tests {
         assert_eq!(lib.len(), 1, "only the present symbol should load");
         assert!(lib.get("PRESENT").is_some());
         assert!(lib.get("MISSING").is_none());
+        assert!(lib
+            .ensure_complete()
+            .unwrap_err()
+            .to_string()
+            .contains("MISSING"));
     }
 
     #[test]
@@ -814,7 +964,7 @@ mod tests {
                 .create_stream("/REAL/Data")
                 .expect("create component Data");
             stream
-                .write_all(&[5, 0, 0, 0, 4, b'R', b'E', b'A', b'L'])
+                .write_all(&header_block("|RECORD=1|LibReference=REAL"))
                 .expect("write component Data");
             compound.flush().expect("flush compound document");
         }
@@ -823,6 +973,11 @@ mod tests {
         assert_eq!(lib.len(), 1, "only the symbol with a Data stream loads");
         assert!(lib.get("REAL").is_some());
         assert!(lib.get("GHOST").is_none());
+        assert!(lib
+            .ensure_complete()
+            .unwrap_err()
+            .to_string()
+            .contains("GHOST"));
     }
 
     #[test]
@@ -858,6 +1013,11 @@ mod tests {
         let lib = SchLib::open(&path).expect("the library still opens");
         assert!(lib.get("GOOD").is_some(), "the intact symbol is kept");
         assert!(lib.get("BROKEN").is_none(), "the damaged one is skipped");
+        assert!(lib
+            .ensure_complete()
+            .unwrap_err()
+            .to_string()
+            .contains("BROKEN"));
     }
 
     /// When /Storage holds fewer payloads than the symbols have embedded

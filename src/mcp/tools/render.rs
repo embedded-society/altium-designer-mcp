@@ -183,7 +183,7 @@ impl McpServer {
             "render": ascii_art,
         });
 
-        ToolCallResult::text(serde_json::to_string_pretty(&result).unwrap())
+        super::schlib_result(&library, result)
     }
 
     /// The extent of every primitive kind a footprint holds, so nothing it
@@ -644,16 +644,16 @@ impl McpServer {
 
 /// The extent of everything drawn, in world units.
 #[derive(Debug, Default, Clone, Copy)]
-struct Bounds {
-    min_x: f64,
-    max_x: f64,
-    min_y: f64,
-    max_y: f64,
+pub(super) struct Bounds {
+    pub(super) min_x: f64,
+    pub(super) max_x: f64,
+    pub(super) min_y: f64,
+    pub(super) max_y: f64,
     any: bool,
 }
 
 impl Bounds {
-    const fn add(&mut self, x: f64, y: f64) {
+    pub(super) const fn add(&mut self, x: f64, y: f64) {
         if self.any {
             self.min_x = self.min_x.min(x);
             self.max_x = self.max_x.max(x);
@@ -665,22 +665,22 @@ impl Bounds {
         }
     }
 
-    const fn add_rect(&mut self, x1: f64, y1: f64, x2: f64, y2: f64) {
+    pub(super) const fn add_rect(&mut self, x1: f64, y1: f64, x2: f64, y2: f64) {
         self.add(x1, y1);
         self.add(x2, y2);
     }
 
-    fn add_circle(&mut self, x: f64, y: f64, r: f64) {
+    pub(super) fn add_circle(&mut self, x: f64, y: f64, r: f64) {
         self.add_rect(x - r, y - r, x + r, y + r);
     }
 
-    fn add_points(&mut self, points: &[(f64, f64)]) {
+    pub(super) fn add_points(&mut self, points: &[(f64, f64)]) {
         for &(x, y) in points {
             self.add(x, y);
         }
     }
 
-    const fn is_empty(self) -> bool {
+    pub(super) const fn is_empty(self) -> bool {
         !self.any
     }
 
