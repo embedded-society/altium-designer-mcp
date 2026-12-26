@@ -132,7 +132,7 @@ The server exposes **35 tools**, working on both `.PcbLib` (footprints) and
 | [`search_components`](docs/TOOLS.md#search_components) | Search across libraries by regex/glob. |
 | [`component_exists`](docs/TOOLS.md#component_exists) | Check whether components exist. |
 | [`render_footprint`](docs/TOOLS.md#render_footprint) | ASCII-art preview of a footprint. |
-| [`render_symbol`](docs/TOOLS.md#render_symbol) | ASCII-art preview of a symbol. |
+| [`render_symbol`](docs/TOOLS.md#render_symbol) | Preview a symbol by part and display mode, with an option to show hidden pins. |
 | [`extract_style`](docs/TOOLS.md#extract_style) | Extract styling from an existing library. |
 | [`get_layer_pairs`](docs/TOOLS.md#get_layer_pairs) | Read a library's component layer pairs. |
 
