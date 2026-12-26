@@ -89,8 +89,16 @@ impl SchLib {
                 .cloned()
                 .unwrap_or_default();
 
-            reader::parse_data_stream_with_warnings(&mut symbol, &data, &comp_name, warnings);
-            apply_pin_aux_streams(&mut cfb, &comp_name, &mut symbol, &mut budget, warnings)?;
+            let skipped_pins =
+                reader::parse_data_stream_with_warnings(&mut symbol, &data, &comp_name, warnings);
+            apply_pin_aux_streams(
+                &mut cfb,
+                &comp_name,
+                &mut symbol,
+                &skipped_pins,
+                &mut budget,
+                warnings,
+            )?;
             carry_extra_streams(&mut cfb, &comp_name, &mut symbol, warnings);
             read.push((comp_name, symbol));
         }
@@ -143,7 +151,19 @@ impl SchLib {
         // image) still consumes its ordinal slot but maps back to `None`, so a
         // bytes-less image round-trips without stealing the next payload.
         if let Some(raw) = warnings.read_stream(&mut cfb, "/Storage") {
-            let mut payloads = storage::parse_icon_storage(&raw, &mut budget)?.into_iter();
+            let mut payloads = storage::read_icon_storage(&raw, &mut budget, warnings)?.into_iter();
+            let embedded = lib
+                .symbols
+                .values()
+                .flat_map(|symbol| &symbol.images)
+                .filter(|image| image.embed_image)
+                .count();
+            if payloads.len() != embedded {
+                warnings.report(
+                    "/Storage",
+                    format_args!("{} payloads for {embedded} embedded images", payloads.len()),
+                );
+            }
             'attach: for symbol in lib.symbols.values_mut() {
                 for image in symbol.images.iter_mut().filter(|i| i.embed_image) {
                     let Some((data, compressed)) = payloads.next() else {
@@ -374,21 +394,28 @@ fn apply_pin_aux_streams<R: Read + Seek>(
     cfb: &mut CompoundFile<R>,
     comp_name: &str,
     symbol: &mut Symbol,
+    skipped_pins: &[usize],
     budget: &mut Budget,
     warnings: &mut ReadWarnings,
 ) -> AltiumResult<()> {
-    let mut read = |name| warnings.read_stream(cfb, &format!("{comp_name}/{name}"));
-    if let Some(frac) = read("PinFrac") {
-        pin_aux::apply_pin_frac(&mut symbol.pins, &frac, budget)?;
-    }
-    if let Some(widths) = read("PinSymbolLineWidth") {
-        pin_aux::apply_pin_symbol_line_widths(&mut symbol.pins, &widths, budget)?;
-    }
-    if let Some(wide) = read("PinWideText") {
-        pin_aux::apply_pin_wide_text(&mut symbol.pins, &wide, budget)?;
-    }
-    if let Some(functions) = read("PinFunctionData") {
-        pin_aux::apply_pin_functions(&mut symbol.pins, &functions, budget)?;
+    type Apply =
+        fn(&mut [super::Pin], &[usize], &[u8], &mut Budget) -> AltiumResult<storage::SkippedEntry>;
+    let streams: [(&str, Apply); 4] = [
+        ("PinFrac", pin_aux::apply_pin_frac),
+        ("PinSymbolLineWidth", pin_aux::apply_pin_symbol_line_widths),
+        ("PinWideText", pin_aux::apply_pin_wide_text_with_skips),
+        ("PinFunctionData", pin_aux::apply_pin_functions),
+    ];
+    for (name, apply) in streams {
+        let path = format!("{comp_name}/{name}");
+        if let Some(raw) = warnings.read_stream(cfb, &path) {
+            if let Some(offset) = apply(&mut symbol.pins, skipped_pins, &raw, budget)? {
+                warnings.report(
+                    &path,
+                    format_args!("invalid compressed entry at byte {offset}"),
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -631,6 +658,109 @@ mod tests {
             .unwrap();
         cfb.flush().unwrap();
         cfb.into_inner().into_inner()
+    }
+
+    #[test]
+    fn truncated_pin_storage_permits_inspection_but_blocks_a_save() {
+        use super::storage;
+        use std::io::Cursor;
+        let mut cfb = cfb::CompoundFile::open(Cursor::new(library_with_alias())).unwrap();
+        let mut stream = storage::start_stream("PinFrac", 1);
+        storage::write_entry(&mut stream, "0", &[0; 12]).unwrap();
+        stream.pop();
+        crate::altium::write_stream(&mut cfb, "REAL/PinFrac", &stream).unwrap();
+        cfb.flush().unwrap();
+        let lib = SchLib::read(cfb.into_inner()).unwrap();
+        assert!(lib.get("REAL").is_some());
+        assert!(lib
+            .ensure_complete()
+            .unwrap_err()
+            .to_string()
+            .contains("REAL/PinFrac"));
+    }
+
+    #[test]
+    fn rejected_pins_do_not_shift_the_auxiliary_streams() {
+        use crate::altium::schlib::{pin_aux, writer, Pin, PinFrac, PinOrientation};
+        use std::io::Cursor;
+
+        let mut data = header_block("|RECORD=1|LibReference=REAL");
+        let mut pins = Vec::new();
+        for i in 1..=4 {
+            let mut pin = Pin::new(
+                format!("Ω{i}"),
+                i.to_string(),
+                0,
+                0,
+                10,
+                PinOrientation::Left,
+            );
+            pin.frac = Some(PinFrac {
+                x: i * 1_000,
+                y: 0,
+                length: i * 2_000,
+            });
+            pin.symbol_line_width = i;
+            pin.functions = vec![format!("FUNC{i}")];
+            writer::write_binary_pin(&mut data, &pin).unwrap();
+            if i == 1 || i == 3 {
+                // The last Pascal string claims a byte beyond the record.
+                // The frame still ends exactly at the following pin.
+                *data.last_mut().unwrap() = 1;
+            }
+            pins.push(pin);
+        }
+        let mut cfb = cfb::CompoundFile::open(Cursor::new(with_data(&data))).unwrap();
+        for (stream, bytes) in [
+            ("PinFrac", pin_aux::encode_pin_frac(&pins)),
+            ("PinWideText", pin_aux::encode_pin_wide_text(&pins)),
+            (
+                "PinSymbolLineWidth",
+                pin_aux::encode_pin_symbol_line_widths(&pins),
+            ),
+            ("PinFunctionData", pin_aux::encode_pin_functions(&pins)),
+        ] {
+            cfb.create_stream(format!("/REAL/{stream}"))
+                .unwrap()
+                .write_all(&bytes.unwrap().unwrap())
+                .unwrap();
+        }
+        cfb.flush().unwrap();
+        let lib = SchLib::read(cfb.into_inner()).unwrap();
+        assert_eq!(lib.read_warnings().len(), 2);
+        assert!(lib.ensure_complete().is_err());
+        let actual = &lib.get("REAL").unwrap().pins;
+        assert_eq!(actual.len(), 2);
+        for (got, original) in actual.iter().zip([&pins[1], &pins[3]]) {
+            assert_eq!(got.designator, original.designator);
+            assert_eq!(got.frac, original.frac);
+            assert_eq!(got.name, original.name);
+            assert_eq!(got.symbol_line_width, original.symbol_line_width);
+            assert_eq!(got.functions, original.functions);
+        }
+    }
+
+    #[test]
+    fn model_structure_is_unique_per_owner() {
+        let mut data = header_block("|RECORD=1|LibReference=REAL");
+        data.extend(header_block("|RECORD=44"));
+        for (owner, name) in [(2, "SMALL"), (5, "LARGE")] {
+            data.extend(header_block(&format!(
+                "|RECORD=45|OwnerIndex=1|ModelName={name}"
+            )));
+            data.extend(header_block(&format!("|RECORD=46|OwnerIndex={owner}")));
+            data.extend(header_block(&format!("|RECORD=48|OwnerIndex={owner}")));
+        }
+        let read = |bytes: &[u8]| SchLib::read(std::io::Cursor::new(with_data(bytes))).unwrap();
+        read(&data).ensure_complete().unwrap();
+        for id in [44, 46, 48] {
+            let mut duplicate = data.clone();
+            let owner = if id == 44 { "" } else { "|OwnerIndex=2" };
+            duplicate.extend(header_block(&format!("|RECORD={id}{owner}")));
+            let lib = read(&duplicate);
+            let error = lib.ensure_complete().unwrap_err().to_string();
+            assert!(error.contains(&format!("duplicate RECORD={id}")), "{error}");
+        }
     }
 
     #[test]
@@ -1081,6 +1211,11 @@ mod tests {
         };
 
         let lib = SchLib::read(Cursor::new(doctored)).expect("the library still reads");
+        assert!(lib
+            .ensure_complete()
+            .unwrap_err()
+            .to_string()
+            .contains("/Storage"));
         let symbol = lib.get("IMGS").expect("symbol");
         assert_eq!(symbol.images.len(), 2, "both image records survive");
         assert!(
