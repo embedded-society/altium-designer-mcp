@@ -25,11 +25,11 @@ use super::primitives::{
     Pie, Pin, PinElectricalType, PinOrientation, PinSymbol, Polygon, Polyline, Rectangle,
     RoundRect, ShapeDisplayFlags, TextFrame, TextJustification,
 };
-use super::Symbol;
+use super::{ReadWarnings, Symbol};
 use crate::altium::bytes::{
     read_i16_le as read_i16, read_i32_le as read_i32, read_u32_le as read_u32,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 mod parsers;
 
@@ -38,32 +38,51 @@ use parsers::*;
 
 /// Parses primitives from a `SchLib` Data stream.
 pub fn parse_data_stream(symbol: &mut Symbol, data: &[u8]) {
-    if data.len() < 4 {
-        tracing::warn!("Data stream too short");
-        return;
+    let mut warnings = ReadWarnings::default();
+    parse_data_stream_with_warnings(symbol, data, "Data", &mut warnings);
+    for warning in warnings.0 {
+        tracing::warn!("{warning}");
     }
+}
 
+/// Keep every recoverable primitive for inspection, recording any omissions
+/// against the storage name (the symbol may be renamed by its header).
+/// Return rejected pin ordinals in order so auxiliary streams can still
+/// address the surviving pins by their original positions.
+pub(super) fn parse_data_stream_with_warnings(
+    symbol: &mut Symbol,
+    data: &[u8],
+    storage: &str,
+    warnings: &mut ReadWarnings,
+) -> Vec<usize> {
     let mut offset = 0;
+    let mut skipped_pins = Vec::new();
+    let mut model_records = HashSet::new();
     // What each record so far became, by stream-index (see [`Slot`]).
     let mut slots: Vec<Slot> = Vec::new();
 
-    // Parse records until end marker or end of data
+    // Parse records until the end of the stream.
     while offset + 4 <= data.len() {
         // Read header: Altium's [u24 length LE][u8 flags]. For records under
         // 16 MiB (always, in practice) the third length byte is 0, so this also
         // reads our older [u16 length LE][u16 BE type] frames identically.
         let record_length =
             u32::from_le_bytes([data[offset], data[offset + 1], data[offset + 2], 0]) as usize;
-        let record_type = u16::from(data[offset + 3]);
+        let record_type = data[offset + 3];
 
         if record_length == 0 {
-            // End marker
+            // Some older writers left zero padding at the end.
             break;
         }
 
-        if offset + 4 + record_length > data.len() {
-            tracing::warn!("Record extends beyond data at offset {offset:#x}");
-            break;
+        if record_length > data.len() - offset - 4 {
+            warnings.report(
+                storage,
+                format_args!(
+                    "truncated Data record at byte {offset} (expected {record_length} bytes)"
+                ),
+            );
+            return skipped_pins;
         }
 
         let record_data = &data[offset + 4..offset + 4 + record_length];
@@ -72,32 +91,87 @@ pub fn parse_data_stream(symbol: &mut Symbol, data: &[u8]) {
             0 => {
                 // Text record (pipe-delimited key=value)
                 let text = decode_text_record(record_data);
-                parse_owned_or_text_record(symbol, &slots, &text)
+                parse_owned_or_text_record(symbol, &slots, &text).unwrap_or_else(|id| {
+                    if let Some(id) = id {
+                        warnings.report(
+                            storage,
+                            format_args!(
+                                "unsupported or invalid RECORD={id} in Data at byte {offset}"
+                            ),
+                        );
+                    } else {
+                        warnings.report(
+                            storage,
+                            format_args!(
+                                "missing or invalid RECORD number in Data at byte {offset}"
+                            ),
+                        );
+                    }
+                    Slot::Other
+                })
             }
             1 => {
                 // Binary pin record
-                parse_binary_pin(record_data).map_or(Slot::Other, |pin| {
+                if let Some(pin) =
+                    parse_binary_pin(record_data).filter(|_| read_i32(record_data, 0) == Some(2))
+                {
                     symbol.add_pin(pin);
                     Slot::Pin(symbol.pins.len() - 1)
-                })
+                } else {
+                    skipped_pins.push(symbol.pins.len() + skipped_pins.len());
+                    warnings.report(
+                        storage,
+                        format_args!("invalid binary pin in Data at byte {offset}"),
+                    );
+                    Slot::Other
+                }
             }
             _ => {
-                tracing::debug!("Unknown record type {record_type:#x} at offset {offset:#x}");
+                warnings.report(
+                    storage,
+                    format_args!("unknown Data record flag {record_type:#x} at byte {offset}"),
+                );
                 Slot::Other
             }
         };
+        // The writer emits one list per component and one link and one
+        // implementation per model. Keep duplicate slots for owner lookup,
+        // but block a rewrite that would collapse them into one record.
+        let structural_id = match slot {
+            Slot::ImplementationList => Some(44),
+            Slot::DatafileLink(_) => Some(46),
+            Slot::Implementation(_) => Some(48),
+            _ => None,
+        };
+        if let Some(id) = structural_id {
+            if !model_records.insert(slot) {
+                warnings.report(
+                    storage,
+                    format_args!("duplicate RECORD={id} in Data at byte {offset}"),
+                );
+            }
+        }
         slots.push(slot);
 
         offset += 4 + record_length;
     }
+    if offset == 0 || data[offset..].iter().any(|&b| b != 0) {
+        warnings.report(
+            storage,
+            format_args!("empty or truncated Data record header at byte {offset}"),
+        );
+    }
+    skipped_pins
 }
 
 /// What a record of the stream became, by its stream-index — what a later
 /// record's `OwnerIndex` names.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Slot {
     /// The pin at this index of `Symbol::pins`.
     Pin(usize),
+    /// The component's implementation list (`RECORD=44`).
+    ImplementationList,
     /// The `RECORD=45` of the footprint link at this index of
     /// `Symbol::footprints`.
     Model(usize),
@@ -112,8 +186,13 @@ enum Slot {
 /// Parses a text record, routing one owned by a pin or by a footprint link's
 /// 46 or 48 to its owner as raw segments (Altium's pin parameters, pin-map
 /// definers and implementation parameters), and returns what the record
-/// became. `slots` holds what every earlier record became.
-fn parse_owned_or_text_record(symbol: &mut Symbol, slots: &[Slot], text: &str) -> Slot {
+/// became. `slots` holds what every earlier record became. An error carries
+/// the ID of an omitted record, if readable.
+fn parse_owned_or_text_record(
+    symbol: &mut Symbol,
+    slots: &[Slot],
+    text: &str,
+) -> Result<Slot, Option<u32>> {
     let props = parse_properties(text);
     let record = props.get("record").map(String::as_str);
     let owner = props
@@ -122,32 +201,41 @@ fn parse_owned_or_text_record(symbol: &mut Symbol, slots: &[Slot], text: &str) -
         .and_then(|i| slots.get(i).copied());
     match (record, owner) {
         // The footprint link's own structure: 46 and 48 hang off their 45.
-        (Some("46"), Some(Slot::Model(f))) => return Slot::DatafileLink(f),
-        (Some("48"), Some(Slot::Model(f))) => return Slot::Implementation(f),
-        (Some("45" | "46" | "48"), _) | (_, None | Some(Slot::Other | Slot::Model(_))) => {}
+        (Some("46"), Some(Slot::Model(f))) => return Ok(Slot::DatafileLink(f)),
+        (Some("48"), Some(Slot::Model(f))) => return Ok(Slot::Implementation(f)),
+        (Some("45" | "46" | "48"), _)
+        | (_, None | Some(Slot::Other | Slot::Model(_) | Slot::ImplementationList)) => {}
         (_, Some(Slot::Pin(p))) => {
             symbol.pins[p].owned_records.push(record_segments(text));
-            return Slot::Other;
+            return Ok(Slot::Other);
         }
         (_, Some(Slot::DatafileLink(f))) => {
             symbol.footprints[f]
                 .datafile_link_records
                 .push(record_segments(text));
-            return Slot::Other;
+            return Ok(Slot::Other);
         }
         (_, Some(Slot::Implementation(f))) => {
             symbol.footprints[f]
                 .implementation_records
                 .push(record_segments(text));
-            return Slot::Other;
+            return Ok(Slot::Other);
         }
     }
     let models = symbol.footprints.len();
+    let primitives = symbol.primitive_order.len();
+    let id = record.and_then(|s| s.parse().ok());
+    // Only one component header and one designator can be reproduced.
+    let duplicate = (id == Some(1) && !symbol.header_params.is_empty())
+        || (id == Some(34) && !symbol.designator_params.is_empty());
     parse_text_record_from_string(symbol, text);
-    if record == Some("45") && symbol.footprints.len() > models {
-        Slot::Model(models)
-    } else {
-        Slot::Other
+    match id {
+        Some(45) if symbol.footprints.len() > models => Ok(Slot::Model(models)),
+        Some(44) => Ok(Slot::ImplementationList),
+        Some(1 | 34) if !duplicate => Ok(Slot::Other),
+        // Every successfully parsed content record appends its kind.
+        _ if symbol.primitive_order.len() > primitives => Ok(Slot::Other),
+        _ => Err(id),
     }
 }
 

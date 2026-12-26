@@ -165,7 +165,8 @@ impl McpServer {
                      text_frames, beziers, ellipses, elliptical_arcs, labels, ieee_symbols), \
                      parameters and footprint links as structured JSON. Coordinates are in \
                      schematic units (10 units = 1 grid square, not mm). Use it to study a \
-                     library's symbol style or to fetch data for a read-modify-write. For one \
+                     library's symbol style or to fetch data for a read-modify-write. If status \
+                     is 'partial', inspect read_warnings and avoid writing the result back. For one \
                      symbol whose name you know, get_component is cheaper; to find symbols by \
                      name pattern across libraries, search_components; for names alone, \
                      list_components. Each symbol is the same JSON shape get_component, \
@@ -1384,7 +1385,8 @@ impl McpServer {
                 })),
                 description: Some(
                     "Write schematic symbols to an Altium .SchLib file (set 'append': true to add \
-                     to an existing library instead of replacing it). Each symbol is defined by \
+                     to an existing library instead of replacing it). Appending stops before \
+                     backup or save if the reader skipped data. Each symbol is defined by \
                      its primitives: pins, rectangles, round_rects, lines, polylines, polygons, \
                      arcs, pies, images, text_frames, beziers, ellipses, elliptical_arcs, labels, \
                      and text — plus its designator, parameters (Value, Manufacturer, ...) and \
@@ -1502,7 +1504,8 @@ impl McpServer {
                     "Validate an Altium library file for common issues. Checks for: empty components \
                      (no pads/pins), duplicate designators, invalid coordinates, zero-size primitives, \
                      overlapping pads, 3D bodies whose embedded model the library does not contain, \
-                     embedded models no footprint references, and other integrity problems. Returns a \
+                     embedded models no footprint references, skipped SchLib records and other \
+                     integrity problems. Returns a \
                      list of warnings and errors."
                         .to_string(),
                 ),

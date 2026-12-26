@@ -122,71 +122,69 @@ pub(super) fn write_entry_with(
     Ok(())
 }
 
-/// Walks the compressed-storage entries after the header block, invoking
-/// `on_entry(entry_name, decompressed_payload, compressed_bytes)` for each
-/// well-formed entry.
-///
-/// Mirrors `AltiumSharp`'s parse loop: read the header length prefix and skip
-/// it, then read `[u32 size][0xD0][pascal key][u32 comp_len][comp]` entries
-/// until the stream is exhausted or a malformed entry is hit (which stops the
-/// walk with a debug log, matching `AltiumSharp`'s `break`). Entries whose
-/// payload fails to inflate or exceeds `max_decompressed` are skipped.
-///
-/// # Errors
-///
-/// When the entries inflate past what the read's `budget` allows.
-pub(super) fn for_each_entry<F: FnMut(&str, &[u8], &[u8])>(
+/// The first malformed entry, if any. Report at most once per stream.
+pub(super) type SkippedEntry = Option<usize>;
+
+/// Visit the readable entries of a compressed stream. The original ordinal
+/// matters for images. Pin streams identify their entries by key instead.
+/// An exhaustion of the inflation budget still fails the whole read.
+pub(super) fn for_each_entry<F: FnMut(usize, &str, &[u8], &[u8])>(
     raw: &[u8],
     max_decompressed: usize,
     budget: &mut Budget,
     mut on_entry: F,
-) -> AltiumResult<()> {
-    // Header block: [u32 LE len][len bytes]. Skip it; an offset past the end of
-    // memory (saturating) is past the end of the stream, where the walk stops.
-    let Some(header_len) = read_u32_le(raw, 0) else {
-        return Ok(());
+) -> AltiumResult<SkippedEntry> {
+    let Some((header, mut offset)) = crate::altium::framing::read_block(raw, 0) else {
+        return Ok(Some(0));
     };
-    let mut offset = (header_len as usize).saturating_add(4);
-
-    // Each block is `[u32 size word][block]`; the walk ends at the first
-    // offset without a whole size word.
+    let mut skipped = None;
+    let mut ordinal = 0;
     while let Some(size_word) = read_u32_le(raw, offset) {
         let block_size = (size_word & 0x00FF_FFFF) as usize;
         if block_size == 0 {
             break;
         }
         let block_start = offset + 4;
-        let block_end = block_start + block_size;
-        if block_end > raw.len() {
-            tracing::debug!(offset, block_size, "truncated storage entry; stopping");
-            break;
-        }
-        let block = &raw[block_start..block_end];
-
-        // 0xD0 tag
+        let block_end = block_start.saturating_add(block_size);
+        let Some(block) = raw.get(block_start..block_end) else {
+            return Ok(skipped.or(Some(offset)));
+        };
         if block.first().copied() != Some(ENTRY_TAG) {
-            tracing::debug!(offset, "storage entry without 0xD0 tag; stopping");
-            break;
+            return Ok(skipped.or(Some(offset)));
         }
-        // Pascal string: the entry key.
         let (key, after_key) = crate::altium::framing::read_pascal_string(block, 1);
-        // Compressed data: [u32 LE comp_len][comp bytes].
-        if let Some(comp_len) = read_u32_le(block, after_key) {
-            let comp_start = after_key + 4;
-            let comp_end = comp_start.saturating_add(comp_len as usize);
-            if comp_end <= block.len() {
-                let compressed = &block[comp_start..comp_end];
-                if let Some(payload) = budget.inflate(compressed, max_decompressed)? {
-                    on_entry(&key, &payload, compressed);
-                } else {
-                    tracing::debug!(entry = %key, "skipping storage entry that failed to inflate");
-                }
+        let compressed = read_u32_le(block, after_key).and_then(|len| {
+            let start = after_key + 4;
+            block.get(start..start.saturating_add(len as usize))
+        });
+        // A bad payload costs only its own slot when the block boundary is sound.
+        if let Some(compressed) = compressed {
+            if let Some(payload) = budget.inflate(compressed, max_decompressed)? {
+                on_entry(ordinal, &key, &payload, compressed);
+            } else {
+                skipped.get_or_insert(offset);
             }
+        } else {
+            skipped.get_or_insert(offset);
         }
-
+        ordinal += 1;
         offset = block_end;
     }
-    Ok(())
+
+    // A cut exactly between entries leaves no short block to diagnose.
+    // Compare the stated count without allocating or iterating by it.
+    let weight = header.split(|b| *b == b'|').find_map(|field| {
+        let (name, value) = std::str::from_utf8(field.strip_suffix(&[0]).unwrap_or(field))
+            .ok()?
+            .split_once('=')?;
+        name.eq_ignore_ascii_case("Weight")
+            .then(|| value.parse::<usize>().ok())
+            .flatten()
+    });
+    if raw[offset..].iter().any(|&b| b != 0) || weight.is_some_and(|n| n != ordinal) {
+        skipped.get_or_insert(offset);
+    }
+    Ok(skipped)
 }
 
 /// Encodes the shared header block (`|HEADER=<name>|Weight=<count>`), matching
@@ -235,19 +233,37 @@ pub(super) fn encode_icon_storage(entries: &[IconEntry<'_>]) -> AltiumResult<Vec
 /// # Errors
 ///
 /// When the images inflate past what the read's `budget` allows.
+#[cfg(test)]
 pub(super) fn parse_icon_storage(
     raw: &[u8],
     budget: &mut Budget,
 ) -> AltiumResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    read_icon_storage(raw, budget, &mut super::ReadWarnings::default())
+}
+
+/// Keep the slot of each failed payload, so a later picture can never
+/// replace it on inspection. A rewrite is unsafe after any omission.
+pub(super) fn read_icon_storage(
+    raw: &[u8],
+    budget: &mut Budget,
+    warnings: &mut super::ReadWarnings,
+) -> AltiumResult<Vec<(Vec<u8>, Vec<u8>)>> {
     let mut payloads = Vec::new();
-    for_each_entry(
+    let skipped = for_each_entry(
         raw,
         MAX_IMAGE_DECOMPRESSED,
         budget,
-        |_name, payload, compressed| {
+        |ordinal, _name, payload, compressed| {
+            payloads.resize_with(ordinal, Default::default);
             payloads.push((payload.to_vec(), compressed.to_vec()));
         },
     )?;
+    if let Some(offset) = skipped {
+        warnings.report(
+            "/Storage",
+            format_args!("invalid image data at byte {offset}"),
+        );
+    }
     Ok(payloads)
 }
 
@@ -277,7 +293,7 @@ mod tests {
             raw,
             MAX_IMAGE_DECOMPRESSED,
             &mut Budget::default(),
-            |name, payload, _| {
+            |_, name, payload, _| {
                 seen.push((name.to_string(), payload.to_vec()));
             },
         )
@@ -293,6 +309,30 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].0, "logo.bmp");
         assert_eq!(seen[0].1, b"BMPBYTES");
+    }
+
+    #[test]
+    fn image_after_a_broken_payload_keeps_its_position() {
+        let mut raw = start_stream("Icon storage", 2);
+        let start = raw.len();
+        write_entry(&mut raw, "a", b"first").unwrap();
+        // Make the compressed length run beyond this block.
+        raw[start + 7..start + 11].copy_from_slice(&u32::MAX.to_le_bytes());
+        write_entry(&mut raw, "b", b"second").unwrap();
+        let mut warnings = crate::altium::schlib::ReadWarnings::default();
+        let images = read_icon_storage(&raw, &mut Budget::default(), &mut warnings).unwrap();
+        assert_eq!(warnings.0.len(), 1);
+        assert!(warnings.0[0].contains(&format!("byte {start}")));
+        assert!(images[0].0.is_empty());
+        assert_eq!(images[1].0, b"second");
+    }
+
+    #[test]
+    fn a_missing_final_entry_is_reported_at_the_end_of_the_stream() {
+        let mut raw = start_stream("PinFrac", 2);
+        write_entry(&mut raw, "0", &[0; 12]).unwrap();
+        let skipped = for_each_entry(&raw, 12, &mut Budget::default(), |_, _, _, _| {}).unwrap();
+        assert_eq!(skipped, Some(raw.len()));
     }
 
     #[test]
@@ -384,7 +424,7 @@ mod tests {
         let stream = storage_stream(&entries);
         let count = |cap| {
             let mut seen = 0;
-            for_each_entry(&stream, cap, &mut Budget::default(), |_, _, _| seen += 1)
+            for_each_entry(&stream, cap, &mut Budget::default(), |_, _, _, _| seen += 1)
                 .expect("within budget");
             seen
         };
@@ -462,7 +502,7 @@ mod tests {
             &stream,
             MAX_IMAGE_DECOMPRESSED,
             &mut Budget::default(),
-            |name, _, _| {
+            |_, name, _, _| {
                 names.push(name.to_string());
             },
         )

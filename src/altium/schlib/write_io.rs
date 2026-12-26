@@ -11,8 +11,9 @@ impl SchLib {
     ///
     /// # Errors
     ///
-    /// Returns an error if the library cannot be written.
+    /// Returns an error if the read was incomplete or the library cannot be written.
     pub fn write<W: Read + Write + Seek>(&self, writer: W) -> AltiumResult<()> {
+        self.ensure_complete()?;
         let mut cfb = crate::altium::create_ole(writer)?;
 
         let symbols: Vec<&Symbol> = self.symbols.values().collect();
