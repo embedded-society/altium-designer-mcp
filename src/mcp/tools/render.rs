@@ -319,11 +319,11 @@ impl McpServer {
         let parameters = visible!(parameters).filter(|param| !param.hidden);
         let captions: Vec<_> = labels
             .clone()
-            .map(|label| Caption::label(label, symbol))
+            .map(|label| Caption::label(label, symbol, view))
             .chain(
                 parameters
                     .clone()
-                    .map(|param| Caption::parameter(param, symbol)),
+                    .map(|param| Caption::parameter(param, symbol, view)),
             )
             .chain(Caption::designator(symbol, view))
             .collect();
@@ -755,7 +755,7 @@ impl Canvas {
     fn put(&mut self, start: usize, cy: usize, text: &str) {
         for (i, ch) in text.chars().enumerate() {
             if let Some(cell) = self.cells[cy].get_mut(start + i) {
-                *cell = ch;
+                *cell = if ch.is_control() { ' ' } else { ch };
             }
         }
     }
@@ -962,6 +962,7 @@ mod tests {
         pin.owner_part_id = -1;
         sym.add_pin(pin);
         let mut value = Parameter::new("Value", "4k7");
+        value.owner_part_id = -1;
         value.hidden = true;
         sym.add_parameter(value);
         let mut comment = Parameter::new("Comment", "=VALUE");

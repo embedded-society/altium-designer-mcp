@@ -90,16 +90,21 @@ pub(super) fn bezier_segments(curve: &Bezier) -> impl Iterator<Item = [(f64, f64
 
 /// Resolve one local reference for display. Unknown strings, expressions
 /// and indirect references stay literal, so cycles never require evaluation.
-fn resolve<'a>(text: &'a str, symbol: &'a Symbol) -> &'a str {
+fn resolve<'a>(text: &'a str, symbol: &'a Symbol, view: SymbolView) -> &'a str {
     let Some(name) = text.strip_prefix('=').filter(|name| !name.is_empty()) else {
         return text;
     };
-    symbol
-        .parameters
-        .iter()
-        .find(|p| p.name.eq_ignore_ascii_case(name))
-        .filter(|p| !p.value.starts_with('='))
-        .map_or(text, |p| p.value.as_str())
+    // A hidden parameter still has a value. A parameter belonging to a
+    // different view must never supply it. Leave ambiguous names literal.
+    let mut candidates = symbol.parameters.iter().filter(|p| {
+        !p.display_flags.disabled
+            && view.includes(p.owner_part_id, p.display_flags.owner_part_display_mode)
+            && p.name.eq_ignore_ascii_case(name)
+    });
+    match (candidates.next(), candidates.next()) {
+        (Some(p), None) if !p.value.starts_with('=') => &p.value,
+        _ => text,
+    }
 }
 
 /// One cell per character, anchored to the stored position and rotated in
@@ -114,9 +119,9 @@ pub(super) struct Caption<'a> {
 
 impl<'a> Caption<'a> {
     #[allow(clippy::cast_possible_truncation)] // Altium stores four orientations
-    pub(super) fn label(label: &'a Label, symbol: &'a Symbol) -> Self {
+    pub(super) fn label(label: &'a Label, symbol: &'a Symbol, view: SymbolView) -> Self {
         Self {
-            text: resolve(&label.text, symbol).into(),
+            text: resolve(&label.text, symbol, view).into(),
             anchor: (label.x, label.y),
             justification: label.justification as u8,
             orientation: (label.rotation / 90.0).round() as i32,
@@ -124,8 +129,8 @@ impl<'a> Caption<'a> {
         }
     }
 
-    pub(super) fn parameter(param: &'a Parameter, symbol: &'a Symbol) -> Self {
-        let value = resolve(&param.value, symbol);
+    pub(super) fn parameter(param: &'a Parameter, symbol: &'a Symbol, view: SymbolView) -> Self {
+        let value = resolve(&param.value, symbol, view);
         Self {
             text: if param.show_name && !param.hide_name {
                 Cow::Owned(format!("{}={value}", param.name))
@@ -161,7 +166,7 @@ impl<'a> Caption<'a> {
             return None;
         }
         Some(Self {
-            text: resolve(&symbol.designator, symbol).into(),
+            text: resolve(&symbol.designator, symbol, view).into(),
             anchor: (symbol.designator_x, symbol.designator_y),
             justification: field("Justification")
                 .and_then(|v| v.parse().ok())
@@ -247,7 +252,11 @@ impl<'a> Caption<'a> {
         } else {
             (col, canvas.width)
         };
-        let len = self.text.chars().count().min(limit);
+        let chars = self.text.chars().count();
+        let len = chars.min(limit);
+        // Clip at the far end from the anchor. In particular a left or
+        // downward pin has its designator at the end of the caption.
+        let skip = (chars - len) * usize::from(self.justification % 3) / 2;
         let span = len.saturating_sub(1);
         let offset = match self.justification % 3 {
             0 => 0,
@@ -257,7 +266,7 @@ impl<'a> Caption<'a> {
         let start = anchor
             .saturating_sub(if backwards { span - offset } else { offset })
             .min(limit - len);
-        for (i, ch) in self.text.chars().take(len).enumerate() {
+        for (i, ch) in self.text.chars().skip(skip).take(len).enumerate() {
             let index = start + if backwards { span - i } else { i };
             let (col, row) = if vertical { (col, index) } else { (index, row) };
             canvas.cells[row][col] = if ch.is_control() { ' ' } else { ch };
@@ -347,7 +356,7 @@ mod tests {
             let mut canvas = Canvas::new(&bounds, 0.0, 0.2, 20, 20);
             label.rotation = rotation;
             label.justification = justification;
-            Caption::label(&label, &symbol).draw(&mut canvas);
+            Caption::label(&label, &symbol, SymbolView::default()).draw(&mut canvas);
             assert_eq!(canvas.cells[first.1][first.0], 'A', "rotation {rotation}");
             assert_eq!(canvas.cells[last.1][last.0], 'C', "rotation {rotation}");
         }
@@ -355,7 +364,7 @@ mod tests {
         label.is_mirrored = true;
         label.text = "A\nC".into();
         let mut canvas = Canvas::new(&bounds, 0.0, 0.2, 20, 20);
-        Caption::label(&label, &symbol).draw(&mut canvas);
+        Caption::label(&label, &symbol, SymbolView::default()).draw(&mut canvas);
         assert!(canvas.framed().contains("C A"));
     }
 
@@ -365,9 +374,50 @@ mod tests {
         symbol.add_parameter(Parameter::new("Value", "100nF"));
         symbol.add_parameter(Parameter::new("Loop", "=LOOP"));
         symbol.add_parameter(Parameter::new("Nested", "=Value"));
-        assert_eq!(resolve("=VALUE", &symbol), "100nF");
+        let view = SymbolView::default();
+        assert_eq!(resolve("=VALUE", &symbol, view), "100nF");
         for text in ["=", "=UNKNOWN", "=LOOP", "=Nested", "=Value+1", "Value"] {
-            assert_eq!(resolve(text, &symbol), text);
+            assert_eq!(resolve(text, &symbol, view), text);
+        }
+    }
+
+    #[test]
+    fn render_symbol_references_stay_within_the_selected_part_and_mode() {
+        let mut symbol = Symbol::new("PARTS");
+        for (part, mode, value) in [(1, 0, "A"), (2, 0, "B"), (2, 1, "C")] {
+            let mut parameter = Parameter::new("Value", value);
+            parameter.hidden = true;
+            parameter.owner_part_id = part;
+            parameter.display_flags.owner_part_display_mode = mode;
+            symbol.add_parameter(parameter);
+        }
+        for (part_id, display_mode, expected) in
+            [(2, 0, "B"), (2, 1, "C"), (0, 0, "=Value"), (1, 1, "=Value")]
+        {
+            let view = SymbolView {
+                part_id,
+                display_mode,
+                ..SymbolView::default()
+            };
+            assert_eq!(resolve("=Value", &symbol, view), expected);
+        }
+    }
+
+    #[test]
+    fn render_symbol_retains_the_pin_number_when_a_caption_is_clipped() {
+        for direction in [
+            PinOrientation::Left,
+            PinOrientation::Down,
+            PinOrientation::Right,
+            PinOrientation::Up,
+        ] {
+            let pin = Pin::new("LONG_SIGNAL_NAME", "7", 0, 0, 10, direction);
+            let caption = Caption::pin(&pin);
+            let mut bounds = Bounds::default();
+            caption.measure(&mut bounds);
+            let mut canvas = Canvas::new(&bounds, 10.0, 1.0, 10, 5);
+            caption.draw(&mut canvas);
+            assert!(canvas.framed().contains('7'), "{direction:?}");
         }
     }
 }
