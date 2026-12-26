@@ -29,7 +29,7 @@ use super::{ReadWarnings, Symbol};
 use crate::altium::bytes::{
     read_i16_le as read_i16, read_i32_le as read_i32, read_u32_le as read_u32,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 mod parsers;
 
@@ -47,13 +47,17 @@ pub fn parse_data_stream(symbol: &mut Symbol, data: &[u8]) {
 
 /// Keep every recoverable primitive for inspection, recording any omissions
 /// against the storage name (the symbol may be renamed by its header).
+/// Return rejected pin ordinals in order so auxiliary streams can still
+/// address the surviving pins by their original positions.
 pub(super) fn parse_data_stream_with_warnings(
     symbol: &mut Symbol,
     data: &[u8],
     storage: &str,
     warnings: &mut ReadWarnings,
-) {
+) -> Vec<usize> {
     let mut offset = 0;
+    let mut skipped_pins = Vec::new();
+    let mut model_records = HashSet::new();
     // What each record so far became, by stream-index (see [`Slot`]).
     let mut slots: Vec<Slot> = Vec::new();
 
@@ -78,7 +82,7 @@ pub(super) fn parse_data_stream_with_warnings(
                     "truncated Data record at byte {offset} (expected {record_length} bytes)"
                 ),
             );
-            return;
+            return skipped_pins;
         }
 
         let record_data = &data[offset + 4..offset + 4 + record_length];
@@ -114,6 +118,7 @@ pub(super) fn parse_data_stream_with_warnings(
                     symbol.add_pin(pin);
                     Slot::Pin(symbol.pins.len() - 1)
                 } else {
+                    skipped_pins.push(symbol.pins.len() + skipped_pins.len());
                     warnings.report(
                         storage,
                         format_args!("invalid binary pin in Data at byte {offset}"),
@@ -129,6 +134,23 @@ pub(super) fn parse_data_stream_with_warnings(
                 Slot::Other
             }
         };
+        // The writer emits one list per component and one link and one
+        // implementation per model. Keep duplicate slots for owner lookup,
+        // but block a rewrite that would collapse them into one record.
+        let structural_id = match slot {
+            Slot::ImplementationList => Some(44),
+            Slot::DatafileLink(_) => Some(46),
+            Slot::Implementation(_) => Some(48),
+            _ => None,
+        };
+        if let Some(id) = structural_id {
+            if !model_records.insert(slot) {
+                warnings.report(
+                    storage,
+                    format_args!("duplicate RECORD={id} in Data at byte {offset}"),
+                );
+            }
+        }
         slots.push(slot);
 
         offset += 4 + record_length;
@@ -139,14 +161,17 @@ pub(super) fn parse_data_stream_with_warnings(
             format_args!("empty or truncated Data record header at byte {offset}"),
         );
     }
+    skipped_pins
 }
 
 /// What a record of the stream became, by its stream-index — what a later
 /// record's `OwnerIndex` names.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Slot {
     /// The pin at this index of `Symbol::pins`.
     Pin(usize),
+    /// The component's implementation list (`RECORD=44`).
+    ImplementationList,
     /// The `RECORD=45` of the footprint link at this index of
     /// `Symbol::footprints`.
     Model(usize),
@@ -178,7 +203,8 @@ fn parse_owned_or_text_record(
         // The footprint link's own structure: 46 and 48 hang off their 45.
         (Some("46"), Some(Slot::Model(f))) => return Ok(Slot::DatafileLink(f)),
         (Some("48"), Some(Slot::Model(f))) => return Ok(Slot::Implementation(f)),
-        (Some("45" | "46" | "48"), _) | (_, None | Some(Slot::Other | Slot::Model(_))) => {}
+        (Some("45" | "46" | "48"), _)
+        | (_, None | Some(Slot::Other | Slot::Model(_) | Slot::ImplementationList)) => {}
         (_, Some(Slot::Pin(p))) => {
             symbol.pins[p].owned_records.push(record_segments(text));
             return Ok(Slot::Other);
@@ -205,8 +231,8 @@ fn parse_owned_or_text_record(
     parse_text_record_from_string(symbol, text);
     match id {
         Some(45) if symbol.footprints.len() > models => Ok(Slot::Model(models)),
-        // The writer always emits the implementation list (44).
-        Some(1 | 34 | 44) if !duplicate => Ok(Slot::Other),
+        Some(44) => Ok(Slot::ImplementationList),
+        Some(1 | 34) if !duplicate => Ok(Slot::Other),
         // Every successfully parsed content record appends its kind.
         _ if symbol.primitive_order.len() > primitives => Ok(Slot::Other),
         _ => Err(id),
