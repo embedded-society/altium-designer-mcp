@@ -679,11 +679,15 @@ id as stored, so a value this table does not name round-trips unchanged.
 
 | Property | Type | Description |
 |----------|------|-------------|
-| `LocationCount` | int | Control point count (always 4; not validated on read) |
-| `X{n}` / `Y{n}` | coord | Control points, 1-indexed (`X1`..`Y4`) |
+| `LocationCount` | int | Point count including the endpoints |
+| `X{n}` / `Y{n}` | coord | Points numbered from 1. The first four define a cubic. Subsequent points are stored in `extra_points`. |
 | `LineWidth` | int | Line width index |
 | `Color` | int | Line colour (BGR; omit at 0) |
 | `IsNotAccesible` | bool | Emit only when `T` |
+
+`render_symbol` draws a further cubic for each complete group of three extra
+points. Each segment starts at the previous endpoint. A trailing group of
+one or two points stays in the library and contributes no extra segment.
 
 ### Polyline (RECORD=6)
 

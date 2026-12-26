@@ -933,11 +933,10 @@ Render an ASCII art visualisation of a footprint from a PcbLib file: every primi
 
 **Preview a symbol** — read-only
 
-Render an ASCII-art preview of one symbol in a .SchLib — a quick visual check of a layout after authoring or editing, not a drawing to keep. Every record kind of the
-requested part — pins (with designators), rectangles, rounded rectangles, lines, polylines, polygons, arcs, pies, ellipses, elliptical arcs, beziers, images, text frames,
-labels and IEEE symbols — gets its own marker, followed by a per-kind count line and a legend. part_id picks one part of a multi-part symbol (default 1; 0 draws all
-parts); scale sets characters per 10 schematic units and the picture is limited to max_width x max_height characters. Coordinates are schematic units (10 units = 1 grid).
-Use get_component or read_schlib for exact coordinates and properties, and render_footprint for a .PcbLib footprint.
+Preview a .SchLib symbol as ASCII art with counts and a legend. Choose a part (1 by default, 0 for all parts) and one display mode (0 for normal, 1 for the first
+alternative). Pin names and numbers follow their saved visibility settings. Set show_hidden_pins to include hidden pins. The preview shows visible labels, parameters and
+the designator. Simple =NAME references display the local parameter value without changing the library. Text placement and curves are approximate. Increase scale for more
+detail, up to max_width x max_height characters. Use get_component or read_schlib for exact coordinates and properties, or render_footprint for a .PcbLib footprint.
 
 **Example**
 
@@ -945,11 +944,13 @@ Use get_component or read_schlib for exact coordinates and properties, and rende
 {
     "arguments": {
         "component_name": "LM358",
+        "display_mode": 0,
         "filepath": "./MyLibrary.SchLib",
         "max_height": 40,
         "max_width": 80,
         "part_id": 1,
-        "scale": 1.0
+        "scale": 1.0,
+        "show_hidden_pins": false
     },
     "name": "render_symbol"
 }
@@ -960,11 +961,13 @@ Use get_component or read_schlib for exact coordinates and properties, and rende
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
 | `component_name` | string | yes | Name of the symbol to render |
+| `display_mode` | integer | no | Display mode to draw. Use 0 for normal or 1 for the first alternative. (min: 0) (default: `0`) |
 | `filepath` | string | yes | Path to the Altium SchLib file |
 | `max_height` | integer | no | Maximum height in characters (default: 40) (min: 1) |
 | `max_width` | integer | no | Maximum width in characters (default: 80) (min: 1) |
-| `part_id` | integer | no | Part ID for multi-part symbols (default: 1, shows all parts if 0) (min: 0) |
+| `part_id` | integer | no | Part to draw. Use 0 for all parts. (min: 0) (default: `1`) |
 | `scale` | number | no | Characters per 10 schematic units (default: 1.0). Higher = more detail |
+| `show_hidden_pins` | boolean | no | Include hidden pins in the preview and pin count. (default: `false`) |
 
 ## `manage_schlib_parameters`
 

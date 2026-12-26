@@ -1,5 +1,8 @@
 //! Footprint/symbol ASCII rendering tools, split from `server.rs`.
 
+mod symbol;
+
+use self::symbol::{bezier_segments, Caption, SymbolView};
 use serde_json::{json, Value};
 
 use crate::mcp::server::{McpServer, ToolCallResult};
@@ -148,10 +151,6 @@ impl McpServer {
             .get("max_height")
             .and_then(Value::as_u64)
             .unwrap_or(40) as usize;
-        let part_id = arguments
-            .get("part_id")
-            .and_then(Value::as_i64)
-            .unwrap_or(1) as i32;
 
         if scale <= 0.0 {
             return ToolCallResult::error("scale must be greater than 0");
@@ -172,14 +171,20 @@ impl McpServer {
         };
 
         // Render the symbol
-        let ascii_art = Self::render_symbol_ascii(symbol, scale, max_width, max_height, part_id);
+        let view = match SymbolView::parse(arguments, symbol) {
+            Ok(view) => view,
+            Err(error) => return ToolCallResult::error(error),
+        };
+        let ascii_art = Self::render_symbol_ascii(symbol, scale, max_width, max_height, view);
 
         let result = json!({
             "status": "success",
             "filepath": filepath,
             "component_name": component_name,
             "scale": scale,
-            "part_id": part_id,
+            "part_id": view.part_id,
+            "display_mode": view.display_mode,
+            "show_hidden_pins": view.show_hidden_pins,
             "render": ascii_art,
         });
 
@@ -279,84 +284,82 @@ impl McpServer {
         canvas.origin();
     }
 
-    /// Renders a schematic symbol as ASCII art: every record kind of the
-    /// requested part (every part when `part_id` is 0), each with its own
-    /// marker.
-    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
-    pub(crate) fn render_symbol_ascii(
+    /// Draw, measure and count the same part and display mode throughout.
+    #[allow(clippy::too_many_lines)]
+    fn render_symbol_ascii(
         symbol: &crate::altium::schlib::Symbol,
         scale: f64,
         max_width: usize,
         max_height: usize,
-        part_id: i32,
+        view: SymbolView,
     ) -> String {
-        use crate::altium::schlib::PinOrientation;
         use std::fmt::Write;
 
-        // Whether a primitive of `owner_part_id` belongs to the requested part.
-        let shown = |owner_part_id: i32| -> bool {
-            part_id == 0 || owner_part_id == part_id || owner_part_id == 0
-        };
-        let pin_end = |pin: &crate::altium::schlib::Pin| -> (f64, f64) {
-            let (px, py) = (f64::from(pin.x), f64::from(pin.y));
-            let len = f64::from(pin.length);
-            match pin.orientation {
-                PinOrientation::Right => (px + len, py),
-                PinOrientation::Left => (px - len, py),
-                PinOrientation::Up => (px, py + len),
-                PinOrientation::Down => (px, py - len),
-            }
-        };
-        let bezier_points = |bezier: &crate::altium::schlib::Bezier| -> Vec<(f64, f64)> {
-            (0..=16)
-                .map(|step| {
-                    let t = f64::from(step) / 16.0;
-                    let u = 1.0 - t;
-                    // The cubic Bernstein weights of the four control points.
-                    let weights = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
-                    let xs = [bezier.x1, bezier.x2, bezier.x3, bezier.x4];
-                    let ys = [bezier.y1, bezier.y2, bezier.y3, bezier.y4];
-                    let blend = |values: [f64; 4]| {
-                        weights
-                            .iter()
-                            .zip(values)
-                            .fold(0.0_f64, |acc, (w, v)| w.mul_add(v, acc))
-                    };
-                    (blend(xs), blend(ys))
+        macro_rules! visible {
+            ($field:ident) => {
+                symbol.$field.iter().filter(|item| {
+                    !item.display_flags.disabled
+                        && view.includes(
+                            item.owner_part_id,
+                            item.display_flags.owner_part_display_mode,
+                        )
                 })
-                .collect()
-        };
+            };
+        }
+        let pins: Vec<_> = symbol
+            .pins
+            .iter()
+            .filter(|pin| {
+                (view.show_hidden_pins || !pin.hidden)
+                    && view.includes(pin.owner_part_id, pin.owner_part_display_mode)
+            })
+            .map(|pin| (pin, Caption::pin(pin)))
+            .collect();
+        let labels = visible!(labels).filter(|label| !label.is_hidden);
+        let parameters = visible!(parameters).filter(|param| !param.hidden);
+        let captions: Vec<_> = labels
+            .clone()
+            .map(|label| Caption::label(label, symbol))
+            .chain(
+                parameters
+                    .clone()
+                    .map(|param| Caption::parameter(param, symbol)),
+            )
+            .chain(Caption::designator(symbol, view))
+            .collect();
 
-        // Bounds over every kind of the part, so nothing renders as "empty"
-        // and nothing falls outside the canvas.
         let mut bounds = Bounds::default();
-        for pin in symbol.pins.iter().filter(|p| shown(p.owner_part_id)) {
-            bounds.add(f64::from(pin.x), f64::from(pin.y));
-            let (ex, ey) = pin_end(pin);
-            bounds.add(ex, ey);
+        for (pin, caption) in &pins {
+            let (px, py) = pin.precise_body_end();
+            let (ex, ey) = pin.precise_tip();
+            bounds.add_rect(px, py, ex, ey);
+            caption.measure(&mut bounds);
         }
-        for r in symbol.rectangles.iter().filter(|r| shown(r.owner_part_id)) {
+        for caption in &captions {
+            caption.measure(&mut bounds);
+        }
+        for r in visible!(rectangles) {
             bounds.add_rect(r.x1, r.y1, r.x2, r.y2);
         }
-        for r in symbol.round_rects.iter().filter(|r| shown(r.owner_part_id)) {
+        for r in visible!(round_rects) {
             bounds.add_rect(r.x1, r.y1, r.x2, r.y2);
         }
-        for l in symbol.lines.iter().filter(|l| shown(l.owner_part_id)) {
+        for l in visible!(lines) {
             bounds.add_rect(l.x1, l.y1, l.x2, l.y2);
         }
-        for pl in symbol.polylines.iter().filter(|p| shown(p.owner_part_id)) {
+        for pl in visible!(polylines) {
             bounds.add_points(&pl.points);
         }
-        for pg in symbol.polygons.iter().filter(|p| shown(p.owner_part_id)) {
+        for pg in visible!(polygons) {
             bounds.add_points(&pg.points);
         }
-        for a in symbol.arcs.iter().filter(|a| shown(a.owner_part_id)) {
+        for a in visible!(arcs) {
             bounds.add_circle(a.x, a.y, a.radius);
         }
-        for pie in symbol.pies.iter().filter(|p| shown(p.owner_part_id)) {
+        for pie in visible!(pies) {
             bounds.add_circle(pie.x, pie.y, pie.radius);
         }
-        for e in symbol.ellipses.iter().filter(|e| shown(e.owner_part_id)) {
+        for e in visible!(ellipses) {
             bounds.add_rect(
                 e.x - e.radius_x,
                 e.y - e.radius_y,
@@ -364,11 +367,7 @@ impl McpServer {
                 e.y + e.radius_y,
             );
         }
-        for ea in symbol
-            .elliptical_arcs
-            .iter()
-            .filter(|a| shown(a.owner_part_id))
-        {
+        for ea in visible!(elliptical_arcs) {
             bounds.add_rect(
                 ea.x - ea.radius,
                 ea.y - ea.secondary_radius,
@@ -376,28 +375,18 @@ impl McpServer {
                 ea.y + ea.secondary_radius,
             );
         }
-        for b in symbol.beziers.iter().filter(|b| shown(b.owner_part_id)) {
-            bounds.add_points(&bezier_points(b));
+        for b in visible!(beziers) {
+            for segment in bezier_segments(b) {
+                bounds.add_points(&segment);
+            }
         }
-        for img in symbol.images.iter().filter(|i| shown(i.owner_part_id)) {
+        for img in visible!(images) {
             bounds.add_rect(img.x1, img.y1, img.x2, img.y2);
         }
-        for f in symbol.text_frames.iter().filter(|f| shown(f.owner_part_id)) {
+        for f in visible!(text_frames) {
             bounds.add_rect(f.x1, f.y1, f.x2, f.y2);
         }
-        for l in symbol.labels.iter().filter(|l| shown(l.owner_part_id)) {
-            bounds.add_rect(
-                l.x,
-                l.y,
-                10.0_f64.mul_add(l.text.chars().count() as f64, l.x),
-                l.y + 10.0,
-            );
-        }
-        for g in symbol
-            .ieee_symbols
-            .iter()
-            .filter(|g| shown(g.owner_part_id))
-        {
+        for g in visible!(ieee_symbols) {
             bounds.add_circle(g.x, g.y, g.scale_factor);
         }
         if bounds.is_empty() {
@@ -408,29 +397,29 @@ impl McpServer {
         let mut canvas = Canvas::new(&bounds, 10.0, scale / 10.0, max_width, max_height);
 
         // Back to front: images and frames, bodies, curves, text, pins on top.
-        for img in symbol.images.iter().filter(|i| shown(i.owner_part_id)) {
+        for img in visible!(images) {
             canvas.rect_outline((img.x1, img.y1), (img.x2, img.y2), (':', ':', ':'));
         }
-        for f in symbol.text_frames.iter().filter(|f| shown(f.owner_part_id)) {
+        for f in visible!(text_frames) {
             canvas.rect_outline((f.x1, f.y1), (f.x2, f.y2), ('=', '"', '+'));
             canvas.label_at(f.x1.min(f.x2) + 10.0, f.y1.max(f.y2) - 10.0, &f.text);
         }
-        for r in symbol.rectangles.iter().filter(|r| shown(r.owner_part_id)) {
+        for r in visible!(rectangles) {
             canvas.rect_outline((r.x1, r.y1), (r.x2, r.y2), ('-', '|', '+'));
         }
-        for r in symbol.round_rects.iter().filter(|r| shown(r.owner_part_id)) {
+        for r in visible!(round_rects) {
             canvas.rect_outline((r.x1, r.y1), (r.x2, r.y2), ('-', '|', '('));
         }
-        for pg in symbol.polygons.iter().filter(|p| shown(p.owner_part_id)) {
+        for pg in visible!(polygons) {
             canvas.polyline(&pg.points, true, '-');
         }
-        for l in symbol.lines.iter().filter(|l| shown(l.owner_part_id)) {
+        for l in visible!(lines) {
             canvas.line(l.x1, l.y1, l.x2, l.y2, '-');
         }
-        for pl in symbol.polylines.iter().filter(|p| shown(p.owner_part_id)) {
+        for pl in visible!(polylines) {
             canvas.polyline(&pl.points, false, '-');
         }
-        for a in symbol.arcs.iter().filter(|a| shown(a.owner_part_id)) {
+        for a in visible!(arcs) {
             canvas.arc(
                 (a.x, a.y),
                 (a.radius, a.radius),
@@ -438,11 +427,7 @@ impl McpServer {
                 'o',
             );
         }
-        for ea in symbol
-            .elliptical_arcs
-            .iter()
-            .filter(|a| shown(a.owner_part_id))
-        {
+        for ea in visible!(elliptical_arcs) {
             canvas.arc(
                 (ea.x, ea.y),
                 (ea.radius, ea.secondary_radius),
@@ -450,7 +435,7 @@ impl McpServer {
                 'o',
             );
         }
-        for pie in symbol.pies.iter().filter(|p| shown(p.owner_part_id)) {
+        for pie in visible!(pies) {
             canvas.arc(
                 (pie.x, pie.y),
                 (pie.radius, pie.radius),
@@ -468,171 +453,67 @@ impl McpServer {
                 );
             }
         }
-        for e in symbol.ellipses.iter().filter(|e| shown(e.owner_part_id)) {
+        for e in visible!(ellipses) {
             canvas.arc((e.x, e.y), (e.radius_x, e.radius_y), (0.0, 360.0), 'O');
         }
-        for b in symbol.beziers.iter().filter(|b| shown(b.owner_part_id)) {
-            canvas.polyline(&bezier_points(b), false, '~');
+        for b in visible!(beziers) {
+            for segment in bezier_segments(b) {
+                canvas.polyline(&segment, false, '~');
+            }
         }
-        for g in symbol
-            .ieee_symbols
-            .iter()
-            .filter(|g| shown(g.owner_part_id))
-        {
+        for g in visible!(ieee_symbols) {
             canvas.plot(g.x, g.y, '@');
         }
-        for l in symbol.labels.iter().filter(|l| shown(l.owner_part_id)) {
-            canvas.label_at(l.x, l.y, &l.text);
+        for caption in &captions {
+            caption.draw(&mut canvas);
         }
-        for pin in symbol.pins.iter().filter(|p| shown(p.owner_part_id)) {
-            let (px, py) = (f64::from(pin.x), f64::from(pin.y));
-            let (ex, ey) = pin_end(pin);
+        for (pin, caption) in &pins {
+            let (px, py) = pin.precise_body_end();
+            let (ex, ey) = pin.precise_tip();
             canvas.line(px, py, ex, ey, '~');
-            // The designator sits at the connection point, inside the body.
-            match pin.orientation {
-                PinOrientation::Right => canvas.label_ending_at(px, py, &pin.designator),
-                PinOrientation::Left => canvas.label_at(px, py, &pin.designator),
-                PinOrientation::Up | PinOrientation::Down => {
-                    canvas.label_centred(px, py, &pin.designator);
-                }
-            }
+            caption.draw(&mut canvas);
         }
         canvas.origin();
 
-        let count = |n: usize| n;
-        let pin_count = symbol
-            .pins
-            .iter()
-            .filter(|p| shown(p.owner_part_id))
-            .count();
-        let rect_count = symbol
-            .rectangles
-            .iter()
-            .filter(|r| shown(r.owner_part_id))
-            .count();
-        let line_count = symbol
-            .lines
-            .iter()
-            .filter(|l| shown(l.owner_part_id))
-            .count();
-        let other: Vec<String> = [
-            (
-                "Polylines",
-                symbol
-                    .polylines
-                    .iter()
-                    .filter(|p| shown(p.owner_part_id))
-                    .count(),
-            ),
-            (
-                "Polygons",
-                symbol
-                    .polygons
-                    .iter()
-                    .filter(|p| shown(p.owner_part_id))
-                    .count(),
-            ),
-            (
-                "Arcs",
-                symbol
-                    .arcs
-                    .iter()
-                    .filter(|a| shown(a.owner_part_id))
-                    .count(),
-            ),
-            (
-                "Pies",
-                symbol
-                    .pies
-                    .iter()
-                    .filter(|p| shown(p.owner_part_id))
-                    .count(),
-            ),
-            (
-                "Ellipses",
-                symbol
-                    .ellipses
-                    .iter()
-                    .filter(|e| shown(e.owner_part_id))
-                    .count(),
-            ),
-            (
-                "Round rects",
-                symbol
-                    .round_rects
-                    .iter()
-                    .filter(|r| shown(r.owner_part_id))
-                    .count(),
-            ),
-            (
-                "Elliptical arcs",
-                symbol
-                    .elliptical_arcs
-                    .iter()
-                    .filter(|a| shown(a.owner_part_id))
-                    .count(),
-            ),
-            (
-                "Beziers",
-                symbol
-                    .beziers
-                    .iter()
-                    .filter(|b| shown(b.owner_part_id))
-                    .count(),
-            ),
-            (
-                "Images",
-                symbol
-                    .images
-                    .iter()
-                    .filter(|i| shown(i.owner_part_id))
-                    .count(),
-            ),
-            (
-                "Text frames",
-                symbol
-                    .text_frames
-                    .iter()
-                    .filter(|f| shown(f.owner_part_id))
-                    .count(),
-            ),
-            (
-                "Labels",
-                symbol
-                    .labels
-                    .iter()
-                    .filter(|l| shown(l.owner_part_id))
-                    .count(),
-            ),
-            (
-                "IEEE symbols",
-                symbol
-                    .ieee_symbols
-                    .iter()
-                    .filter(|g| shown(g.owner_part_id))
-                    .count(),
-            ),
-        ]
-        .iter()
-        .filter(|(_, n)| count(*n) > 0)
-        .map(|(name, n)| format!(", {name}: {n}"))
-        .collect();
-
         let mut output = String::new();
-        // Clamp the displayed part index to 1..=part_count so an out-of-range
-        // part_id can't render a nonsensical header like "part 5/2".
-        let part_count_i32 = i32::try_from(symbol.part_count).unwrap_or(i32::MAX).max(1);
-        let shown_part = part_id.clamp(1, part_count_i32);
-        let _ = writeln!(
+        if view.part_id == 0 {
+            let _ = writeln!(output, "Symbol: {} (all parts)", symbol.name);
+        } else {
+            let _ = writeln!(
+                output,
+                "Symbol: {} (part {}/{})",
+                symbol.name,
+                view.part_id,
+                symbol.part_count.max(1)
+            );
+        }
+        let _ = write!(
             output,
-            "Symbol: {} (part {}/{})",
-            symbol.name, shown_part, symbol.part_count
+            "Pins: {}, Rectangles: {}, Lines: {}",
+            pins.len(),
+            visible!(rectangles).count(),
+            visible!(lines).count()
         );
-        let _ = writeln!(
-            output,
-            "Pins: {pin_count}, Rectangles: {rect_count}, Lines: {line_count}{}",
-            other.concat()
-        );
+        for (name, count) in [
+            ("Polylines", visible!(polylines).count()),
+            ("Polygons", visible!(polygons).count()),
+            ("Arcs", visible!(arcs).count()),
+            ("Pies", visible!(pies).count()),
+            ("Ellipses", visible!(ellipses).count()),
+            ("Round rects", visible!(round_rects).count()),
+            ("Elliptical arcs", visible!(elliptical_arcs).count()),
+            ("Beziers", visible!(beziers).count()),
+            ("Images", visible!(images).count()),
+            ("Text frames", visible!(text_frames).count()),
+            ("Labels", labels.count()),
+            ("IEEE symbols", visible!(ieee_symbols).count()),
+            ("Parameters", parameters.count()),
+        ] {
+            if count > 0 {
+                let _ = write!(output, ", {name}: {count}");
+            }
+        }
+        output.push('\n');
         output.push_str(&canvas.framed());
         output.push_str(
             "Legend: |-+ = rectangle, ( = rounded rectangle, ~ = pin line or bezier, o = arc or \
@@ -865,13 +746,6 @@ impl Canvas {
         self.put(cx, cy, text);
     }
 
-    /// Text ending at a world point (for a pin pointing right).
-    fn label_ending_at(&mut self, x: f64, y: f64, text: &str) {
-        let (cx, cy) = self.cell(x, y);
-        let start = cx.saturating_sub(text.chars().count().saturating_sub(1));
-        self.put(start, cy, text);
-    }
-
     /// Text centred on a world point.
     fn label_centred(&mut self, x: f64, y: f64, text: &str) {
         let (cx, cy) = self.cell(x, y);
@@ -990,6 +864,146 @@ mod tests {
         }));
         assert!(result.is_error);
         assert!(get_result_text(&result).contains("scale must be greater than 0"));
+    }
+
+    #[test]
+    fn render_symbol_honours_altium_display_modes_and_pin_visibility() {
+        let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/samples");
+        let server = create_test_server(&samples);
+        let preview = |name: &str, mut options: Value| {
+            options["filepath"] = json!(samples.join("symbols.SchLib"));
+            options["component_name"] = json!(name);
+            options["scale"] = json!(4.0);
+            let result = server.call_render_symbol(&options);
+            assert!(!result.is_error, "{}", get_result_text(&result));
+            parse_result_json(&result)
+        };
+        let normal = preview("DISPMODE", json!({}));
+        let alternate = preview("DISPMODE", json!({"display_mode": 1}));
+        for (result, mode, shown, absent) in [(&normal, 0, "M0", "M1"), (&alternate, 1, "M1", "M0")]
+        {
+            let render = result["render"].as_str().unwrap();
+            assert_eq!(result["display_mode"], mode);
+            assert!(render.contains("Pins: 1, Rectangles: 1"), "{render}");
+            assert!(
+                render.contains(shown) && !render.contains(absent),
+                "{render}"
+            );
+        }
+
+        for show in [false, true] {
+            let options = if show {
+                json!({"show_hidden_pins": true})
+            } else {
+                json!({})
+            };
+            let result = preview("PINS_VIS", options);
+            let render = result["render"].as_str().unwrap();
+            let picture: String = render
+                .lines()
+                .filter(|line| line.starts_with('|'))
+                .collect();
+            assert_eq!(result["show_hidden_pins"], show);
+            assert!(
+                render.contains(if show { "Pins: 4" } else { "Pins: 3" }),
+                "{render}"
+            );
+            assert!(
+                picture.contains("BOTH") && picture.contains('1'),
+                "{render}"
+            );
+            assert!(
+                picture.contains("NONLY") && !picture.contains('2'),
+                "{render}"
+            );
+            assert!(
+                !picture.contains("DONLY") && picture.contains('3'),
+                "{render}"
+            );
+            assert_eq!(picture.contains("HIDE"), show, "{render}");
+            assert_eq!(picture.contains('4'), show, "{render}");
+        }
+    }
+
+    #[test]
+    fn render_symbol_rejects_invalid_view_controls() {
+        let dir = test_temp_dir();
+        let server = create_test_server(dir.path());
+        let path = dir.path().join("Control.SchLib");
+        create_test_schlib(&path);
+        for (key, value) in [
+            ("part_id", json!(-1)),
+            ("part_id", json!(2)),
+            ("display_mode", json!(1)),
+            ("display_mode", json!(-1)),
+            ("display_mode", json!(0.5)),
+            ("display_mode", json!("0")),
+            ("show_hidden_pins", json!(1)),
+        ] {
+            let mut args = json!({"filepath": path, "component_name": "RESISTOR"});
+            args[key] = value;
+            let result = server.call_render_symbol(&args);
+            assert!(
+                result.is_error && get_result_text(&result).contains(key),
+                "{args}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_symbol_common_parts_and_visible_text() {
+        use crate::altium::schlib::{Label, Parameter, Pin, PinOrientation, Symbol};
+
+        let mut sym = Symbol::new("PARTS");
+        sym.part_count = 2;
+        sym.designator = "U?".into();
+        sym.designator_y = 40.0;
+        let mut pin = Pin::new("1", "POWER", -10, 0, 10, PinOrientation::Left);
+        pin.owner_part_id = -1;
+        sym.add_pin(pin);
+        let mut value = Parameter::new("Value", "4k7");
+        value.hidden = true;
+        sym.add_parameter(value);
+        let mut comment = Parameter::new("Comment", "=VALUE");
+        comment.show_name = true;
+        comment.owner_part_id = -1;
+        comment.y = 20.0;
+        sym.add_parameter(comment);
+        let mut shared = Label::new(0, -20, "SHARED");
+        shared.owner_part_id = 0;
+        sym.add_label(shared);
+        let mut hidden = Label::new(10_000, 10_000, "HIDDEN");
+        hidden.is_hidden = true;
+        sym.add_label(hidden);
+        let mut disabled = Label::new(-10_000, -10_000, "DISABLED");
+        disabled.display_flags.disabled = true;
+        sym.add_label(disabled);
+        sym.add_label(Label::new(0, -40, "FIRST"));
+        let draw = |symbol: &Symbol, part_id| {
+            McpServer::render_symbol_ascii(
+                symbol,
+                2.0,
+                80,
+                40,
+                SymbolView {
+                    part_id,
+                    ..SymbolView::default()
+                },
+            )
+        };
+        for part_id in [0, 1, 2] {
+            let render = draw(&sym, part_id);
+            for text in ["POWER", "SHARED", "Comment=4k7", "U?", "Parameters: 1"] {
+                assert!(render.contains(text), "{text} missing in {render}");
+            }
+            assert_eq!(render.contains("FIRST"), part_id != 2);
+            assert_eq!(render.contains("(all parts)"), part_id == 0);
+            assert!(!render.contains("HIDDEN") && !render.contains("DISABLED"));
+            assert!(render.lines().nth(2).unwrap().len() < 80, "{render}");
+        }
+        assert_eq!(sym.parameters[1].value, "=VALUE");
+        sym.designator_params.push(("ISHIDDEN".into(), "T".into()));
+        assert!(!draw(&sym, 1).contains("U?"));
     }
 
     #[test]
@@ -1402,7 +1416,7 @@ mod tests {
         sym.add_label(Label::new(20, 20, "LBL"));
         sym.add_ieee_symbol(IeeeSymbol::new(1, 40.0, 40.0));
 
-        let render = McpServer::render_symbol_ascii(&sym, 2.0, 160, 80, 1);
+        let render = McpServer::render_symbol_ascii(&sym, 2.0, 160, 80, SymbolView::default());
         assert!(!render.starts_with("Empty"), "{render}");
         for marker in ['-', 'o', '(', '~', ':', '=', 'L', '@'] {
             assert!(
