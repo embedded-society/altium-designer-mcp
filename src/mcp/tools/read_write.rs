@@ -3599,6 +3599,162 @@ mod tests {
         /// `write_pcblib` authors a stack and reports it back, and a courtyard
         /// primitive on the alias layer lands on the declared pair's layer.
         #[test]
+        fn get_layer_pairs_reports_declared_sides_and_standalone_types() {
+            let dir = test_temp_dir();
+            let server = create_test_server(dir.path());
+            let file = dir.path().join("Stack.PcbLib");
+            let result = server.call_write_pcblib(&json!({
+                "filepath": file,
+                "layer_pairs": [{"name": "Architecture", "kind": "Component Outline",
+                    "top_layer": 23, "bottom_layer": 24}],
+                "mechanical_layers": [{"name":"Paste legend", "layer_number":27, "kind":"ValueBottom"}],
+                "footprints": [{"name":"TEST","pads":[{"x":0,"y":0,"width":1,"height":1,"designator":"1"}]}]
+            }));
+            assert!(!result.is_error, "{}", get_result_text(&result));
+            let query = server.call_get_layer_pairs(&json!({"filepath": file}));
+            let stored = parse_result_json(&query);
+            assert_eq!(stored["status"], "success");
+            let pairs = stored["pairs"].as_array().unwrap();
+            let pair = pairs
+                .iter()
+                .find(|pair| pair["name"] == "Architecture")
+                .unwrap();
+            assert_eq!(pair["kind"], "ComponentOutlineTop");
+            assert_eq!(pair["top_layer"], 23);
+            assert_eq!(pair["bottom_layer"], 24);
+            let layers = stored["mechanical_layers"].as_array().unwrap();
+            for (name, kind) in [
+                ("Bottom Architecture", "ComponentOutlineBottom"),
+                ("Paste legend", "ValueBottom"),
+            ] {
+                let layer = layers.iter().find(|layer| layer["name"] == name).unwrap();
+                assert_eq!(layer["kind"], kind);
+            }
+
+            for bad in [
+                dir.path().join("No.PcbLib"),
+                dir.path().join("Wrong.SchLib"),
+                dir.path().parent().unwrap().join("Outside.PcbLib"),
+            ] {
+                assert!(
+                    server
+                        .call_get_layer_pairs(&json!({"filepath":bad}))
+                        .is_error
+                );
+            }
+        }
+
+        #[test]
+        fn append_warns_when_an_older_stack_cannot_hold_a_new_layer() {
+            use std::io::Read as _;
+            let dir = test_temp_dir();
+            let server = create_test_server(dir.path());
+            let file = dir.path().join("Old.PcbLib");
+            std::fs::copy("scripts/samples/extended/footprints.PcbLib", &file).unwrap();
+            // Simulate an old layer table by hiding only the V9 cache keys.
+            // Preserve all block lengths and component data.
+            {
+                let mut cfb = cfb::open_rw(&file).unwrap();
+                let mut data = Vec::new();
+                cfb.open_stream("Library/Data")
+                    .unwrap()
+                    .read_to_end(&mut data)
+                    .unwrap();
+                let key = b"V9_CACHE_LAYER";
+                let indices: Vec<_> = data
+                    .windows(key.len())
+                    .enumerate()
+                    .filter_map(|(i, part)| (part == key).then_some(i))
+                    .collect();
+                assert!(!indices.is_empty());
+                for i in indices {
+                    data[i] = b'X';
+                }
+                crate::altium::write_stream(&mut cfb, "Library/Data", &data).unwrap();
+            }
+            let result = server.call_write_pcblib(&json!({"filepath": file, "append":true,
+                "mechanical_layers":[{"name":"Drawing","layer_number":27}],
+                "footprints":[{"name":"EXTRA","pads":[{"x":0,"y":0,"width":1,"height":1,"designator":"1"}]}]}));
+            let output = parse_result_json(&result);
+            assert_eq!(output["status"], "success", "{output}");
+            assert!(
+                output["warnings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|w| w["type"] == "layer_not_in_stack" && w["layer"] == 27),
+                "{output}"
+            );
+        }
+
+        #[test]
+        fn negative_footprint_height_does_not_create_a_library() {
+            let dir = test_temp_dir();
+            let server = create_test_server(dir.path());
+            let file = dir.path().join("Height.PcbLib");
+            let result = server.call_write_pcblib(&json!({"filepath": file,
+                "footprints":[{"name":"LOW","height":-1.0}]}));
+            let text = get_result_text(&result);
+            assert!(
+                result.is_error && text.contains("height") && text.contains("LOW"),
+                "{text}"
+            );
+            assert!(!file.exists());
+        }
+
+        #[test]
+        fn invalid_layer_declarations_fail_before_any_backup_or_write() {
+            let dir = test_temp_dir();
+            let server = create_test_server(dir.path());
+            let file = dir.path().join("Invalid.PcbLib");
+            for (key, entry, reason) in [
+                ("layer_pairs", json!({}), "name"),
+                ("layer_pairs", json!({"name":"   "}), "empty"),
+                (
+                    "layer_pairs",
+                    json!({"name":"A","top_layer":0}),
+                    "top_layer",
+                ),
+                (
+                    "layer_pairs",
+                    json!({"name":"A","top_layer":1,"bottom_layer":33}),
+                    "bottom_layer",
+                ),
+                (
+                    "layer_pairs",
+                    json!({"name":"A","top_layer":2,"bottom_layer":2}),
+                    "differ",
+                ),
+                (
+                    "layer_pairs",
+                    json!({"name":"A","top_layer":1,"bottom_layer":2,"kind":"Bogus"}),
+                    "Bogus",
+                ),
+                ("mechanical_layers", json!({"layer_number":1}), "name"),
+                (
+                    "mechanical_layers",
+                    json!({"name":"A","layer_number":-1}),
+                    "layer_number",
+                ),
+                (
+                    "mechanical_layers",
+                    json!({"name":"A","layer_number":32,"kind":"Unknown"}),
+                    "Unknown",
+                ),
+            ] {
+                let mut args = json!({"filepath":file, "footprints":[{"name":"TEST"}]});
+                args[key] = json!([entry]);
+                let result = server.call_write_pcblib(&args);
+                let text = get_result_text(&result);
+                assert!(
+                    result.is_error && text.contains(key) && text.contains(reason),
+                    "{text}"
+                );
+                assert!(!file.exists());
+            }
+        }
+
+        #[test]
         fn write_pcblib_authors_layer_pairs_and_reports_them() {
             use crate::altium::pcblib::{Layer, PcbLib};
 

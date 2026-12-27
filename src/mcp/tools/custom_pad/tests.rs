@@ -355,6 +355,9 @@ fn invalid_custom_shapes_fail_before_writing() {
         bad(p.clone());
     }
     p["custom_shape"] = json!({"outline":square()});
+    let mut corner = p.clone();
+    corner["corner_radius_percent"] = json!(25);
+    bad(corner);
     p["layer"] = json!("Multi-Layer");
     bad(p.clone());
     p["shape"] = json!("rectangle");
@@ -554,4 +557,97 @@ fn errors_name_the_pad_by_designator() {
         text.contains(r#"Pad "A1" (pads[1]) custom_shape:"#),
         "{text}"
     );
+}
+
+#[test]
+fn a_full_circle_keeps_its_radius_in_either_path_direction() {
+    use crate::altium::pcblib::{Arc, Footprint, Layer};
+    let mut fp = Footprint::new("ROUND");
+    fp.add_arc(Arc::circle(2.0, -3.0, 0.8, 0.1, Layer::TopLayer));
+    for reverse in [true, false] {
+        let edges = [super::Edge {
+            track: None,
+            arc: Some(0),
+            reverse,
+        }];
+        let points = super::path_outline(&fp, &edges).unwrap();
+        assert!(points.len() >= 63);
+        assert!(points
+            .iter()
+            .all(|p| ((p.x - 2.).hypot(p.y + 3.) - 0.8).abs() < 1e-9));
+        assert_eq!(points[1].y < -3., reverse);
+    }
+    let edges = [super::Edge {
+        track: None,
+        arc: Some(0),
+        reverse: false,
+    }];
+    for (radius, reason) in [(0.0, "positive"), (100_000., "too large")] {
+        fp.arcs[0].radius = radius;
+        assert!(super::path_outline(&fp, &edges)
+            .unwrap_err()
+            .contains(reason));
+    }
+}
+
+#[test]
+fn mask_arc_resolution_is_checked_before_a_region_is_created() {
+    use crate::altium::pcblib::{Footprint, Layer};
+    let mut fp = Footprint::new("MASK");
+    for invalid in [-0.01, 5000.01] {
+        let polygon =
+            serde_json::from_value(json!({"outline":square(), "arc_resolution":invalid})).unwrap();
+        let err = super::set_region(&mut fp, Layer::TopLayer, None, polygon).unwrap_err();
+        assert!(err.contains("arc resolution"));
+        assert!(fp.regions.is_empty());
+    }
+}
+
+#[test]
+fn intersecting_custom_lands_report_copper_contact_between_two_regions() {
+    let dir = test_temp_dir();
+    let server = create_test_server(dir.path());
+    let file = dir.path().join("Intersect.PcbLib");
+    let pads = ["1", "2"].map(|number| {
+        let mut p = pad(number, 0.0, 0.0);
+        p["shape"] = json!("custom");
+        p["custom_shape"] = json!({"outline":square()});
+        p
+    });
+    let write = ok(&server
+        .call_write_pcblib(&json!({"filepath":file, "footprints":[{"name":"LANDS","pads":pads}]})));
+    let warnings = write["warnings"].as_array().unwrap();
+    assert_eq!(
+        warnings
+            .iter()
+            .filter(|w| w["type"] == "pad_copper_overlap")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_mask_link_must_name_a_region_and_a_pad_in_the_written_sequence() {
+    use crate::altium::pcblib::{Footprint, Layer, Pad, Region};
+    let mut fp = Footprint::new("Linked");
+    fp.add_pad(Pad::smd("1", 0., 0., 1., 1.));
+    fp.add_region(Region {
+        layer: Layer::TopLayer,
+        ..Region::default()
+    });
+    fp.add_region(Region {
+        layer: Layer::TopSolder,
+        ..Region::default()
+    });
+    let mut data = vec![0; 4];
+    for fields in [
+        "|OBJECTID=Track|PRIMITIVEINDEX=0",
+        "|OBJECTID=Pad|PRIMITIVEINDEX=1",
+        "|OBJECTID=Pad|PRIMITIVEINDEX=0|PRIMITIVESCOUNT=1|REF0INDEX=9",
+        "|OBJECTID=Pad|PRIMITIVEINDEX=0|PRIMITIVESCOUNT=2|REF0OBJID=Region|REF0INDEX=1|REF1OBJID=Region|REF1INDEX=2",
+    ] {
+        crate::altium::framing::write_cstring_param_block(&mut data,fields.as_bytes());
+    }
+    fp.carried_streams.push(("SharedUnion".into(), data));
+    assert_eq!(fp.custom_openings(), [vec![1]]);
 }

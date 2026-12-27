@@ -23,7 +23,7 @@ use base64::Engine;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
@@ -41,7 +41,6 @@ fn samples_dir() -> PathBuf {
 /// Owns a server subprocess and drives it over stdio with JSON-RPC.
 struct Harness {
     child: Child,
-    stdin: ChildStdin,
     rx: Receiver<String>,
     next_id: i64,
     tmp: tempfile::TempDir,
@@ -78,7 +77,6 @@ impl Harness {
             .spawn()
             .expect("spawn server binary");
 
-        let stdin = child.stdin.take().expect("child stdin");
         let stdout = child.stdout.take().expect("child stdout");
 
         // Background reader thread + channel so reads work identically on
@@ -99,7 +97,6 @@ impl Harness {
 
         let mut h = Self {
             child,
-            stdin,
             rx,
             next_id: 0,
             tmp,
@@ -211,17 +208,43 @@ impl Harness {
     }
 
     fn write_line(&mut self, msg: &Value) {
-        writeln!(self.stdin, "{}", serde_json::to_string(msg).unwrap()).expect("write to server");
-        self.stdin.flush().expect("flush server stdin");
+        let stdin = self.child.stdin.as_mut().expect("child stdin");
+        writeln!(stdin, "{}", serde_json::to_string(msg).unwrap()).expect("write to server");
+        stdin.flush().expect("flush server stdin");
+    }
+
+    /// End the real stdio session with EOF. This exercises the server's
+    /// shutdown path and lets LLVM flush the child's coverage profile.
+    fn finish(&mut self) -> Option<std::process::ExitStatus> {
+        drop(self.child.stdin.take());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+        None
     }
 }
 
 impl Drop for Harness {
     fn drop(&mut self) {
-        // Best-effort shutdown; the OS reaps stdin on kill.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if self.finish().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
+}
+
+#[test]
+fn closing_the_client_pipe_stops_the_initialised_server_cleanly() {
+    let mut client = Harness::start();
+    assert!(client
+        .finish()
+        .expect("server did not stop on EOF")
+        .success());
 }
 
 // ============================================================================

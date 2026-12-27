@@ -1644,6 +1644,91 @@ fn pair_name(top: Option<&MechanicalLayer>, bottom: Option<&MechanicalLayer>) ->
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_nested_texture_storage_survives_an_unrelated_edit() {
+        use std::io::{Read as _, Write as _};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Textures.PcbLib");
+        let mut lib = super::PcbLib::new();
+        lib.add(super::Footprint::new("BEFORE"));
+        lib.save(&file).unwrap();
+        let texture = "/Library/Textures/Face/Logo/Data";
+        {
+            let mut document = cfb::open_rw(&file).unwrap();
+            document.create_storage("/Library/Textures/Face").unwrap();
+            document
+                .create_storage("/Library/Textures/Face/Logo")
+                .unwrap();
+            document
+                .create_stream(texture)
+                .unwrap()
+                .write_all(b"pixels")
+                .unwrap();
+        }
+        let mut lib = super::PcbLib::open(&file).unwrap();
+        lib.add(super::Footprint::new("AFTER"));
+        lib.save(&file).unwrap();
+        let mut pixels = Vec::new();
+        cfb::open(&file)
+            .unwrap()
+            .open_stream(texture)
+            .unwrap()
+            .read_to_end(&mut pixels)
+            .unwrap();
+        assert_eq!(pixels, b"pixels");
+    }
+
+    #[test]
+    fn mechanical_pair_ids_and_fallback_names_are_unambiguous() {
+        use super::{mechpair_layer_number, pair_name, MechanicalLayer};
+        for n in 1_u8..=32 {
+            for id in [
+                format!("0x0102{n:04X}"),
+                format!("MECHANICAL{n}"),
+                format!("Mechanical {n}"),
+            ] {
+                assert_eq!(mechpair_layer_number(&id), Some(n), "{id}");
+            }
+        }
+        for id in [
+            "0x01020000",
+            "0x01020021",
+            "0x01020101",
+            "0x01030011",
+            "0xQQ",
+        ] {
+            assert_eq!(mechpair_layer_number(id), None);
+        }
+        let empty = MechanicalLayer {
+            name: String::new(),
+            number: 22,
+            kind: None,
+            enabled: true,
+        };
+        assert_eq!(pair_name(Some(&empty), None), "Mechanical 22");
+        assert_eq!(pair_name(None, Some(&empty)), "Mechanical 22");
+        assert_eq!(pair_name(None, None), "");
+    }
+
+    #[test]
+    fn a_bad_layer_name_cannot_replace_the_existing_library() {
+        use super::{MechanicalLayer, PcbLib};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Layers.PcbLib");
+        let mut lib = PcbLib::new();
+        lib.save(&path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        lib.set_mechanical_layers(vec![MechanicalLayer {
+            name: "One|Two".into(),
+            number: 12,
+            kind: None,
+            enabled: true,
+        }]);
+        let error = lib.save(&path).unwrap_err();
+        assert!(error.to_string().contains("layer name"));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
     /// The `PrimitiveGuids` stream as read travels through JSON, so a
     /// read-modify-write through the tools keeps Altium's record order.
     #[test]

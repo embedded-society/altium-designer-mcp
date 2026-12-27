@@ -4043,6 +4043,29 @@ pub fn parse_mechanical_layers(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn explicit_pad_settings_and_pin_symbol_ids_survive_parsing() {
+        use super::{guid_field, polygon_connect_field, McpServer};
+        use serde_json::json;
+        let four = polygon_connect_field(&json!({"conductors":4}), "pad").unwrap();
+        assert_eq!(four.conductors, 4);
+        let missing_layer = McpServer::parse_region(&json!({"vertices":[
+            {"x":0,"y":0},{"x":2,"y":0},{"x":0,"y":2}
+        ]}))
+        .unwrap();
+        assert_eq!(
+            missing_layer.layer,
+            crate::altium::pcblib::Layer::Mechanical15
+        );
+        let error = guid_field(&json!({"guid":5}), "guid", "pin.guid").unwrap_err();
+        assert!(error.contains("pin.guid") && error.contains("string"));
+        let mut pin = json!({"name":"A","designator":"1","x":0,"y":0,"symbol_inside":255});
+        assert!(McpServer::parse_schlib_pin(&pin).is_ok());
+        pin["symbol_inside"] = json!(256);
+        let error = McpServer::parse_schlib_pin(&pin).unwrap_err();
+        assert!(error.contains("symbol_inside") && error.contains("0-255"));
+    }
+
     use super::{json_f64, json_i32};
     use crate::mcp::server::McpServer;
     use serde_json::json;

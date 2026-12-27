@@ -678,6 +678,42 @@ mod tests {
     }
 
     #[test]
+    fn legacy_pair_tokens_can_be_added_and_removed_without_a_layer_set() {
+        let pair = pair("Assembly", 11, 12, "AssemblyTop");
+        let original = "|RECORD=Board|USERKEY=preserve";
+        let with_pair =
+            write_stack_into_params(original, &BTreeMap::new(), std::slice::from_ref(&pair), &[]);
+        assert!(with_pair.starts_with(original) && with_pair.contains("MECHPAIR"));
+        assert_eq!(
+            write_stack_into_params(&with_pair, &BTreeMap::new(), &[], &[pair]),
+            original
+        );
+    }
+
+    #[test]
+    fn editing_usage_preserves_kind_and_ignores_invalid_slots() {
+        let block = "|V9_CACHE_LAYERx_LAYERID=16908289|V9_CACHE_LAYER3_LAYERID=16908289|V9_CACHE_LAYER3_MECHKIND=AssemblyTop";
+        for (used, flag) in [(true, "TRUE"), (false, "FALSE")] {
+            let stack = BTreeMap::from([(
+                1,
+                MechLayerSpec {
+                    name: None,
+                    enabled: None,
+                    used_by_prims: Some(used),
+                    kind: KindSpec::Keep,
+                },
+            )]);
+            let out = write_stack_into_params(block, &stack, &[], &[]);
+            assert!(out.contains("V9_CACHE_LAYER3_MECHKIND=AssemblyTop"));
+            assert!(
+                out.contains(&format!("V9_CACHE_LAYER3_USEDBYPRIMS={flag}")),
+                "{out}"
+            );
+            assert!(!out.contains("V9_CACHE_LAYERx_USEDBYPRIMS"));
+        }
+    }
+
+    #[test]
     fn declared_pairs_release_the_template_layers_they_replace() {
         let pairs = vec![
             pair("Assembly", 9, 10, "AssemblyTop"),
