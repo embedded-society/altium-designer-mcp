@@ -109,6 +109,8 @@ pub fn apply_pin_wide_text_for_test(pins: &mut [Pin], raw: &[u8]) -> AltiumResul
 pub struct SchLib {
     /// Library file path (if loaded from file).
     filepath: Option<String>,
+    /// Data omitted on read. Editing the symbols cannot restore those bytes.
+    read_warnings: ReadWarnings,
     /// Symbols in the library, keyed by name (insertion order preserved).
     symbols: IndexMap<String, Symbol>,
     /// The library's own `UniqueID` from its `FileHeader`, kept for the
@@ -139,6 +141,28 @@ pub struct SchLib {
     /// for a renamed component, so a design that still names the old
     /// reference finds the symbol. Empty for a library built in memory.
     aliases: Vec<Alias>,
+}
+
+/// Bound both the number of messages and the length of names from the file.
+/// The detail contains only static text and numeric fields, never record data.
+#[derive(Debug, Default)]
+struct ReadWarnings(Vec<String>);
+
+impl ReadWarnings {
+    fn report(&mut self, location: &str, detail: std::fmt::Arguments<'_>) {
+        const LIMIT: usize = 32;
+        if self.0.len() < LIMIT {
+            let name: String = location
+                .chars()
+                .take(64)
+                .filter(|c| !c.is_control())
+                .collect();
+            self.0.push(format!("{name}: {detail}"));
+        } else if self.0.len() == LIMIT {
+            self.0
+                .push("Further SchLib read warnings omitted".to_string());
+        }
+    }
 }
 
 /// A storage of a `SchLib` that holds no symbol (see `SchLib::aliases`).
@@ -178,6 +202,37 @@ impl SchLib {
         let mut lib = Self::read(std::io::Cursor::new(bytes))?;
         lib.filepath = Some(path.display().to_string());
         Ok(lib)
+    }
+
+    /// Opens a library for editing, rejecting partial reads before any changes.
+    pub(crate) fn open_complete(path: impl AsRef<Path>) -> AltiumResult<Self> {
+        let lib = Self::open(path)?;
+        lib.ensure_complete()?;
+        Ok(lib)
+    }
+
+    /// Returns any known omissions from the read, in discovery order.
+    /// A partial library remains available for inspection.
+    #[must_use]
+    pub fn read_warnings(&self) -> &[String] {
+        &self.read_warnings.0
+    }
+
+    /// Checks whether the reader skipped data that a rewrite would lose.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first read warning if the library is incomplete.
+    pub fn ensure_complete(&self) -> AltiumResult<()> {
+        if let Some(first) = self.read_warnings().first() {
+            return Err(AltiumError::InvalidParameter {
+                name: "SchLib".to_string(),
+                message: format!(
+                    "Cannot rewrite an incomplete SchLib without losing data. {first}"
+                ),
+            });
+        }
+        Ok(())
     }
 
     /// Returns the file path this library was loaded from, if any.
@@ -364,8 +419,9 @@ impl SchLib {
     ///
     /// # Errors
     ///
-    /// Returns an error if the file cannot be written.
+    /// Returns an error if the read was incomplete or the file cannot be written.
     pub fn save(&self, path: impl AsRef<Path>) -> AltiumResult<()> {
+        self.ensure_complete()?;
         crate::altium::save_atomic(path.as_ref(), "schlib.tmp", |image| self.write(image))
     }
 }

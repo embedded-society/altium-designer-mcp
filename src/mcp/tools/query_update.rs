@@ -227,7 +227,7 @@ impl McpServer {
         use crate::altium::schlib::SchLib;
 
         // Read the library
-        let mut library = match SchLib::open(filepath) {
+        let mut library = match SchLib::open_complete(filepath) {
             Ok(lib) => lib,
             Err(e) => return ToolCallResult::error(format!("Failed to read library: {e}")),
         };
@@ -465,7 +465,7 @@ impl McpServer {
                     }
                     Err(e) => errors.push(format!("{path}: {e}")),
                 },
-                Some("schlib") => match Self::search_schlib(path, &regex) {
+                Some("schlib") => match Self::search_schlib(path, &regex, &mut errors) {
                     Ok((names, count)) => {
                         for name in names {
                             matches.push(json!({
@@ -542,10 +542,17 @@ impl McpServer {
     pub(crate) fn search_schlib(
         path: &str,
         regex: &regex::Regex,
+        errors: &mut Vec<String>,
     ) -> Result<(Vec<String>, usize), String> {
         use crate::altium::SchLib;
 
         let library = SchLib::open(path).map_err(|e| format!("Failed to read: {e}"))?;
+        errors.extend(
+            library
+                .read_warnings()
+                .iter()
+                .map(|w| format!("{path}: {w}")),
+        );
         let total = library.len();
         let matching: Vec<String> = library
             .iter()
@@ -639,7 +646,7 @@ impl McpServer {
             "message": format!("Retrieved symbol '{}' from '{}'", component_name, filepath),
         });
 
-        ToolCallResult::text(serde_json::to_string_pretty(&result).unwrap())
+        super::schlib_result(&library, result)
     }
 
     /// Checks if one or more components exist in an Altium library.
@@ -673,6 +680,7 @@ impl McpServer {
             .and_then(|e| e.to_str())
             .map(str::to_lowercase);
 
+        let mut read_warnings = Vec::new();
         let results: Vec<Value> = match ext.as_deref() {
             Some("pcblib") => {
                 let library = match PcbLib::open(filepath) {
@@ -694,6 +702,7 @@ impl McpServer {
                     Ok(lib) => lib,
                     Err(e) => return ToolCallResult::error(format!("Failed to read library: {e}")),
                 };
+                read_warnings.extend_from_slice(library.read_warnings());
                 names
                     .iter()
                     .map(|name| {
@@ -715,7 +724,7 @@ impl McpServer {
             .filter(|r| r["exists"].as_bool().unwrap_or(false))
             .count();
 
-        let result = json!({
+        let mut result = json!({
             "status": "success",
             "filepath": filepath,
             "checked_count": results.len(),
@@ -723,6 +732,10 @@ impl McpServer {
             "all_exist": all_exist,
             "results": results,
         });
+        if !read_warnings.is_empty() {
+            result["status"] = "partial".into();
+            result["read_warnings"] = json!(read_warnings);
+        }
 
         ToolCallResult::text(serde_json::to_string_pretty(&result).unwrap())
     }

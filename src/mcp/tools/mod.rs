@@ -25,11 +25,26 @@ pub(super) use parsing::accepted;
 mod query_update;
 mod read_write;
 mod render;
+#[cfg(test)]
+mod schlib_integrity;
 mod schlib_manage;
 mod step;
 #[cfg(test)]
 pub mod test_support;
 mod validation;
+
+/// Keep readable symbols available, but make an incomplete result explicit
+/// even when the caller requested a single symbol or a page of names.
+fn schlib_result(
+    library: &crate::altium::SchLib,
+    mut result: serde_json::Value,
+) -> crate::mcp::server::ToolCallResult {
+    if !library.read_warnings().is_empty() {
+        result["status"] = "partial".into();
+        result["read_warnings"] = serde_json::json!(library.read_warnings());
+    }
+    crate::mcp::server::ToolCallResult::text(serde_json::to_string_pretty(&result).unwrap())
+}
 
 /// The error for a component a tool was asked for and the library does not
 /// hold: the request as made, then what is there — the first ten names and

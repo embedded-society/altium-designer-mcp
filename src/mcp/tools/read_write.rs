@@ -6,60 +6,108 @@ use crate::mcp::server::{ErrorContext, McpServer, ToolCallResult};
 use crate::mcp::tools::allowed_keys;
 use crate::mcp::tools::parsing::{parse_layer_pairs, parse_mechanical_layers};
 
-/// Computes a pin's connection-tip coordinate from its body-attach end `(x,y)`,
-/// `length`, and `orientation`, mirroring how the pin is drawn: the tip is
-/// `length` units from `(x,y)` in the `orientation` direction.
-const fn pin_tip(pin: &crate::altium::schlib::Pin) -> (i32, i32) {
-    use crate::altium::schlib::PinOrientation::{Down, Left, Right, Up};
-    match pin.orientation {
-        Right => (pin.x + pin.length, pin.y),
-        Left => (pin.x - pin.length, pin.y),
-        Up => (pin.x, pin.y + pin.length),
-        Down => (pin.x, pin.y - pin.length),
+/// Round sums such as centre + radius to the library's precision. Preserve
+/// the integer JSON representation for coordinates on the grid.
+#[allow(clippy::cast_possible_truncation)] // Only integral coordinates are cast.
+fn geometry_coord(value: f64) -> Value {
+    #[allow(clippy::cast_precision_loss)] // The fixed scale of 100,000 is exact.
+    const SCALE: f64 = crate::altium::schlib::coord::FRAC_SCALE as f64;
+
+    let rounded = (value * SCALE).round() / SCALE;
+    if rounded.fract() == 0.0 {
+        json!(rounded as i64)
+    } else {
+        json!(rounded)
     }
 }
 
-/// Builds a geometry summary for a written symbol so the caller can self-check
-/// pin placement (catching flipped or misaligned pins without opening Altium).
-/// For each pin it reports the body-attach end, the computed connection tip, and
-/// the orientation; plus the symbol's bounding box. All values are in schematic
-/// units (10 = 1 grid square).
-#[allow(clippy::cast_possible_truncation)] // rectangle coords rounded onto the integer bbox grid
+/// Reports pin placement and the extent of the symbol's geometry across all
+/// parts and display modes, in schematic units (10 = 1 grid square). Arcs use
+/// the full circle or ellipse and Béziers include all control points. Labels
+/// contribute their anchors. Stroke widths, font metrics and the separate
+/// designator and parameter text are outside this geometric extent.
 fn symbol_geometry(symbol: &crate::altium::schlib::Symbol) -> Value {
-    let mut xs: Vec<i32> = Vec::new();
-    let mut ys: Vec<i32> = Vec::new();
+    use super::render::Bounds;
+
+    let mut bounds = Bounds::default();
     let pins: Vec<Value> = symbol
         .pins
         .iter()
         .map(|p| {
-            let (tx, ty) = pin_tip(p);
-            xs.push(p.x);
-            xs.push(tx);
-            ys.push(p.y);
-            ys.push(ty);
+            let (x, y) = p.precise_body_end();
+            let (tx, ty) = p.precise_tip();
+            bounds.add_rect(x, y, tx, ty);
             json!({
                 "designator": p.designator,
                 "name": p.name,
                 "orientation": p.orientation,
-                "body_end": { "x": p.x, "y": p.y },
-                "tip": { "x": tx, "y": ty },
+                "body_end": { "x": geometry_coord(x), "y": geometry_coord(y) },
+                "tip": { "x": geometry_coord(tx), "y": geometry_coord(ty) },
             })
         })
         .collect();
     for r in &symbol.rectangles {
-        xs.push(r.x1.round() as i32);
-        xs.push(r.x2.round() as i32);
-        ys.push(r.y1.round() as i32);
-        ys.push(r.y2.round() as i32);
+        bounds.add_rect(r.x1, r.y1, r.x2, r.y2);
     }
-    let bounding_box = if xs.is_empty() {
+    for r in &symbol.round_rects {
+        bounds.add_rect(r.x1, r.y1, r.x2, r.y2);
+    }
+    for line in &symbol.lines {
+        bounds.add_rect(line.x1, line.y1, line.x2, line.y2);
+    }
+    for line in &symbol.polylines {
+        bounds.add_points(&line.points);
+    }
+    for polygon in &symbol.polygons {
+        bounds.add_points(&polygon.points);
+    }
+    for arc in &symbol.arcs {
+        bounds.add_circle(arc.x, arc.y, arc.radius);
+    }
+    for pie in &symbol.pies {
+        bounds.add_circle(pie.x, pie.y, pie.radius);
+    }
+    for e in &symbol.ellipses {
+        bounds.add_rect(
+            e.x - e.radius_x,
+            e.y - e.radius_y,
+            e.x + e.radius_x,
+            e.y + e.radius_y,
+        );
+    }
+    for a in &symbol.elliptical_arcs {
+        bounds.add_rect(
+            a.x - a.radius,
+            a.y - a.secondary_radius,
+            a.x + a.radius,
+            a.y + a.secondary_radius,
+        );
+    }
+    for b in &symbol.beziers {
+        bounds.add_rect(b.x1, b.y1, b.x2, b.y2);
+        bounds.add_rect(b.x3, b.y3, b.x4, b.y4);
+        bounds.add_points(&b.extra_points);
+    }
+    for image in &symbol.images {
+        bounds.add_rect(image.x1, image.y1, image.x2, image.y2);
+    }
+    for frame in &symbol.text_frames {
+        bounds.add_rect(frame.x1, frame.y1, frame.x2, frame.y2);
+    }
+    for label in &symbol.labels {
+        bounds.add(label.x, label.y);
+    }
+    for glyph in &symbol.ieee_symbols {
+        bounds.add_circle(glyph.x, glyph.y, glyph.scale_factor);
+    }
+    let bounding_box = if bounds.is_empty() {
         Value::Null
     } else {
         json!({
-            "min_x": xs.iter().min(),
-            "max_x": xs.iter().max(),
-            "min_y": ys.iter().min(),
-            "max_y": ys.iter().max(),
+            "min_x": geometry_coord(bounds.min_x),
+            "max_x": geometry_coord(bounds.max_x),
+            "min_y": geometry_coord(bounds.min_y),
+            "max_y": geometry_coord(bounds.max_y),
         })
     };
     json!({ "name": symbol.name, "pins": pins, "bounding_box": bounding_box })
@@ -799,7 +847,7 @@ impl McpServer {
                     "symbols": symbols,
                 });
 
-                ToolCallResult::text(serde_json::to_string_pretty(&result).unwrap())
+                super::schlib_result(&library, result)
             }
             Err(e) => {
                 let result = json!({
@@ -871,7 +919,7 @@ impl McpServer {
 
         // If append mode and file exists, read existing library; otherwise create new
         let mut library = if append && std::path::Path::new(filepath).exists() {
-            match SchLib::open(filepath) {
+            match SchLib::open_complete(filepath) {
                 Ok(lib) => lib,
                 Err(e) => {
                     return ToolCallResult::error_with_context(
@@ -1176,7 +1224,7 @@ impl McpServer {
                         "include_metadata": include_metadata,
                         "components": components,
                     });
-                    ToolCallResult::text(serde_json::to_string_pretty(&result).unwrap())
+                    super::schlib_result(&library, result)
                 }
                 Err(e) => {
                     let result = json!({
@@ -1498,7 +1546,7 @@ impl McpServer {
                     }
                 });
 
-                ToolCallResult::text(serde_json::to_string_pretty(&result).unwrap())
+                super::schlib_result(&library, result)
             }
             Err(e) => {
                 let result = json!({
@@ -1551,7 +1599,7 @@ impl McpServer {
 
 #[cfg(test)]
 mod tests {
-    use super::{body_3d_summary, pin_tip, symbol_geometry};
+    use super::{body_3d_summary, symbol_geometry};
     use crate::altium::schlib::{Pin, PinOrientation, Rectangle, Symbol};
     use crate::mcp::tools::parsing::ieee_designator_prefix;
 
@@ -1649,23 +1697,28 @@ mod tests {
     }
 
     #[test]
-    fn pin_tip_points_outward_per_orientation() {
-        assert_eq!(
-            pin_tip(&Pin::new("N", "1", -40, 20, 30, PinOrientation::Left)),
-            (-70, 20)
-        );
-        assert_eq!(
-            pin_tip(&Pin::new("N", "1", 40, 20, 30, PinOrientation::Right)),
-            (70, 20)
-        );
-        assert_eq!(
-            pin_tip(&Pin::new("N", "1", 0, 0, 30, PinOrientation::Up)),
-            (0, 30)
-        );
-        assert_eq!(
-            pin_tip(&Pin::new("N", "1", 0, 0, 30, PinOrientation::Down)),
-            (0, -30)
-        );
+    fn symbol_geometry_accounts_for_fractional_length_in_every_direction() {
+        use crate::altium::schlib::PinFrac;
+        use serde_json::json;
+
+        for (orientation, tip) in [
+            (PinOrientation::Left, json!({"x": -16, "y": 3.5})),
+            (PinOrientation::Right, json!({"x": 5.5, "y": 3.5})),
+            (PinOrientation::Up, json!({"x": -5.25, "y": 14.25})),
+            (PinOrientation::Down, json!({"x": -5.25, "y": -7.25})),
+        ] {
+            let mut s = Symbol::new("P");
+            let mut pin = Pin::new("N", "1", -5, 3, 10, orientation);
+            pin.frac = Some(PinFrac {
+                x: -25_000,
+                y: 50_000,
+                length: 75_000,
+            });
+            s.add_pin(pin);
+            let g = symbol_geometry(&s);
+            assert_eq!(g["pins"][0]["body_end"], json!({"x": -5.25, "y": 3.5}));
+            assert_eq!(g["pins"][0]["tip"], tip, "{orientation:?}");
+        }
     }
 
     #[test]
@@ -1681,6 +1734,83 @@ mod tests {
         assert_eq!(g["pins"][1]["tip"]["x"], 80);
         assert_eq!(g["bounding_box"]["min_x"], -80);
         assert_eq!(g["bounding_box"]["max_x"], 80);
+    }
+
+    #[test]
+    fn symbol_geometry_preserves_fractional_rectangles_and_chained_beziers() {
+        use crate::altium::schlib::Bezier;
+        use serde_json::json;
+
+        let mut s = Symbol::new("CURVE");
+        assert!(symbol_geometry(&s)["bounding_box"].is_null());
+        s.add_rectangle(Rectangle::new(0, 0, -5.45, -1.14));
+        let mut curve = Bezier::new(0, 0, 1, 2, 3, 2, 4, 0);
+        curve.extra_points = vec![(5.0, 8.5), (11.25, 4.0), (9.0, 0.0)];
+        s.beziers.push(curve);
+        assert_eq!(
+            symbol_geometry(&s)["bounding_box"],
+            json!({"min_x": -5.45, "min_y": -1.14, "max_x": 11.25, "max_y": 8.5})
+        );
+    }
+
+    #[test]
+    fn write_schlib_symbol_geometry_covers_off_grid_pins_and_graphics() {
+        use crate::altium::SchLib;
+        use crate::mcp::tools::test_support::{
+            create_test_server, get_result_text, parse_result_json, test_temp_dir,
+        };
+        use serde_json::json;
+
+        let lib = SchLib::open("scripts/samples/symbols.SchLib").unwrap();
+        let symbols = [
+            "FRACPINS",
+            "FRACSHAPES2",
+            "IEEESYM",
+            "ELLARC",
+            "ELLIPSES",
+            "EMBIMGSYM",
+            "TEXTFRAMESYM",
+            "IMAGESYM",
+            "PIESYM",
+            "BEZIERSYM",
+            "JUSTIFY",
+            "LABELS",
+            "LINES",
+            "LOCKFLAGS2",
+            "POLYLINES",
+            "ROUNDRECTS",
+            "POLYGONS",
+            "ARCS",
+            "SHAPESTYLE2",
+        ]
+        .map(|name| lib.get(name).unwrap());
+        let dir = test_temp_dir();
+        let server = create_test_server(dir.path());
+        let written = server.call_write_schlib(&json!({
+            "filepath": dir.path().join("Geometry.SchLib"),
+            "symbols": symbols,
+        }));
+        assert!(!written.is_error, "{}", get_result_text(&written));
+        let response = parse_result_json(&written);
+        let geometry = response["geometry"].as_array().unwrap();
+        assert_eq!(geometry.len(), symbols.len());
+        let get = |name: &str| geometry.iter().find(|g| g["name"] == name).unwrap();
+        for s in symbols {
+            assert!(get(&s.name)["bounding_box"].is_object(), "{}", s.name);
+        }
+        let pins = get("FRACPINS")["pins"].as_array().unwrap();
+        let pin = |d: &str| pins.iter().find(|p| p["designator"] == d).unwrap();
+        assert_eq!(pin("1")["body_end"], json!({"x": 0.55, "y": 0.33}));
+        assert_eq!(pin("1")["tip"], json!({"x": -19.45, "y": 0.33}));
+        assert_eq!(pin("2")["tip"], json!({"x": -19.95, "y": 9.73}));
+        assert_eq!(
+            get("FRACPINS")["bounding_box"],
+            json!({"min_x": -20, "min_y": -10, "max_x": 0.55, "max_y": 9.73})
+        );
+        assert_eq!(
+            get("ELLARC")["bounding_box"],
+            json!({"min_x": -11, "min_y": -3, "max_x": 11.1, "max_y": 3.1})
+        );
     }
 
     #[test]

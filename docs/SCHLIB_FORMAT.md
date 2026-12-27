@@ -8,6 +8,20 @@ authored by real Altium 24) and the current reader/writer in `src/altium/schlib/
 > **Note:** Cross-referenced against AltiumSharp, pyAltiumLib and Altium-authored sample libraries.
 > See [References](#references) for links.
 
+## Incomplete reads
+
+`SchLib::read_warnings()` lists known omissions such as missing component
+streams, truncated pins and unrecognised records. An unfamiliar record that
+the reader retains verbatim under its owner does not count as an omission.
+The reader reports up to 32 problems and indicates if it found more.
+
+`read_schlib` returns the symbols it could read with `status: "partial"` and
+`read_warnings`. Treat these results as inspection data. `validate_library`
+reports each omission as an `incomplete_read` error. Edits that depend on the
+existing library stop before backup or save. This includes appending,
+copying and merging. JSON export also requires a complete read. An explicit
+whole-file replacement with `append: false` creates a fresh library.
+
 ## File Structure
 
 SchLib files are OLE Compound Documents (CFB format, OLE v3) containing:
@@ -761,7 +775,7 @@ A filled circular sector.
 |----------|------|-------------|
 | `Location.X` / `Location.Y` | coord | Centre |
 | `Radius` (+ `Radius_Frac`) | coord | Primary radius |
-| `SecondaryRadius` (+ `_Frac`) | coord | Secondary radius; defaults to `Radius` when absent |
+| `SecondaryRadius` (+ `_Frac`) | coord | A lone `SecondaryRadius_Frac` gives a radius below one unit. The reader uses `Radius` only if both fields are absent. |
 | `LineWidth` | int | Line width (before the angles) |
 | `StartAngle` / `EndAngle` | float | Degrees, 3-decimal form; `StartAngle` omitted at 0, `EndAngle` always written (defaults 0.0 / 360.0 = full ellipse on read) |
 | `Color` / `AreaColor` | int | Line / fill colour (BGR; omit at 0) |
@@ -941,7 +955,7 @@ Read-side defaults when properties are absent:
 | `LineWidth` | 1 | Except TextFrame (0) |
 | `Color` / `AreaColor` | 0 (black) | Absent colour keys read as 0 on every record (Altium omits zero colours) |
 | `SecondaryRadius` | 0 | Ellipse (a zero Y radius is flat) |
-| `SecondaryRadius` | = `Radius` | EllipticalArc |
+| `SecondaryRadius` | = `Radius` | EllipticalArc reader fallback when both fields are absent |
 | `PartCount` | stored − 1 | No floor at 1 |
 | Booleans | false | Only `=T` is ever written |
 

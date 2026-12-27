@@ -42,15 +42,15 @@ pub(super) fn parse_binary_pin(data: &[u8]) -> Option<Pin> {
     offset = next;
 
     // formal_type (1 byte): preserved on round-trip (Altium emits 1).
-    let formal_type = data.get(offset).copied().unwrap_or(1);
+    let formal_type = *data.get(offset)?;
     offset += 1;
 
     // electrical_type (1 byte)
-    let electrical_type = data.get(offset).copied().unwrap_or(4);
+    let electrical_type = *data.get(offset)?;
     offset += 1;
 
     // flags (1 byte)
-    let flags = data.get(offset).copied().unwrap_or(0);
+    let flags = *data.get(offset)?;
     offset += 1;
 
     let rotated = (flags & 0x01) != 0;
@@ -62,17 +62,17 @@ pub(super) fn parse_binary_pin(data: &[u8]) -> Option<Pin> {
     let is_not_accessible = (flags & 0x20) != 0;
 
     // length (2 bytes)
-    let length = i32::from(read_i16(data, offset).unwrap_or(10));
+    let length = i32::from(read_i16(data, offset)?);
     offset += 2;
 
     // location X, Y (2 bytes each, signed)
-    let x = i32::from(read_i16(data, offset).unwrap_or(0));
+    let x = i32::from(read_i16(data, offset)?);
     offset += 2;
-    let y = i32::from(read_i16(data, offset).unwrap_or(0));
+    let y = i32::from(read_i16(data, offset)?);
     offset += 2;
 
     // colour (4 bytes)
-    let colour = read_u32(data, offset).unwrap_or(0);
+    let colour = read_u32(data, offset)?;
     offset += 4;
 
     // name: [length:1][string]
@@ -83,16 +83,25 @@ pub(super) fn parse_binary_pin(data: &[u8]) -> Option<Pin> {
     let (designator, next) = crate::altium::framing::read_pascal_string(data, offset);
     offset = next;
 
-    // Swap-id tail (Pascal short strings), in order: swap_id_group,
-    // part_and_sequence, default_value. `read_pascal_string` returns ("", offset)
-    // safely past the end of a truncated record, so a legacy/short pin reads ""
-    // for any absent tail field; we reproduce exactly what was read (do NOT
-    // coerce an empty part_and_sequence back to "|&|" here).
-    let (swap_id_group, next) = crate::altium::framing::read_pascal_string(data, offset);
-    offset = next;
-    let (part_and_sequence, next) = crate::altium::framing::read_pascal_string(data, offset);
-    offset = next;
-    let (default_value, _) = crate::altium::framing::read_pascal_string(data, offset);
+    // The Pascal reader advances by the declared size even for a short
+    // string. Every field through the designator must fit in this record.
+    if offset > data.len() {
+        return None;
+    }
+
+    // Legacy pins may omit whole tail fields. A length byte still promises
+    // that many bytes of text. Keep an empty part_and_sequence verbatim.
+    let mut tail_field = || {
+        if offset == data.len() {
+            return Some(String::new());
+        }
+        let (value, next) = crate::altium::framing::read_pascal_string(data, offset);
+        offset = next;
+        (next <= data.len()).then_some(value)
+    };
+    let swap_id_group = tail_field()?;
+    let part_and_sequence = tail_field()?;
+    let default_value = tail_field()?;
 
     Some(Pin {
         name,
@@ -872,13 +881,14 @@ pub(super) fn parse_elliptical_arc(props: &HashMap<String, String>) -> Option<El
     // Primary radius with optional fractional part (`Radius` + `Radius_Frac`).
     let radius = crate::altium::schlib::coord::read(props, "radius");
 
-    // Secondary radius with optional fractional part; defaults to the primary
-    // radius when absent (a circular arc).
-    let secondary_radius = if props.contains_key("secondaryradius") {
-        crate::altium::schlib::coord::read(props, "secondaryradius")
-    } else {
-        radius
-    };
+    // Altium coordinates omit a zero integer part. Keep the circular
+    // fallback only when neither half of the secondary radius is present.
+    let secondary_radius =
+        if props.contains_key("secondaryradius") || props.contains_key("secondaryradius_frac") {
+            crate::altium::schlib::coord::read(props, "secondaryradius")
+        } else {
+            radius
+        };
 
     let start_angle = props
         .get("startangle")
@@ -1011,6 +1021,26 @@ pub(super) fn parse_ieee_symbol(props: &HashMap<String, String>) -> Option<IeeeS
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_pin_requires_the_designator_but_accepts_absent_tail_fields() {
+        use crate::altium::schlib::writer::write_binary_pin;
+
+        let mut pin = Pin::new("CLK", "AB12", 0, 0, 10, PinOrientation::Right);
+        pin.description = "Clock input".into();
+        pin.swap_id_group = "ABC".into();
+        let mut data = Vec::new();
+        write_binary_pin(&mut data, &pin).unwrap();
+        let body = &data[4..];
+        let core = body.windows(4).position(|w| w == b"AB12").unwrap() + 4;
+        for end in 0..core {
+            assert!(parse_binary_pin(&body[..end]).is_none(), "cut at {end}");
+        }
+        let legacy = parse_binary_pin(&body[..core]).unwrap();
+        assert_eq!(legacy.designator, "AB12");
+        assert!(legacy.swap_id_group.is_empty());
+        assert!(parse_binary_pin(&body[..core + 2]).is_none());
+    }
 
     #[test]
     fn pin_tail_round_trips_non_default_values() {

@@ -106,7 +106,7 @@ impl McpServer {
         use crate::altium::schlib::SchLib;
 
         // Read the library
-        let mut library = match SchLib::open(filepath) {
+        let mut library = match SchLib::open_complete(filepath) {
             Ok(lib) => lib,
             Err(e) => return ToolCallResult::error(format!("Failed to read library: {e}")),
         };

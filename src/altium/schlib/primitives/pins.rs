@@ -13,13 +13,13 @@ pub struct Pin {
     /// Pin designator (e.g., "1", "2", "A1").
     pub designator: String,
 
-    /// X position in schematic units (10 units = 1 grid).
+    /// Whole part of the body end's X coordinate in schematic units (10 units = 1 grid).
     pub x: i32,
 
-    /// Y position in schematic units.
+    /// Whole part of the body end's Y coordinate in schematic units.
     pub y: i32,
 
-    /// Pin length in schematic units.
+    /// Whole part of the pin length in schematic units.
     pub length: i32,
 
     /// Pin orientation.
@@ -197,6 +197,40 @@ fn default_part_and_sequence() -> String {
 }
 
 impl Pin {
+    /// The point where the pin meets the symbol body, including `PinFrac`,
+    /// in schematic units.
+    #[must_use]
+    pub fn precise_body_end(&self) -> (f64, f64) {
+        self.endpoint(0, 0)
+    }
+
+    /// The electrical connection point in schematic units, including the
+    /// fractional position and length stored in `PinFrac`.
+    #[must_use]
+    pub fn precise_tip(&self) -> (f64, f64) {
+        match self.orientation {
+            PinOrientation::Right => self.endpoint(1, 0),
+            PinOrientation::Left => self.endpoint(-1, 0),
+            PinOrientation::Up => self.endpoint(0, 1),
+            PinOrientation::Down => self.endpoint(0, -1),
+        }
+    }
+
+    /// Add the signed length in Altium's fixed-point units before converting
+    /// to floating point, so a tip exactly on the grid stays on the grid.
+    #[allow(clippy::cast_precision_loss)] // Two scaled i32s plus their remainders fit within 53 bits.
+    fn endpoint(&self, dx: i64, dy: i64) -> (f64, f64) {
+        use crate::altium::schlib::coord::FRAC_SCALE;
+
+        let frac = self.frac.unwrap_or_default();
+        let axis = |position: i32, remainder: i32, direction: i64| {
+            let whole = i64::from(position) + direction * i64::from(self.length);
+            let part = i64::from(remainder) + direction * i64::from(frac.length);
+            (whole * FRAC_SCALE + part) as f64 / FRAC_SCALE as f64
+        };
+        (axis(self.x, frac.x, dx), axis(self.y, frac.y, dy))
+    }
+
     /// Creates a new pin with the given name and designator.
     #[must_use]
     pub fn new(
@@ -395,18 +429,18 @@ impl PinSymbol {
     }
 }
 
-/// Pin orientation (direction the pin points).
+/// Direction from the symbol body to the pin's electrical connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PinOrientation {
-    /// Pin points right (connection on left side).
+    /// The tip lies to the right of the body end.
     #[default]
     Right,
-    /// Pin points left (connection on right side).
+    /// The tip lies to the left of the body end.
     Left,
-    /// Pin points up (connection on bottom).
+    /// The tip lies above the body end.
     Up,
-    /// Pin points down (connection on top).
+    /// The tip lies below the body end.
     Down,
 }
 
