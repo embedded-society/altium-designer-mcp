@@ -10,7 +10,7 @@ oracle in [`tests/integration/`](../tests/integration/).)
 | Path | What it is | Needs Altium? |
 |------|------------|---------------|
 | [`Verify-Libraries.ps1`](Verify-Libraries.ps1) | Launch Altium to confirm a `.PcbLib`/`.SchLib` opens cleanly; `-Expect` asserts the components and per-component primitive counts Altium resolves | **Yes** |
-| [`Generate-Samples.ps1`](Generate-Samples.ps1) | Launch Altium to author the sample libraries | **Yes** |
+| [`Generate-Samples.ps1`](Generate-Samples.ps1) | Launch Altium to author the original libraries or the [extended pair](samples/README.md#extended-goldens) with `-Extended` | **Yes** |
 | [`Watch-AltiumDialog.ps1`](Watch-AltiumDialog.ps1) | Run alongside `Generate-Samples.ps1`: catches the modal dialog a compile error or crash opens headlessly, prints the offending identifier and kills Altium | **Yes** |
 | [`Verify-RoundTrip.ps1`](Verify-RoundTrip.ps1) | Write libraries through the MCP server, then check Altium resolves every component name | **Yes** |
 | [`Verify-MaskCacheState.ps1`](Verify-MaskCacheState.ps1) | Write pads carrying each mask-expansion cache state, then show what Altium makes of them | **Yes** |
@@ -153,8 +153,8 @@ read: asking Altium for the names in its own authored `samples/footprints.PcbLib
 the identical string.
 
 So a name comparison must accept that form. Decoding it back requires the **system ANSI
-code page** (`[System.Text.Encoding]::Default`), not 1252 — the widening happens through
-whatever ANSI page the machine runs, which on a non-Western install is not 1252.
+code page** (`[System.Text.Encoding]::GetEncoding(0)` on Windows). PowerShell 7
+uses UTF-8 for `Encoding.Default`, even on a Windows-1250 installation.
 
 `ISch_Component.LibReference` returns the name Altium holds: the true string for a symbol
 authored in the UI or written by this server, and the widened form for one a script authored
@@ -163,19 +163,18 @@ authored in the UI or written by this server, and the widened form for one a scr
 
 ### The library iterators impose Altium's own order and parameter set
 
-Verified against the two goldens (AD24, 2026-09-01), which is why
-`Verify-Libraries.ps1 -Expect` matches components by **name**, never by index:
+On AD24, `Verify-Libraries.ps1 -Expect` matched all 58 footprints and 105
+symbols across the two generated pairs by **name**. Matching by index
+would fail for the following reasons.
 
 - `IPCB_Library.LibraryIterator_Create` returns components in **shortlex order**
   (name length, then alphabetical), not file order; the SchLib iterator's order
   differs from file order too.
-- A component's iterator (`GroupIterator_Create` with an object-set filter on
-  PCB, `ISch_Component.SchIterator_Create` on Sch) counts primitives exactly as
-  the file stores them — all 25 footprints' and 88 symbols' counts matched our
-  reader — with one exception: a **hidden `Comment` parameter is not yielded**
-  (the `PARAMS` golden carries 3 parameter records, Altium iterates 2), while a
-  hidden *user* parameter is (the `JUSTIFY` golden's hidden `Tol` comes back),
-  and so is a visible `Comment` (every i18n symbol's).
+- The schematic iterator skips a hidden `Comment` parameter. The `PARAMS`
+  golden carries three parameter records and Altium iterates two. A hidden
+  user parameter such as `Tol` in `JUSTIFY` and a visible `Comment` both count.
+- A long polygon or polyline counts as one primitive. AD24 skips the
+  compatibility records marked `IgnoreOnLoad=T`.
 
 ### Regenerating the samples changes values that tests assert
 

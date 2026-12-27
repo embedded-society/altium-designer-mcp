@@ -16,7 +16,13 @@
 #>
 function ConvertFrom-WireName([string]$Name) {
     try {
-        $bytes = [System.Text.Encoding]::Default.GetBytes($Name.Replace('|', [string][char]0xA6))
+        # PowerShell 7 defaults to UTF-8 even on Windows. Code page zero
+        # selects the Windows ANSI page Altium used. A real Unicode name
+        # that cannot be encoded on that page must survive unchanged.
+        $ansi = [System.Text.Encoding]::GetEncoding(0,
+            [System.Text.EncoderFallback]::ExceptionFallback,
+            [System.Text.DecoderFallback]::ExceptionFallback)
+        $bytes = $ansi.GetBytes($Name.Replace('|', [string][char]0xA6))
         $utf8  = New-Object System.Text.UTF8Encoding $false, $true
         return $utf8.GetString($bytes)
     } catch { return $Name }

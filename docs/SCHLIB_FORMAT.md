@@ -35,7 +35,7 @@ SchLib files are OLE Compound Documents (CFB format, OLE v3) containing:
     ├── Data                # Symbol records stream
     ├── PinFrac             # OPTIONAL: fractional pin coordinates (compressed storage)
     ├── PinSymbolLineWidth  # OPTIONAL: per-pin symbol line widths (compressed storage)
-    ├── PinWideText         # OPTIONAL: wide form of non-ASCII pin names
+    ├── PinWideText         # OPTIONAL: wide pin names, designators and descriptions
     └── PinFunctionData     # OPTIONAL: per-pin functions (Altium's Functions property)
 ```
 
@@ -117,21 +117,17 @@ order once a name changes.
 
 ## PinWideText Stream
 
-A pin **name** is stored in the binary pin record in the writing machine's code page, `?` for a
-character it cannot hold (`manual/i18n5.SchLib`), with this stream carrying the whole name beside
-it; the pin's other strings are Windows-1252.
+Each pin with non-ASCII text has one compressed entry keyed by its zero-based position.
+The payload is a little-endian 32-bit byte count followed by a UTF-16LE parameter
+block. `NAME` holds the pin name, `DESIG` its designator and `DESC` its description.
+AD24 wrote both `DESIG` alone and `NAME` followed by `DESIG` in the
+`WIDEDESIG` symbol in `scripts/samples/extended/symbols.SchLib`.
 
-Per-component, alongside `PinFrac` / `PinSymbolLineWidth`, in the shared compressed-storage
-framing (see the `/Storage` section): one zlib entry per pin whose name leaves ASCII, keyed by pin
-ordinal, payload a Unicode parameter block `[u32 LE byte_len][UTF-16LE "|NAME=<text>"]`.
-
-This is the pin name's authoritative form, and the reader takes the name from it wherever a pin
-has an entry: the binary record holds only the narrowing, read here through Windows-1252 (a
-Windows-1250 `Čas` would read as `Èas`). AD24 finds the stream in the storage named after the
-symbol (§ SectionKeys Stream). A scripted library holds the name's UTF-8 bytes in the binary record
-and those bytes widened through the authoring code page here (the golden's 52 entries, Windows-1250):
-the reader folds the entry back to the real name and keeps the page (`Pin::name_code_page`), so a
-rewrite stores the name the same way.
+The UI can narrow a character to `?` in the binary record. The wide entry keeps
+the whole string, as in `manual/i18n5.SchLib`. A script can instead put UTF-8
+bytes in the binary record and widen them through the authoring machine's ANSI
+code page. The reader recovers the original text and retains the page in
+`Pin::name_code_page` for both the name and designator.
 
 ## FileHeader Stream
 
@@ -281,13 +277,14 @@ description length, the layout is:
 | 20+N | 2 | Location.Y | Signed i16, LE (integer part) |
 | 22+N | 4 | Colour | BGR, u32 LE |
 | 26+N | 1+M | Name | Pascal short string, in the code page — a scripted name's UTF-8 bytes (§ PinWideText Stream) |
-| after | 1+K | Designator | Pascal short string |
+| after | 1+K | Designator | Pascal short string with the same encoding as the name |
 | after | 1+P | SwapIdGroup | Pascal short string (empty by default) |
 | after | 1+Q | PartAndSequence | Pascal short string; default `\|&\|` (= `{SwapIdPart}\|&\|{SwapIdSequence}` with both empty) |
 | after | 1+R | DefaultValue | Pascal short string (e.g. `3.3V`); LAST field |
 
-A truncated legacy record is read tolerantly: any absent trailing Pascal string reads as `""` and
-is reproduced exactly on write (an empty `PartAndSequence` is NOT coerced back to `|&|`).
+The record must contain every field through the designator. Legacy records can
+omit whole trailing strings. A length byte promising more text than remains
+makes the read incomplete. An empty `PartAndSequence` stays empty on write.
 
 ### Pin Flags
 
@@ -345,7 +342,7 @@ appears in JSON as the bare number.
 
 | Field | Limit |
 |-------|-------|
-| Name / Designator / Description / SwapIdGroup / PartAndSequence / DefaultValue | 255 **encoded** (Windows-1252) bytes max |
+| Name / Designator / Description / SwapIdGroup / PartAndSequence / DefaultValue | 255 **encoded** bytes max per string |
 | Location.X, Location.Y | i16 range (±32767) |
 | Length | i16 range (±32767) |
 
@@ -442,16 +439,17 @@ back byte for byte.
 ### `/Storage` (embedded images)
 
 The root `/Storage` stream carries the raw bytes of every embedded image (`RECORD=30` with
-`EmbedImage=T`), one compressed entry per image:
+`EmbedImage=T`). Several images can share a compressed entry.
 
 - **Header:** `|HEADER=Icon storage|Weight=<count>`. An **empty** library carries the bare
   `|HEADER=Icon storage` block with NO `Weight` key.
 - **Entry names:** real AD24 names each entry with the image's **full file path** (the record's
   `FileName` value); AltiumSharp's own writer uses the zero-based index instead. This crate
   follows real AD24 on write.
-- **Matching:** entry names are ignored on read — payloads are matched to `EmbedImage=T` images
-  **in order across all symbols** (global stream order), exactly like AltiumSharp's
-  `ParseStorageImageData`.
+- AD24 uses the full file name as the lookup key. In the extended golden,
+  `APIC` and `ZPIC` use three images backed by just two bitmaps. The writer
+  shares identical references. Positional streams with numeric keys or
+  duplicate names retain the earlier ordering convention.
 - **Payload:** the raw image file bytes (BMP/PNG/JPG), zlib-compressed (RFC 1950). An entry
   another writer compressed, which stock zlib would not reproduce, is kept as read
   (`Image::image_compressed`, base64 in JSON) while it still inflates to the image.
@@ -689,6 +687,16 @@ id as stored, so a value this table does not name round-trips unchanged.
 points. Each segment starts at the previous endpoint. A trailing group of
 one or two points stays in the library and contributes no extra segment.
 
+### Long polylines and polygons
+
+AD24 uses `IndexInSheet=-1` from 50 vertices onwards. Above 50 it writes
+`LocationCount=50` and `EXTRALOCATIONCOUNT` for the remaining vertices.
+Numbering continues with `EX51` and `EY51`, including signed `_Frac` values.
+The following compatibility records carry `IgnoreOnLoad=T` and the same
+`UniqueID`. Each repeats the preceding endpoint and adds up to 49 points.
+They count towards the header weight. Only the main record advances the
+content index. A mismatched copy makes the read incomplete.
+
 ### Polyline (RECORD=6)
 
 | Property | Type | Description |
@@ -779,7 +787,7 @@ A filled circular sector.
 |----------|------|-------------|
 | `Location.X` / `Location.Y` | coord | Centre |
 | `Radius` (+ `Radius_Frac`) | coord | Primary radius |
-| `SecondaryRadius` (+ `_Frac`) | coord | A lone `SecondaryRadius_Frac` gives a radius below one unit. The reader uses `Radius` only if both fields are absent. |
+| `SecondaryRadius` (+ `_Frac`) | coord | Missing halves are zero. AD24 reloads a missing pair as zero and stores both radii explicitly for a circular arc. |
 | `LineWidth` | int | Line width (before the angles) |
 | `StartAngle` / `EndAngle` | float | Degrees, 3-decimal form; `StartAngle` omitted at 0, `EndAngle` always written (defaults 0.0 / 360.0 = full ellipse on read) |
 | `Color` / `AreaColor` | int | Line / fill colour (BGR; omit at 0) |
@@ -862,7 +870,7 @@ The picture metadata; embedded bytes live in [`/Storage`](#storage-embedded-imag
 | `AreaColor` | int | Fill colour (BGR; omit at 0) |
 | `IsSolid` / `Transparent` / `ShowBorder` | bool | Emit only when `T` |
 | `KeepAspect` | bool | Preserve aspect ratio; emit only when `T` |
-| `EmbedImage` | bool | `T` = bytes embedded in `/Storage` (matched in global stream order) |
+| `EmbedImage` | bool | `T` = bytes embedded in `/Storage` (AD24 matches by file name) |
 | `FileName` | string | Image file path (also used as the `/Storage` entry name); omit when empty |
 
 ### Designator (RECORD=34)
@@ -959,7 +967,7 @@ Read-side defaults when properties are absent:
 | `LineWidth` | 1 | Except TextFrame (0) |
 | `Color` / `AreaColor` | 0 (black) | Absent colour keys read as 0 on every record (Altium omits zero colours) |
 | `SecondaryRadius` | 0 | Ellipse (a zero Y radius is flat) |
-| `SecondaryRadius` | = `Radius` | EllipticalArc reader fallback when both fields are absent |
+| `SecondaryRadius` | 0 | EllipticalArc, verified by reloading `ARCZERO` in AD24 |
 | `PartCount` | stored − 1 | No floor at 1 |
 | Booleans | false | Only `=T` is ever written |
 
@@ -1018,7 +1026,7 @@ Some symbols have multiple parts (e.g. quad op-amp):
 - **Font storage**: fonts defined in FileHeader (`FontName{N}`, `Size{N}`)
 - **Unique IDs**: text records carry an 8-char alphanumeric `UniqueID` as their last key —
     except a pie and an IEEE symbol, which Altium writes without one (and are given none)
-- **Embedded images**: `RECORD=30` metadata + zlib payloads in `/Storage`, order-matched
+- Embedded images use `RECORD=30` metadata and zlib payloads in `/Storage`.
 
 ## References
 

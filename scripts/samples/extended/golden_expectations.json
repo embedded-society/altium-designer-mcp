@@ -1,0 +1,63 @@
+[
+    {
+        "file": "footprints.PcbLib",
+        "components": ["MECH_1", "MECH_2", "MECH_3", "MECH_4", "MECH_5", "MECH_6", "MECH_7", "MECH_8", "MECH_9", "MECH_10", "MECH_11", "MECH_12", "MECH_13", "MECH_14", "MECH_15", "MECH_16", "MECH_17", "MECH_18", "MECH_19", "MECH_20", "MECH_21", "MECH_22", "MECH_23", "MECH_24", "MECH_25", "MECH_26", "MECH_27", "MECH_28", "MECH_29", "MECH_30", "MECH_31", "MECH_32"],
+        "primitive_counts": [
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1},
+            {"pads": 1, "vias": 0, "tracks": 1, "arcs": 1, "text": 1, "fills": 1, "regions": 1, "component_bodies": 1}
+        ]
+    },
+    {
+        "file": "symbols.SchLib",
+        "components": ["PARTMODES", "LABEL_270", "LABEL_180", "LABEL_90", "LABEL_0", "BEZIER10", "APIC", "ZPIC", "PATH_100", "PATH_99", "PATH_98", "PATH_51", "PATH_50", "PATH_49", "POLY63", "ARCZERO", "WIDEDESIG"],
+        "primitive_counts": [
+            {"pins": 6, "rectangles": 0, "round_rects": 0, "lines": 0, "polylines": 0, "polygons": 0, "arcs": 0, "elliptical_arcs": 0, "pies": 0, "ellipses": 0, "beziers": 0, "images": 0, "text_frames": 0, "labels": 0, "parameters": 1, "ieee_symbols": 0},
+            {"pins": 0, "rectangles": 0, "round_rects": 0, "lines": 0, "polylines": 0, "polygons": 0, "arcs": 0, "elliptical_arcs": 0, "pies": 0, "ellipses": 0, "beziers": 0, "images": 0, "text_frames": 0, "labels": 9, "parameters": 1, "ieee_symbols": 0},
+            {"pins": 0, "rectangles": 0, "round_rects": 0, "lines": 0, "polylines": 0, "polygons": 0, "arcs": 0, "elliptical_arcs": 0, "pies": 0, "ellipses": 0, "beziers": 0, "images": 0, "text_frames": 0, "labels": 9, "parameters": 1, "ieee_symbols": 0},
+            {"pins": 0, "rectangles": 0, "round_rects": 0, "lines": 0, "polylines": 0, "polygons": 0, "arcs": 0, "elliptical_arcs": 0, "pies": 0, "ellipses": 0, "beziers": 0, "images": 0, "text_frames": 0, "labels": 9, "parameters": 1, "ieee_symbols": 0},
+            {"pins": 0, "rectangles": 0, "round_rects": 0, "lines": 0, "polylines": 0, "polygons": 0, "arcs": 0, "elliptical_arcs": 0, "pies": 0, "ellipses": 0, "beziers": 0, "images": 0, "text_frames": 0, "labels": 9, "parameters": 1, "ieee_symbols": 0},
+            {"pins": 0, "rectangles": 0, "round_rects": 0, "lines": 0, "polylines": 0, "polygons": 0, "arcs": 0, "elliptical_arcs": 0, "pies": 0, "ellipses": 0, "beziers": 1, "images": 0, "text_frames": 0, "labels": 0, "parameters": 1, "ieee_symbols": 0},
+            {"pins": 0, "rectangles": 0, "round_rects": 0, "lines": 0, "polylines": 0, "polygons": 0, "arcs": 0, "elliptical_arcs": 0, "pies": 0, "ellipses": 0, "beziers": 0, "images": 1, "text_frames": 0, "labels": 0, "parameters": 1, "ieee_symbols": 0},
+            {"pins": 0, "rectangles": 0, "round_rects": 0, "lines": 0, "polylines": 0, "polygons": 0, "arcs": 0, "elliptical_arcs": 0, "pies": 0, "ellipses": 0, "beziers": 0, "images": 2, "text_frames": 0, "labels": 0, "parameters": 1, "ieee_symbols": 0},
+            {"pins": 0, "rectangles": 0, "round_rects": 0, "lines": 0, "polylines": 1, "polygons": 1, "arcs": 0, "elliptical_arcs": 1, "pies": 0, "ellipses": 0, "beziers": 0, "images": 0, "text_frames": 0, "labels": 0, "parameters": 1, "ieee_symbols": 0},
+            {"pins": 0, "rectangles": 0, "round_rects": 0, "lines": 0, "polylines": 1, "polygons": 1, "arcs": 0, "elliptical_arcs": 1, "pies": 0, "ellipses": 0, "beziers": 0, "images": 0, "text_frames": 0, "labels": 0, "parameters": 1, "ieee_symbols": 0},
+            {"pins": 0, "rectangles": 0, "round_rects": 0, "lines": 0, "polylines": 1, "polygons": 1, "arcs": 0, "elliptical_arcs": 1, "pies": 0, "ellipses": 0, "beziers": 0, "images": 0, "text_frames": 0, "labels": 0, "parameters": 1, "ieee_symbols": 0},
+            {"pins": 0, "rectangles": 0, "round_rects": 0, "lines": 0, "polylines": 1, "polygons": 1, "arcs": 0, "elliptical_arcs": 1, "pies": 0, "ellipses": 0, "beziers": 0, "images": 0, "text_frames": 0, "labels": 0, "parameters": 1, "ieee_symbols": 0},
+            {"pins": 0, "rectangles": 0, "round_rects": 0, "lines": 0, "polylines": 1, "polygons": 1, "arcs": 0, "elliptical_arcs": 1, "pies": 0, "ellipses": 0, "beziers": 0, "images": 0, "text_frames": 0, "labels": 0, "parameters": 1, "ieee_symbols": 0},
+            {"pins": 0, "rectangles": 0, "round_rects": 0, "lines": 0, "polylines": 1, "polygons": 1, "arcs": 0, "elliptical_arcs": 1, "pies": 0, "ellipses": 0, "beziers": 0, "images": 0, "text_frames": 0, "labels": 0, "parameters": 1, "ieee_symbols": 0},
+            {"pins": 0, "rectangles": 0, "round_rects": 0, "lines": 0, "polylines": 1, "polygons": 1, "arcs": 0, "elliptical_arcs": 1, "pies": 0, "ellipses": 0, "beziers": 0, "images": 0, "text_frames": 0, "labels": 0, "parameters": 1, "ieee_symbols": 0},
+            {"pins": 0, "rectangles": 0, "round_rects": 0, "lines": 0, "polylines": 0, "polygons": 0, "arcs": 0, "elliptical_arcs": 3, "pies": 0, "ellipses": 0, "beziers": 0, "images": 0, "text_frames": 0, "labels": 0, "parameters": 1, "ieee_symbols": 0},
+            {"pins": 4, "rectangles": 0, "round_rects": 0, "lines": 0, "polylines": 0, "polygons": 0, "arcs": 0, "elliptical_arcs": 0, "pies": 0, "ellipses": 0, "beziers": 0, "images": 0, "text_frames": 0, "labels": 0, "parameters": 1, "ieee_symbols": 0}
+        ]
+    }
+]

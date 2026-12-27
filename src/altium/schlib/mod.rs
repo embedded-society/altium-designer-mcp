@@ -60,6 +60,9 @@ pub(crate) mod storage;
 mod write_io;
 pub mod writer;
 
+/// AD24 writes up to 50 ordinary vertices per polygon or polyline record.
+const PATH_LIMIT: usize = 50;
+
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -2931,6 +2934,75 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].0, replaced, "the new pixels");
         assert_ne!(entries[0].1, altium, "compressed afresh");
+    }
+
+    #[test]
+    fn repeated_image_references_share_the_named_bitmap() {
+        let mut lib = SchLib::new();
+        for (name, images) in [("APIC", vec!["z.bmp"]), ("ZPIC", vec!["z.bmp", "a.bmp"])] {
+            let mut symbol = Symbol::new(name);
+            for file in images {
+                let mut image = Image::new(0, 0, 10, 10, file);
+                image.embed_image = true;
+                image.image_data = Some(file.as_bytes().to_vec());
+                symbol.add_image(image);
+            }
+            lib.add(symbol);
+        }
+        let mut bytes = Cursor::new(Vec::new());
+        lib.write(&mut bytes).unwrap();
+        let reopened = SchLib::read(Cursor::new(bytes.get_ref())).unwrap();
+        reopened.ensure_complete().unwrap();
+        let stream = written_stream(&reopened, "/Storage").unwrap();
+        let count =
+            storage::parse_icon_storage(&stream, &mut crate::altium::inflate::Budget::default())
+                .unwrap()
+                .len();
+        assert_eq!(count, 2);
+        // Header order need not match storage order. The same file
+        // referenced twice must still deliver the same pixels.
+        let reversed =
+            storage::encode_icon_storage(&[("a.bmp", b"first", None), ("z.bmp", b"second", None)])
+                .unwrap();
+        let input = with_stream(bytes.into_inner(), "/Storage", &reversed);
+        let lib = SchLib::read(Cursor::new(&input)).unwrap();
+        lib.ensure_complete().unwrap();
+        assert_eq!(
+            lib.get("APIC").unwrap().images[0].image_data.as_deref(),
+            Some(b"second".as_slice())
+        );
+        let z = &lib.get("ZPIC").unwrap().images;
+        assert_eq!(z[0].image_data.as_deref(), Some(b"second".as_slice()));
+        assert_eq!(z[1].image_data.as_deref(), Some(b"first".as_slice()));
+
+        // Eleven bytes of actual payloads fit, but the second reference
+        // needs another six. The read allowance covers both.
+        let err = SchLib::read_with_budget(
+            Cursor::new(input),
+            crate::altium::inflate::Budget::with_limits(11, 0),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Shared image"));
+    }
+
+    #[test]
+    fn same_filename_with_different_pixels_preserves_legacy_slots() {
+        let mut lib = SchLib::new();
+        let mut symbol = Symbol::new("DUPLICATE");
+        for pixels in [vec![1], vec![2]] {
+            let mut image = Image::new(0, 0, 5, 5, "logo.bmp");
+            image.embed_image = true;
+            image.image_data = Some(pixels);
+            symbol.add_image(image);
+        }
+        lib.add(symbol);
+        let mut bytes = Cursor::new(Vec::new());
+        lib.write(&mut bytes).unwrap();
+        let lib = SchLib::read(bytes).unwrap();
+        lib.ensure_complete().unwrap();
+        let images = &lib.get("DUPLICATE").unwrap().images;
+        assert_eq!(images[0].image_data, Some(vec![1]));
+        assert_eq!(images[1].image_data, Some(vec![2]));
     }
 
     /// A symbol built here is stored under its real name, Unicode included,

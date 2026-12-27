@@ -2244,6 +2244,80 @@ fn samples_pcblib_mech20_every_kind_resolves_past_the_legacy_sixteen() {
     assert_eq!(fp.component_bodies[0].v7_layer, None);
 }
 
+/// Every set includes all seven layered primitives. Physical mechanical
+/// layers 2–7 have named component-pair aliases in this reader.
+#[test]
+fn extended_footprints_cover_all_32_mechanical_layers() {
+    let lib = PcbLib::open(sample("extended/footprints.PcbLib")).unwrap();
+    assert_eq!(lib.len(), 32);
+    for n in 1..=32 {
+        let expected = match n {
+            2 => Layer::TopAssembly,
+            3 => Layer::BottomAssembly,
+            4 => Layer::TopCourtyard,
+            5 => Layer::BottomCourtyard,
+            6 => Layer::Top3DBody,
+            7 => Layer::Bottom3DBody,
+            _ => Layer::parse(&format!("Mechanical {n}")).unwrap(),
+        };
+        let fp = lib.get(&format!("MECH_{n}")).unwrap();
+        for kind in [
+            PrimitiveKind::Pad,
+            PrimitiveKind::Track,
+            PrimitiveKind::Arc,
+            PrimitiveKind::Region,
+            PrimitiveKind::Fill,
+            PrimitiveKind::Text,
+            PrimitiveKind::ComponentBody,
+        ] {
+            assert_eq!(fp.layers_of(kind), [expected], "M{n} {kind:?}");
+        }
+        assert_eq!(fp.text[0].text, format!("M{n}"));
+        assert_eq!(fp.pads[0].designator, "M");
+        assert!(fp.vias.is_empty());
+    }
+}
+
+#[test]
+fn extended_pair_reassignment_moves_all_seven_primitive_kinds() {
+    use altium_designer_mcp::altium::pcblib::LayerPair;
+    let mut lib = PcbLib::open(sample("extended/footprints.PcbLib")).unwrap();
+    let mut top = lib.get("MECH_4").unwrap().clone();
+    let mut bottom = lib.get("MECH_5").unwrap().clone();
+    lib.set_layer_pairs(vec![LayerPair {
+        name: "Courtyard".into(),
+        top_layer: 16,
+        bottom_layer: 17,
+        kind: "CourtyardTop".into(),
+    }]);
+    for (fp, destination) in [
+        (&mut top, Layer::Mechanical16),
+        (&mut bottom, Layer::Mechanical17),
+    ] {
+        PcbLib::redirect_pair_aliases(fp, lib.pending_layer_pairs());
+        for kind in [
+            PrimitiveKind::Pad,
+            PrimitiveKind::Track,
+            PrimitiveKind::Arc,
+            PrimitiveKind::Region,
+            PrimitiveKind::Fill,
+            PrimitiveKind::Text,
+            PrimitiveKind::ComponentBody,
+        ] {
+            assert_eq!(fp.layers_of(kind), [destination], "{kind:?}");
+        }
+    }
+    // The originals on existing layers must stay in place.
+    assert_eq!(
+        lib.get("MECH_4").unwrap().tracks[0].layer,
+        Layer::TopCourtyard
+    );
+    assert_eq!(
+        lib.get("MECH_5").unwrap().tracks[0].layer,
+        Layer::BottomCourtyard
+    );
+}
+
 /// `TEXT_WIDE_ONLY` (batch 5): `WideStrings` is the authoritative form of a
 /// text and `ENCODEDTEXT` holds its UTF-16 code units. The second text has a
 /// character the Data stream cannot hold — U+0094, which Altium narrowed to

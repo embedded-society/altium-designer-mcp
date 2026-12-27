@@ -159,3 +159,78 @@ fn partial_schlib_cannot_be_rewritten_or_copied_even_as_a_source() {
     );
     assert_eq!(fs::read(file).unwrap(), before);
 }
+
+#[test]
+fn echo_of_native_extended_symbols_keeps_every_component_stream() {
+    let dir = test_temp_dir();
+    let server = create_test_server(dir.path());
+    let source = dir.path().join("Source.SchLib");
+    let dest = dir.path().join("Echo.SchLib");
+    fs::copy("scripts/samples/extended/symbols.SchLib", &source).unwrap();
+    let read = parse_result_json(&server.call_read_schlib(&json!({"filepath":source})));
+    assert_eq!(read["status"], "success");
+    let write = server.call_write_schlib(&json!({"filepath":dest, "symbols":read["symbols"]}));
+    assert!(!write.is_error, "{}", get_result_text(&write));
+    let before = component_streams(&source);
+    let after = component_streams(&dest);
+    assert_eq!(before.len(), after.len());
+    for (name, streams) in &before {
+        assert_eq!(after[name].len(), streams.len());
+        for (stream, bytes) in streams {
+            assert_same_stream(
+                &format!("{name}/{stream}"),
+                Some(bytes),
+                after[name].get(stream),
+            );
+        }
+    }
+}
+
+#[test]
+fn a_preview_reports_the_removal_of_the_last_footprint_link() {
+    let lib = crate::altium::SchLib::open("scripts/samples/manual/footprint_link.SchLib").unwrap();
+    let old = lib.iter().next().unwrap();
+    let mut new = old.clone();
+    new.footprints.clear();
+    assert_eq!(
+        McpServer::preview_symbol_changes(Some(old), &new),
+        ["footprint_count: 1 -> 0"]
+    );
+}
+
+#[test]
+fn wide_designators_and_aliases_survive_a_fresh_write_and_reopen() {
+    let dir = test_temp_dir();
+    let server = create_test_server(dir.path());
+    let file = dir.path().join("Wide.SchLib");
+    let write = server.call_write_schlib(&json!({"filepath": file, "symbols":[{
+        "name":"Sense", "aliases":["Sensor"], "pins":[
+            {"x":0,"y":0,"name":"SENSE","designator":"中2"},
+            {"x":0,"y":10,"name":"CLK","designator":"Ω1"}
+        ]
+    }]}));
+    assert!(!write.is_error, "{}", get_result_text(&write));
+    let read = parse_result_json(&server.call_read_schlib(&json!({"filepath":file})));
+    let symbol = &read["symbols"][0];
+    assert_eq!(symbol["aliases"], json!(["Sensor"]));
+    assert_eq!(symbol["pins"][0]["designator"], "中2");
+    assert_eq!(symbol["pins"][1]["designator"], "Ω1");
+}
+
+#[test]
+fn only_the_selected_part_and_mode_contribute_pins() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/samples/extended");
+    let server = create_test_server(&root);
+    for part in 1..=2 {
+        for mode in 0..3 {
+            let result = server.call_render_symbol(&json!({"filepath":root.join("symbols.SchLib"),
+                "component_name":"PARTMODES","part_id":part,"display_mode":mode,"scale":3}));
+            let preview = parse_result_json(&result);
+            let render = preview["render"].as_str().unwrap();
+            assert!(
+                render.contains("Pins: 1,") && render.contains(&format!("P{part}M{mode}")),
+                "{render}"
+            );
+        }
+    }
+}

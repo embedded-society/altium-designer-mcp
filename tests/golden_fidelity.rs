@@ -869,6 +869,7 @@ fn manual_pcblibs_survive_a_round_trip() {
         .collect();
     libraries.sort();
     assert!(!libraries.is_empty(), "no manual PcbLibs");
+    libraries.push(sample("extended/footprints.PcbLib"));
 
     let dir = tempfile::tempdir().expect("tempdir");
     let mut failures = Vec::new();
@@ -938,6 +939,7 @@ fn manual_schlibs_survive_a_round_trip() {
         .collect();
     libraries.sort();
     assert!(!libraries.is_empty(), "no manual SchLibs");
+    libraries.push(sample("extended/symbols.SchLib"));
 
     let dir = tempfile::tempdir().expect("tempdir");
     let mut failures = Vec::new();

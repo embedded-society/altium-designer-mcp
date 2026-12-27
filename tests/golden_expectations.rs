@@ -20,7 +20,7 @@ fn quoted(name: &str) -> String {
 fn build_expectations(root: &std::path::Path) -> String {
     let mut out = String::from("[\n");
 
-    let pcb = PcbLib::open(root.join("scripts/samples/footprints.PcbLib")).expect("golden PcbLib");
+    let pcb = PcbLib::open(root.join("footprints.PcbLib")).expect("golden PcbLib");
     out.push_str("    {\n        \"file\": \"footprints.PcbLib\",\n        \"components\": [");
     let names: Vec<String> = pcb.iter().map(|f| quoted(&f.name)).collect();
     out.push_str(&names.join(", "));
@@ -49,7 +49,7 @@ fn build_expectations(root: &std::path::Path) -> String {
     out.push_str(&counts.join(",\n"));
     out.push_str("\n        ]\n    },\n");
 
-    let sch = SchLib::open(root.join("scripts/samples/symbols.SchLib")).expect("golden SchLib");
+    let sch = SchLib::open(root.join("symbols.SchLib")).expect("golden SchLib");
     out.push_str("    {\n        \"file\": \"symbols.SchLib\",\n        \"components\": [");
     let names: Vec<String> = sch.iter().map(|s| quoted(&s.name)).collect();
     out.push_str(&names.join(", "));
@@ -105,9 +105,15 @@ fn build_expectations(root: &std::path::Path) -> String {
 /// `UPDATE_GOLDEN_EXPECTATIONS=1 cargo test --test golden_expectations`.
 #[test]
 fn golden_expectations_file_is_current() {
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let path = root.join("scripts/samples/golden_expectations.json");
-    let built = build_expectations(&root);
+    let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/samples");
+    for root in [&samples, &samples.join("extended")] {
+        check_expectations(root);
+    }
+}
+
+fn check_expectations(root: &std::path::Path) {
+    let path = root.join("golden_expectations.json");
+    let built = build_expectations(root);
 
     if std::env::var_os("UPDATE_GOLDEN_EXPECTATIONS").is_some() {
         std::fs::write(&path, &built).expect("write expectations");
@@ -115,12 +121,12 @@ fn golden_expectations_file_is_current() {
     }
 
     let committed = std::fs::read_to_string(&path)
-        .expect("scripts/samples/golden_expectations.json exists")
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
         .replace("\r\n", "\n");
     assert_eq!(
         committed, built,
-        "scripts/samples/golden_expectations.json is stale; refresh it with \
-         `UPDATE_GOLDEN_EXPECTATIONS=1 cargo test --test golden_expectations`"
+        "{} is stale. Refresh it with `UPDATE_GOLDEN_EXPECTATIONS=1 cargo test --test golden_expectations`",
+        path.display()
     );
 }
 
@@ -128,8 +134,14 @@ fn golden_expectations_file_is_current() {
 /// -Expect` consumes: one entry per golden, counts aligned with components.
 #[test]
 fn golden_expectations_shape_matches_the_verify_bridge() {
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let expectations: serde_json::Value = serde_json::from_str(&build_expectations(&root))
+    let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/samples");
+    for root in [&samples, &samples.join("extended")] {
+        check_bridge(root);
+    }
+}
+
+fn check_bridge(root: &std::path::Path) {
+    let expectations: serde_json::Value = serde_json::from_str(&build_expectations(root))
         .expect("the built expectations are valid JSON");
 
     let entries = expectations.as_array().expect("an array of files");

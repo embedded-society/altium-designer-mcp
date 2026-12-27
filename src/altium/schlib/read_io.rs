@@ -142,45 +142,15 @@ impl SchLib {
             }
         }
 
-        // Attach embedded image bytes from the library-level `/Storage`
-        // stream. Entry names are ignored: each decompressed payload is
-        // matched to the next `EmbedImage=T` image in global symbol order,
-        // exactly like `AltiumSharp`'s `ParseStorageImageData`. An absent or
-        // header-only stream (the common case) leaves every image untouched.
-        // An EMPTY payload (the writer's placeholder for a bytes-less embedded
-        // image) still consumes its ordinal slot but maps back to `None`, so a
-        // bytes-less image round-trips without stealing the next payload.
         if let Some(raw) = warnings.read_stream(&mut cfb, "/Storage") {
-            let mut payloads = storage::read_icon_storage(&raw, &mut budget, warnings)?.into_iter();
-            let embedded = lib
+            let icons = storage::read_icon_storage(&raw, &mut budget, warnings)?;
+            let images = lib
                 .symbols
-                .values()
-                .flat_map(|symbol| &symbol.images)
+                .values_mut()
+                .flat_map(|symbol| &mut symbol.images)
                 .filter(|image| image.embed_image)
-                .count();
-            if payloads.len() != embedded {
-                warnings.report(
-                    "/Storage",
-                    format_args!("{} payloads for {embedded} embedded images", payloads.len()),
-                );
-            }
-            'attach: for symbol in lib.symbols.values_mut() {
-                for image in symbol.images.iter_mut().filter(|i| i.embed_image) {
-                    let Some((data, compressed)) = payloads.next() else {
-                        break 'attach;
-                    };
-                    if data.is_empty() {
-                        image.image_data = None;
-                    } else {
-                        // Kept only where this crate's compression would not
-                        // give the same bytes back (another writer's zlib).
-                        if storage::zlib_compress(&data).ok().as_ref() != Some(&compressed) {
-                            image.image_compressed = Some(compressed);
-                        }
-                        image.image_data = Some(data);
-                    }
-                }
-            }
+                .collect();
+            attach_images(images, icons, &mut budget, warnings)?;
         }
 
         // What this crate would build for the symbols as read — the header's
@@ -193,6 +163,75 @@ impl SchLib {
 
         Ok(lib)
     }
+}
+
+/// AD24 stores a bitmap once, even when several symbols reference it.
+/// Keep positional lookup for numeric keys and older writers that put
+/// one entry per image under repeated names.
+fn attach_images(
+    images: Vec<&mut super::Image>,
+    mut icons: Vec<storage::Icon>,
+    budget: &mut Budget,
+    warnings: &mut ReadWarnings,
+) -> AltiumResult<()> {
+    let by_name: HashMap<_, _> = icons
+        .iter()
+        .enumerate()
+        .filter(|(_, icon)| !icon.name.is_empty())
+        .map(|(i, icon)| (icon.name.as_str(), i))
+        .collect();
+    let named = by_name.len() == icons.len()
+        && images
+            .iter()
+            .any(|img| by_name.contains_key(img.file_name.as_str()));
+    let mut uses = vec![0_usize; icons.len()];
+    let mut matches = Vec::with_capacity(images.len());
+    for (ordinal, image) in images.into_iter().enumerate() {
+        let index = if named {
+            by_name.get(image.file_name.as_str()).copied()
+        } else {
+            (ordinal < icons.len()).then_some(ordinal)
+        };
+        if let Some(i) = index {
+            uses[i] += 1;
+            matches.push((image, i));
+        } else {
+            warnings.report(
+                "/Storage",
+                format_args!("missing bitmap for embedded image {ordinal}"),
+            );
+        }
+    }
+    if uses.contains(&0) {
+        warnings.report("/Storage", format_args!("unreferenced embedded image data"));
+    }
+    // Keep compressed bytes only if this writer would produce a different
+    // stream. Compare once per stored bitmap, even for many references.
+    for icon in &mut icons {
+        if storage::zlib_compress(&icon.data).ok().as_ref() == Some(&icon.compressed) {
+            icon.compressed.clear();
+        }
+    }
+    for (image, i) in matches {
+        let icon = &mut icons[i];
+        if icon.data.is_empty() {
+            continue;
+        }
+        uses[i] -= 1;
+        if uses[i] == 0 {
+            image.image_data = Some(std::mem::take(&mut icon.data));
+            if !icon.compressed.is_empty() {
+                image.image_compressed = Some(std::mem::take(&mut icon.compressed));
+            }
+        } else {
+            budget.account_copy(icon.data.len().saturating_add(icon.compressed.len()))?;
+            image.image_data = Some(icon.data.clone());
+            if !icon.compressed.is_empty() {
+                image.image_compressed = Some(icon.compressed.clone());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Every root storage holding no `Data` stream, carried verbatim with the
@@ -658,6 +697,98 @@ mod tests {
             .unwrap();
         cfb.flush().unwrap();
         cfb.into_inner().into_inner()
+    }
+
+    #[test]
+    fn a_short_section_keys_block_still_allows_lookup_by_lib_reference() {
+        use std::io::Cursor;
+        let mut cfb = cfb::CompoundFile::open(Cursor::new(library_with_alias())).unwrap();
+        crate::altium::write_stream(&mut cfb, "SectionKeys", &[10, 0, 0, 0, 1]).unwrap();
+        cfb.flush().unwrap();
+        let lib = SchLib::read(cfb.into_inner()).unwrap();
+        assert!(lib.get("REAL").is_some());
+        let mut output = Cursor::new(Vec::new());
+        lib.write(&mut output).unwrap();
+        let mut copy = cfb::CompoundFile::open(output).unwrap();
+        assert_eq!(
+            crate::altium::read_stream_opt(&mut copy, "/SectionKeys").unwrap(),
+            [10, 0, 0, 0, 1]
+        );
+    }
+
+    #[test]
+    fn anonymous_header_entries_still_need_a_storage() {
+        let dir = temp_dir();
+        let path = dir.path().join("Missing.SchLib");
+        let header = header_block("|HEADER=Schematic Library|CompCount=2|LibRef0=REAL");
+        library_with(&path, &header, &["REAL"]);
+        let lib = SchLib::open(&path).unwrap();
+        assert!(lib.get("REAL").is_some());
+        assert!(lib
+            .ensure_complete()
+            .unwrap_err()
+            .to_string()
+            .contains("CompCount"));
+        library_with(&path, &header, &["REAL", "EXTRA"]);
+        let lib = SchLib::open(&path).unwrap();
+        lib.ensure_complete().unwrap();
+        assert!(lib.get("EXTRA").is_some());
+    }
+
+    #[test]
+    fn a_real_symbol_can_reuse_a_former_alias_storage() {
+        let mut lib = SchLib::read(std::io::Cursor::new(library_with_alias())).unwrap();
+        lib.add(crate::altium::schlib::Symbol::new("OLD_NAME"));
+        let dir = temp_dir();
+        let path = dir.path().join("Reused.SchLib");
+        lib.save(&path).unwrap();
+        let cfb = cfb::open(&path).unwrap();
+        assert!(cfb.is_stream("/OLD_NAME/Data"));
+        assert!(!cfb.is_stream("/OLD_NAME/Redirection"));
+        assert!(cfb.is_stream("/REAL/Data"));
+    }
+
+    #[test]
+    fn an_unclaimed_image_entry_blocks_an_incomplete_rewrite() {
+        use std::io::Cursor;
+        let mut cfb = cfb::CompoundFile::open(Cursor::new(library_with_alias())).unwrap();
+        let raw = super::storage::encode_icon_storage(&[("unused.bmp", b"bitmap", None)]).unwrap();
+        crate::altium::write_stream(&mut cfb, "Storage", &raw).unwrap();
+        cfb.flush().unwrap();
+        let lib = SchLib::read(cfb.into_inner()).unwrap();
+        assert!(lib
+            .ensure_complete()
+            .unwrap_err()
+            .to_string()
+            .contains("unreferenced"));
+    }
+
+    #[test]
+    fn a_mismatched_long_shape_copy_cannot_be_silently_discarded() {
+        use std::fmt::Write as _;
+        use std::io::Cursor;
+        let mut path =
+            String::from("|RECORD=6|LocationCount=50|EXTRALOCATIONCOUNT=1|UniqueID=ABCDEFGH");
+        for i in 1..=50 {
+            write!(path, "|X{i}={i}").unwrap();
+        }
+        path.push_str("|EX51=51");
+        for (primary, kind, value) in [(true, 6, 99), (true, 7, 51), (false, 6, 51)] {
+            let mut data = header_block("|RECORD=1|LibReference=REAL");
+            if primary {
+                data.extend(header_block(&path));
+            }
+            data.extend(header_block(&format!(
+                "|RECORD={kind}|IgnoreOnLoad=T|LocationCount=2|X1=50|X2={value}|UniqueID=ABCDEFGH"
+            )));
+            let lib = SchLib::read(Cursor::new(with_data(&data))).unwrap();
+            assert_eq!(lib.read_warnings().len(), 1);
+            assert!(lib.ensure_complete().is_err());
+            assert_eq!(
+                lib.get("REAL").unwrap().polylines.len(),
+                usize::from(primary)
+            );
+        }
     }
 
     #[test]

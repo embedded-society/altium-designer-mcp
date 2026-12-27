@@ -293,7 +293,13 @@ mod tests {
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("SchLib"))
             });
         let mut views = 0;
-        for path in std::iter::once(samples.join("symbols.SchLib")).chain(manual) {
+        for path in [
+            samples.join("symbols.SchLib"),
+            samples.join("extended/symbols.SchLib"),
+        ]
+        .into_iter()
+        .chain(manual)
+        {
             let library = SchLib::open_complete(&path).unwrap();
             for symbol in library.iter() {
                 for part in 1..=symbol.part_count.max(1) {

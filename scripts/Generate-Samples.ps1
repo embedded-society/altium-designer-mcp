@@ -22,22 +22,37 @@
 .PARAMETER KeepAltiumOpen
     By default Altium is closed once authoring completes; pass this to leave it running.
 
+.PARAMETER Extended
+    Generate the mechanical-layer and symbol boundary cases under
+    scripts\samples\extended, leaving the original pair unchanged.
+
 .EXAMPLE
     .\Generate-Samples.ps1
 #>
 param(
     [string]$AltiumExe,
     [int]$TimeoutSeconds = 300,
-    [switch]$KeepAltiumOpen
+    [switch]$KeepAltiumOpen,
+    [switch]$Extended
 )
 
 $ErrorActionPreference = 'Stop'
 
 $BridgeDir    = 'C:\Users\Public\altium_designer_mcp\samples'
-$ResponseFile = Join-Path $BridgeDir 'generate_response.json'
 $ScriptDir    = Split-Path -Parent $MyInvocation.MyCommand.Path
 $PrjScr       = Join-Path $ScriptDir 'altium\generate\GenerateSamples.PrjScr'
 $SamplesDir   = Join-Path $ScriptDir 'samples'
+$EntryPoint = 'Run'
+if ($Extended) {
+    $BridgeDir = Join-Path $BridgeDir 'extended'
+    $SamplesDir = Join-Path $SamplesDir 'extended'
+    $EntryPoint = 'RunExtended'
+}
+$ResponseFile = Join-Path $BridgeDir 'generate_response.json'
+$Outputs = @('footprints.PcbLib', 'symbols.SchLib')
+if (Get-Process X2 -ErrorAction SilentlyContinue) {
+    throw 'Close your existing Altium session before generating samples.'
+}
 
 if (-not (Test-Path $PrjScr)) { throw "Generate project not found: $PrjScr" }
 
@@ -53,8 +68,10 @@ if (Test-Path $ResponseFile) { Remove-Item $ResponseFile -Force }
 # Clear stale libraries first: Windows is case-insensitive, so saving 'symbols.SchLib'
 # over an existing 'SYMBOLS.SchLib' keeps the OLD casing. Removing them lets the
 # DelphiScript's lowercase filenames take effect.
-Get-ChildItem -Path $BridgeDir -File -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -match '\.(PcbLib|SchLib)$' } | Remove-Item -Force
+foreach ($name in $Outputs) {
+    $old = Join-Path $BridgeDir $name
+    if (Test-Path -LiteralPath $old -PathType Leaf) { Remove-Item -LiteralPath $old -Force }
+}
 
 # Deterministic 2x2 24-bit BMP (70 bytes) for the EMBIMGSYM embedded-image symbol:
 # the DelphiScript's AddImageEmbedded points Altium at this file so the saved
@@ -70,13 +87,15 @@ $EmbedBmp = Join-Path $BridgeDir 'embed.bmp'
     0xFF, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x00, 0x00                                      # top row: blue, white + pad
 )
 [System.IO.File]::WriteAllBytes($EmbedBmp, $bmpBytes)
-
-# Minimal syntactically-valid STEP file for the EMBSTEP embedded-model footprint
-# (batch 4b). If Altium's importer rejects a geometry-less STEP the DelphiScript
-# skips the body (guarded nil check) and the read test flags the gap — iterate
-# with a richer file then.
-$MinStep = Join-Path $BridgeDir 'minimal.step'
-@'
+if ($Extended) {
+    # Swap the first red and blue channels so the two payloads differ.
+    $bmpBytes[54] = 255
+    $bmpBytes[56] = 0
+    [System.IO.File]::WriteAllBytes((Join-Path $BridgeDir 'other.bmp'), $bmpBytes)
+} else {
+    # The original EMBSTEP footprint embeds this minimal STEP model.
+    $MinStep = Join-Path $BridgeDir 'minimal.step'
+    @'
 ISO-10303-21;
 HEADER;
 FILE_DESCRIPTION((''),'2;1');
@@ -88,50 +107,42 @@ DATA;
 ENDSEC;
 END-ISO-10303-21;
 '@ | Set-Content -Path $MinStep -Encoding ASCII
+}
 
 Write-Host "Authoring sample libraries..."
-
-# Launch Altium with the generate script. The `^|` separator is what RunScript expects;
-# routed through a .bat for reliable pipe/quote passing (matches coffeenmusic/altium-mcp).
-$bat = Join-Path $env:TEMP 'altium_designer_mcp_generate_launch.bat'
-"`"$AltiumExe`" -RScriptingSystem:RunScript(ProjectName=`"$PrjScr`"^|ProcName=`"GenerateSamples>Run`")" |
-    Set-Content -Path $bat -Encoding ASCII
-Start-Process -FilePath $bat -WindowStyle Hidden
-
-# Poll for the response.
-$deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-while (-not (Test-Path $ResponseFile) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
-if (-not (Test-Path $ResponseFile)) {
-    throw "Timed out after $TimeoutSeconds s waiting for Altium. If a modal dialog is open, dismiss it."
-}
-
-$result = Get-Content $ResponseFile -Raw | ConvertFrom-Json
-if ($result.status -ne 'ok') {
-    throw "Altium generate script error: $($result.detail)"
-}
-Write-Host "Altium : $($result.detail)" -ForegroundColor Green
-
-# Copy the authored libraries into scripts\samples\ for committing.
-New-Item -ItemType Directory -Force -Path $SamplesDir | Out-Null
-$libs = Get-ChildItem -Path $BridgeDir -File | Where-Object { $_.Name -match '\.(PcbLib|SchLib)$' }
-if (-not $libs) { throw "No libraries were produced in $BridgeDir." }
-foreach ($lib in $libs) {
-    Copy-Item $lib.FullName -Destination (Join-Path $SamplesDir $lib.Name) -Force
-    Write-Host ("  -> samples\{0}" -f $lib.Name) -ForegroundColor Green
-}
-Write-Host "`nSample libraries written to $SamplesDir." -ForegroundColor Green
-
-# Close Altium unless asked otherwise (the documents are already saved above).
-# Loop-kill: Altium can take a moment to exit / spawn helper X2 processes.
-if (-not $KeepAltiumOpen) {
-    $deadline = (Get-Date).AddSeconds(15)
-    while ((Get-Process X2 -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) {
-        Get-Process X2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+# A direct launch keeps the pipe literal and gives us the process we own.
+$argument = '-RScriptingSystem:RunScript(ProjectName="' + $PrjScr + '"|ProcName="GenerateSamples>' + $EntryPoint + '")'
+$app = Start-Process -FilePath $AltiumExe -ArgumentList $argument -WindowStyle Hidden -PassThru
+try {
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while (-not (Test-Path -LiteralPath $ResponseFile) -and (Get-Date) -lt $deadline) {
         Start-Sleep -Milliseconds 500
     }
-    if (Get-Process X2 -ErrorAction SilentlyContinue) {
-        Write-Host "Altium still running (could not fully close)." -ForegroundColor Yellow
-    } else {
-        Write-Host "Closed Altium." -ForegroundColor Green
+    if (-not (Test-Path -LiteralPath $ResponseFile)) {
+        throw "Timed out after $TimeoutSeconds s waiting for Altium. Check for a modal dialog."
+    }
+    $result = Get-Content -LiteralPath $ResponseFile -Raw | ConvertFrom-Json
+    if ($result.status -ne 'ok') { throw "Altium generate script error: $($result.detail)" }
+
+    # Require both files before replacing either golden.
+    foreach ($name in $Outputs) {
+        $path = Join-Path $BridgeDir $name
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -eq 0) {
+            throw "Altium did not produce $name."
+        }
+    }
+    New-Item -ItemType Directory -Force -Path $SamplesDir | Out-Null
+    foreach ($name in $Outputs) {
+        Copy-Item -LiteralPath (Join-Path $BridgeDir $name) -Destination (Join-Path $SamplesDir $name) -Force
+    }
+    Write-Host "Sample libraries written to $SamplesDir." -ForegroundColor Green
+}
+finally {
+    if (-not $KeepAltiumOpen -and -not $app.HasExited) {
+        $app.Refresh()
+        [void]$app.CloseMainWindow()
+        if (-not $app.WaitForExit(15000)) {
+            Write-Warning "Altium process $($app.Id) is still open. Check for a prompt."
+        }
     }
 }
