@@ -9,30 +9,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
+## [1.6.1] - 2026-12-27
 
-- `render_symbol` now shows one display mode at a time. Choose an alternative
-  with `display_mode` or include hidden pins with `show_hidden_pins`. Use
-  `part_id` independently to choose a part or show all parts.
+This patch fixes cases where editing one symbol could change another.
+It also makes SchLib previews easier to check against Altium.
+
+If an earlier edit changed pin designators or arc radii, recover the
+original values from a known-good copy. Upgrading cannot reconstruct
+values already overwritten.
 
 ### Fixed
 
-- Appending a symbol preserves non-ASCII pin numbers and zero secondary
-  radii. SchLib reads now return each long polygon or polyline once, with
-  every vertex, and give repeated image references the correct bitmap.
-- A standalone legacy Dimensions layer keeps its own numeric layer type
-  when saved alongside a top and bottom Dimensions pair.
-- SchLib previews respect the saved visibility of pin names and numbers,
-  position labels at their anchors and draw each complete Bézier segment.
-  Simple references such as `=Value` display the local parameter value.
-- SchLib edits now stop before backup or save if the reader skipped a symbol
-  or record. You can still inspect the readable symbols. `read_schlib` reports
-  what it skipped and `validate_library` flags the omissions as errors.
-- Appending a symbol now preserves elliptical arcs with a secondary radius
-  below one schematic unit. Previously a radius of 0.5 could become 5.
-- `write_schlib` includes fractional pin positions and lengths in its geometry
-  report. The bounding box now covers every supported graphic, including
-  symbols drawn without pins or rectangles.
+- Appending to a SchLib preserves Unicode pin designators and elliptical
+  arcs with a zero or fractional secondary radius. A radius of 0.5 could
+  previously become 5.
+- Long polygons and polylines now appear once with all their vertices.
+  Repeated image references now resolve to the correct bitmap.
+- If a SchLib read skips a symbol or record, edits that rely on that read
+  stop before backup or save. `read_schlib` returns `status: "partial"`
+  with `read_warnings`. Run `validate_library` to locate the problem.
+  JSON export and comparisons also require a complete read.
+- `write_schlib` uses fractional pin positions and lengths to calculate
+  `body_end` and `tip`. Its bounding box includes symbols drawn without
+  pins or rectangles.
+- `render_symbol` respects pin name and number visibility, positions labels
+  at their anchors and draws all complete Bézier segments. A simple
+  reference such as `=Value` displays the local parameter value when it
+  has a single match in the selected view. Indirect references stay literal.
+- Standalone legacy Dimensions layers in PcbLib files keep their numeric
+  layer type when saved alongside a top and bottom Dimensions pair.
+
+### Preview controls
+
+`render_symbol` now shows the normal display mode by default. Set
+`display_mode` to 1 for the first alternative, `part_id` to 0 for all
+parts and `show_hidden_pins` to true to include hidden pins.
+
+### Verification
+
+Altium Designer 24.5.2 verified the component names and primitive counts
+in 32 new footprints and 17 new symbols, including copies written through
+the MCP server. The extended samples cover all 32 mechanical layers and
+all 36 combinations of label alignment and rotation.
+
+Thank you to @kipman725 for sharing ALT-View and to @Smotritsky78 for
+reporting the original ellipse problem.
 
 ## [1.6.0] - 2026-12-25
 
