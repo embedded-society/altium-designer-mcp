@@ -9,12 +9,11 @@
     Generate-Samples.ps1 times out, so the run costs seven minutes and reveals
     nothing about which name was wrong.
 
-    This polls X2's windows for that dialog, prints its text, and force-kills
-    Altium — turning a silent seven-minute failure into a named ~30-second one.
-    That is what makes it safe to put several unproven identifiers in one run:
-    a failure identifies itself instead of leaving the whole batch ambiguous.
+    This polls for the dialog and reports its text. The generator owns the
+    process and handles closing it. The watcher never terminates Altium.
 
-    Run it alongside the generator, not instead of it:
+    Run it alongside the generator. For the extended pair pass -Extended
+    to both scripts.
 
         $gen = Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList @(
             '-ExecutionPolicy','Bypass','-File','scripts\Generate-Samples.ps1')
@@ -25,7 +24,13 @@
     this catches only what survives that.
 
 .PARAMETER TimeoutSeconds
-    How long to watch before giving up (default 420, matching the generator).
+    How long to watch before giving up (default 420 seconds).
+
+.PARAMETER Extended
+    Watch the response from Generate-Samples.ps1 -Extended.
+
+.PARAMETER AltiumProcessId
+    Restrict the dialog check to the process printed by the generator.
 
 .PARAMETER ResponseFile
     The file whose appearance means the run finished (default: the generator's
@@ -37,8 +42,14 @@
 #>
 param(
     [int]$TimeoutSeconds = 420,
-    [string]$ResponseFile = 'C:\Users\Public\altium_designer_mcp\samples\generate_response.json'
+    [string]$ResponseFile = 'C:\Users\Public\altium_designer_mcp\samples\generate_response.json',
+    [switch]$Extended,
+    [int]$AltiumProcessId
 )
+
+if ($Extended -and -not $PSBoundParameters.ContainsKey('ResponseFile')) {
+    $ResponseFile = 'C:\Users\Public\altium_designer_mcp\samples\extended\generate_response.json'
+}
 
 Add-Type @'
 using System;
@@ -72,7 +83,8 @@ public class Win {
 
 function Get-X2WindowText {
     $pids = @(Get-Process X2 -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
-    if (-not $pids) { return @() }
+    if ($AltiumProcessId) { $pids = @($pids | Where-Object { $_ -eq $AltiumProcessId }) }
+    if ($pids.Count -ne 1) { return @() }
     $texts = New-Object System.Collections.ArrayList
     $collectChild = [Win+EnumProc] {
         param($h, $l)
@@ -104,7 +116,6 @@ while ((Get-Date) -lt $deadline) {
         # 'Send and Close' is the button of Altium's crash dialog, whatever its message.
         if ($t -match 'Undeclared identifier|Compiler|Syntax error|Unknown identifier|Access violation|Send and Close') {
             Write-Output "COMPILE-ERROR: $t"
-            Get-Process X2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
             exit 2
         }
     }

@@ -94,6 +94,53 @@ fn extended_schlib_survives_an_append() {
 }
 
 #[test]
+fn editing_to_an_integer_drops_fractional_keys_in_any_case() {
+    let mut lib = SchLib::open(sample("extended/symbols.SchLib")).unwrap();
+    let polygon = &mut lib.get_mut("POLY63").unwrap().polygons[0];
+    for (original, renamed) in [
+        ("EX51_Frac", "EX51_FRAC"),
+        ("EY51_Frac", "ey51_fRaC"),
+        ("X2_Frac", "x2_FRAC"),
+    ] {
+        let field = polygon
+            .raw_params
+            .iter_mut()
+            .find(|(k, _)| k == original)
+            .unwrap();
+        field.0 = renamed.to_string();
+    }
+    polygon.points[50] = (13., -48.);
+    polygon.points[1].0 = 0.;
+    let expected = polygon.points.clone();
+    let mut out = std::io::Cursor::new(Vec::new());
+    lib.write(&mut out).unwrap();
+    let after = SchLib::read(out).unwrap();
+    after.ensure_complete().unwrap();
+    assert_eq!(after.get("POLY63").unwrap().polygons[0].points, expected);
+}
+
+#[test]
+fn extending_a_path_without_an_id_assigns_one_shared_identity() {
+    let mut lib = SchLib::open(sample("extended/symbols.SchLib")).unwrap();
+    let body = lib.get_mut("PATH_49").unwrap();
+    let line = &mut body.polylines[0];
+    line.unique_id = None;
+    line.raw_params
+        .retain(|(k, _)| !k.eq_ignore_ascii_case("UniqueID"));
+    assert!(!line.raw_params.is_empty());
+    line.points.extend([(49., 0.), (50., 1.)]);
+    let expected = line.points.clone();
+    let mut out = std::io::Cursor::new(Vec::new());
+    lib.write(&mut out).unwrap();
+    let after = SchLib::read(out).unwrap();
+    after.ensure_complete().unwrap();
+    let lines = &after.get("PATH_49").unwrap().polylines;
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].unique_id.is_some());
+    assert_eq!(lines[0].points, expected);
+}
+
+#[test]
 fn shortening_a_native_path_removes_the_old_tail_and_compatibility_copies() {
     let mut lib = SchLib::open(sample("extended/symbols.SchLib")).unwrap();
     let body = lib.get_mut("POLY63").unwrap();

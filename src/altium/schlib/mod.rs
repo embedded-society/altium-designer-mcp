@@ -2986,6 +2986,74 @@ mod tests {
     }
 
     #[test]
+    fn numeric_storage_keys_are_positional_unless_the_bitmap_is_shared() {
+        let positional =
+            storage::encode_icon_storage(&[("0", b"zero", None), ("1", b"one", None)]).unwrap();
+        for (files, expected) in [
+            (vec!["1", "0"], vec!["zero", "one"]),
+            (vec!["1", "logo.bmp"], vec!["zero", "one"]),
+            (vec!["1", "0", "1"], vec!["one", "zero", "one"]),
+        ] {
+            let mut symbol = Symbol::new("NUMERIC");
+            for file in files {
+                let mut image = Image::new(0, 0, 1, 1, file);
+                image.embed_image = true;
+                symbol.add_image(image);
+            }
+            let mut lib = SchLib::new();
+            lib.add(symbol);
+            let mut output = Cursor::new(Vec::new());
+            lib.write(&mut output).unwrap();
+            let bytes = with_stream(output.into_inner(), "/Storage", &positional);
+            let library = SchLib::read(Cursor::new(bytes)).unwrap();
+            library.ensure_complete().unwrap();
+            let images = &library.get("NUMERIC").unwrap().images;
+            assert_eq!(images.len(), expected.len());
+            for (image, pixels) in images.iter().zip(expected) {
+                assert_eq!(image.image_data.as_deref(), Some(pixels.as_bytes()));
+            }
+        }
+    }
+
+    #[test]
+    fn shared_unicode_bitmaps_use_the_keys_that_fit_in_storage() {
+        for (files, count) in [
+            (["中.bmp", "logo.bmp", "中.bmp"], 2),
+            (["中.bmp", "文.bmp", "中.bmp"], 3),
+        ] {
+            let mut symbol = Symbol::new("IMAGE");
+            for (file, pixel) in files.into_iter().zip([1, 2, 1]) {
+                let mut image = Image::new(0, 0, 5, 5, file);
+                image.embed_image = true;
+                image.image_data = Some(vec![pixel]);
+                symbol.add_image(image);
+            }
+            let mut lib = SchLib::new();
+            lib.add(symbol);
+            let stream = written_stream(&lib, "/Storage").unwrap();
+            assert_eq!(
+                storage::parse_icon_storage(
+                    &stream,
+                    &mut crate::altium::inflate::Budget::default()
+                )
+                .unwrap()
+                .len(),
+                count
+            );
+            let mut out = Cursor::new(Vec::new());
+            lib.write(&mut out).unwrap();
+            let after = SchLib::read(out).unwrap();
+            after.ensure_complete().unwrap();
+            let images = &after.get("IMAGE").unwrap().images;
+            assert_eq!(images.len(), 3);
+            for ((image, file), pixel) in images.iter().zip(files).zip([1, 2, 1]) {
+                assert_eq!(image.file_name, file);
+                assert_eq!(image.image_data.as_deref(), Some([pixel].as_slice()));
+            }
+        }
+    }
+
+    #[test]
     fn same_filename_with_different_pixels_preserves_legacy_slots() {
         let mut lib = SchLib::new();
         let mut symbol = Symbol::new("DUPLICATE");

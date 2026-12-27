@@ -527,14 +527,13 @@ const MODELLED_RECORD_KEYS: &[&str] = &[
 /// Whether `key` is one an encoder can emit: a vertex key (`X3`, `Y12`) or
 /// one of [`MODELLED_RECORD_KEYS`].
 fn is_modelled_record_key(key: &str) -> bool {
-    let axis = key.strip_prefix('E').unwrap_or(key);
-    let vertex = axis
-        .strip_prefix('X')
-        .or_else(|| axis.strip_prefix('Y'))
-        .is_some_and(|rest| {
-            let rest = rest.strip_suffix("_Frac").unwrap_or(rest);
-            !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+    let axis = key.strip_prefix(['E', 'e']).unwrap_or(key);
+    let vertex = axis.strip_prefix(['X', 'x', 'Y', 'y']).is_some_and(|rest| {
+        let (number, valid) = rest.split_once('_').map_or((rest, true), |(n, suffix)| {
+            (n, suffix.eq_ignore_ascii_case("Frac"))
         });
+        valid && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+    });
     vertex
         || MODELLED_RECORD_KEYS
             .iter()
@@ -567,6 +566,9 @@ fn replay_record(canonical: &str, raw: &[(String, String)]) -> String {
             )
         })
         .collect();
+    // Extending an old shape without an ID creates companion records.
+    // Keep the new identity on the main record as well as on every copy.
+    let needs_id = canonical.iter().any(|(key, _)| key == "EXTRALOCATIONCOUNT");
     let parts = replay_fields(
         raw,
         &canonical,
@@ -580,7 +582,7 @@ fn replay_record(canonical: &str, raw: &[(String, String)]) -> String {
             // without one) is not invented on its behalf: the canonical
             // UniqueID here would be freshly generated, different on every
             // save.
-            !implicit && !name.eq_ignore_ascii_case("UniqueID")
+            !implicit && (needs_id || !name.eq_ignore_ascii_case("UniqueID"))
         },
     );
     format!("|{}", parts.join("|"))

@@ -224,16 +224,28 @@ pub(super) fn apply_pin_wide_text_with_skips(
         if let Some(desc) = params.get("desc").filter(|d| !d.is_empty()) {
             pin.description.clone_from(desc);
         }
-        // A script passes UTF-8 bytes widened through its ANSI code page
-        // for both identifiers. The UI can instead store a literal wide
-        // value alongside a narrowed binary string.
+        // A single identifier can fit more than one page. Require one page
+        // to reproduce both wide values before treating this as a script pin.
+        let fields = [("name", &pin.name), ("desig", &pin.designator)];
+        if fields
+            .iter()
+            .any(|(key, _)| params.get(*key).is_some_and(|v| !v.is_ascii()))
+        {
+            if let Some(page) = crate::altium::WIDENING_PAGES.into_iter().find(|&page| {
+                fields.iter().all(|(key, value)| {
+                    params
+                        .get(*key)
+                        .filter(|wide| !wide.is_empty())
+                        .is_none_or(|wide| crate::altium::widen_through(value, page) == *wide)
+                })
+            }) {
+                pin.name_code_page = Some(page);
+                return;
+            }
+        }
         for (key, field) in [("name", &mut pin.name), ("desig", &mut pin.designator)] {
             if let Some(wide) = params.get(key).filter(|v| !v.is_empty()) {
-                match crate::altium::fold_ansi_widened_page(wide) {
-                    Some((real, page)) if real == *field => pin.name_code_page = Some(page),
-                    Some((real, _)) => *field = real,
-                    None => field.clone_from(wide),
-                }
+                *field = crate::altium::fold_ansi_widened(wide).unwrap_or_else(|| wide.clone());
             }
         }
     })
@@ -765,6 +777,24 @@ mod tests {
         apply_pin_wide_text(&mut pins, &raw, &mut Budget::default()).expect("within budget");
         assert_eq!(pins[0].name, "\u{10c}as");
         assert_eq!(pins[0].name_code_page, None, "a real name, no widening");
+    }
+
+    #[test]
+    fn a_shared_code_page_must_reproduce_both_wide_pin_fields() {
+        for (name, designator) in [("Résistance", "Ω1"), ("Ω1", "Résistance")] {
+            let mut original = pin();
+            original.name = name.to_string();
+            original.designator = designator.to_string();
+            original.name_code_page = Some(1250);
+            let bytes = encode_pin_wide_text(std::slice::from_ref(&original))
+                .unwrap()
+                .unwrap();
+            original.name_code_page = None;
+            let mut pins = [original];
+            apply_pin_wide_text(&mut pins, &bytes, &mut Budget::default()).unwrap();
+            assert_eq!(pins[0].name_code_page, Some(1250));
+            assert_eq!(encode_pin_wide_text(&pins).unwrap(), Some(bytes));
+        }
     }
 
     #[test]

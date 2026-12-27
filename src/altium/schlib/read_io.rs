@@ -180,15 +180,26 @@ fn attach_images(
         .filter(|(_, icon)| !icon.name.is_empty())
         .map(|(i, icon)| (icon.name.as_str(), i))
         .collect();
-    let named = by_name.len() == icons.len()
+    // A positional writer uses the exact keys "0", "1", ... . A file
+    // named "1" must not steal the second image. When there are fewer
+    // entries than references, a numeric name can still be a shared key.
+    let positional = images.len() == icons.len()
+        && icons
+            .iter()
+            .enumerate()
+            .all(|(i, icon)| icon.name == i.to_string());
+    let named = !positional
+        && by_name.len() == icons.len()
         && images
             .iter()
-            .any(|img| by_name.contains_key(img.file_name.as_str()));
+            .any(|img| by_name.contains_key(storage::icon_key(&img.file_name).as_str()));
     let mut uses = vec![0_usize; icons.len()];
     let mut matches = Vec::with_capacity(images.len());
     for (ordinal, image) in images.into_iter().enumerate() {
         let index = if named {
-            by_name.get(image.file_name.as_str()).copied()
+            by_name
+                .get(storage::icon_key(&image.file_name).as_str())
+                .copied()
         } else {
             (ordinal < icons.len()).then_some(ordinal)
         };

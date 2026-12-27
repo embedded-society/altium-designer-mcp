@@ -199,6 +199,12 @@ pub(super) fn start_stream(header_name: &str, count: usize) -> Vec<u8> {
 /// compressed bytes it was read with, reused while they still hold it.
 pub(super) type IconEntry<'a> = (&'a str, &'a [u8], Option<&'a [u8]>);
 
+/// Return the key as the compressed stream's Pascal reader sees it. The
+/// image record can carry Unicode even when this key narrows to '?'.
+pub(super) fn icon_key(name: &str) -> String {
+    crate::altium::decode_altium_text(&crate::altium::encode_windows1252(name))
+}
+
 /// Encodes the root `/Storage` stream for the named bitmaps in `entries`.
 ///
 /// With no entries the stream is the bare `|HEADER=Icon storage` param block —

@@ -3599,6 +3599,50 @@ mod tests {
         /// `write_pcblib` authors a stack and reports it back, and a courtyard
         /// primitive on the alias layer lands on the declared pair's layer.
         #[test]
+        fn standalone_and_paired_dimensions_keep_their_numeric_kinds_across_an_echo() {
+            let dir = test_temp_dir();
+            let server = create_test_server(dir.path());
+            let mut layer = json!({"layer_number":21,"kind":"Dimensions Legacy","name":"Drawing"});
+            for name in ["First.PcbLib", "Again.PcbLib"] {
+                let file = dir.path().join(name);
+                let write = server.call_write_pcblib(&json!({
+                    "filepath": file, "mechanical_layers":[layer],
+                    "layer_pairs":[{"name":"Dimensions","kind":"Dimensions","top_layer":22,"bottom_layer":23}],
+                    "footprints":[{"name":"TEST","pads":[{"x":0,"y":0,"width":1,"height":1,"designator":"1"}]}]
+                }));
+                assert!(!write.is_error, "{}", get_result_text(&write));
+                let read =
+                    parse_result_json(&server.call_get_layer_pairs(&json!({"filepath":file})));
+                let stored = read["mechanical_layers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|l| l["number"] == 21)
+                    .unwrap();
+                assert_eq!(stored["kind"], "Dimensions");
+                layer = json!({"layer_number":stored["number"],"name":stored["name"],"kind":stored["kind"]});
+
+                let mut cfb = cfb::open(&file).unwrap();
+                let raw = crate::altium::read_stream_opt(&mut cfb, "Library/LayerKindMapping/Data")
+                    .unwrap();
+                // 4-byte length, UTF-16 version, signature and count, then pairs of u32s.
+                let start = 12 + u32::from_le_bytes(raw[..4].try_into().unwrap()) as usize;
+                let table: std::collections::BTreeMap<_, _> = raw[start..]
+                    .chunks_exact(8)
+                    .map(|p| {
+                        (
+                            u32::from_le_bytes(p[..4].try_into().unwrap()),
+                            u32::from_le_bytes(p[4..].try_into().unwrap()),
+                        )
+                    })
+                    .collect();
+                for (n, kind) in [(21, 15), (22, 16), (23, 17)] {
+                    assert_eq!(table[&(0x0400_0000 + n)], kind, "{name} M{n}");
+                }
+            }
+        }
+
+        #[test]
         fn get_layer_pairs_reports_declared_sides_and_standalone_types() {
             let dir = test_temp_dir();
             let server = create_test_server(dir.path());

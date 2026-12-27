@@ -4018,7 +4018,13 @@ pub fn parse_mechanical_layers(
             .get("enabled")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let kind = layer_kind_token(entry.get("kind").and_then(Value::as_str), &name, &context)?;
+        // get_layer_pairs returns the stored token. On a standalone layer
+        // bare Dimensions is the legacy type (15). A pair resolves the
+        // same friendly name to DimensionsTop/Bottom (16 and 17).
+        let kind = match entry.get("kind").and_then(Value::as_str) {
+            Some(raw) if raw.trim().eq_ignore_ascii_case("Dimensions") => "Dimensions".to_string(),
+            raw => layer_kind_token(raw, &name, &context)?,
+        };
         // Two declarations for one mechanical layer would fight over its name
         // and Layer Type, with the last one silently winning.
         if let Some(earlier) = out

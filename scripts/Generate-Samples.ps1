@@ -113,6 +113,7 @@ Write-Host "Authoring sample libraries..."
 # A direct launch keeps the pipe literal and gives us the process we own.
 $argument = '-RScriptingSystem:RunScript(ProjectName="' + $PrjScr + '"|ProcName="GenerateSamples>' + $EntryPoint + '")'
 $app = Start-Process -FilePath $AltiumExe -ArgumentList $argument -WindowStyle Hidden -PassThru
+Write-Host "Altium process $($app.Id)"
 try {
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     while (-not (Test-Path -LiteralPath $ResponseFile) -and (Get-Date) -lt $deadline) {
@@ -142,7 +143,10 @@ finally {
         $app.Refresh()
         [void]$app.CloseMainWindow()
         if (-not $app.WaitForExit(15000)) {
-            Write-Warning "Altium process $($app.Id) is still open. Check for a prompt."
+            Write-Warning "Check Altium process $($app.Id) for a prompt."
         }
     }
+}
+if (-not $KeepAltiumOpen -and -not $app.HasExited) {
+    throw "Altium process $($app.Id) did not close."
 }

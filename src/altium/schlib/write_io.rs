@@ -272,10 +272,13 @@ impl SchLib {
             .collect();
         let mut first = std::collections::HashMap::new();
         let conflicting = entries.iter().any(|&(name, data, _)| {
-            name.is_empty() || first.insert(name, data).is_some_and(|other| other != data)
+            name.is_empty()
+                || first
+                    .insert(storage::icon_key(name), (name, data))
+                    .is_some_and(|other| other != (name, data))
         });
         if !conflicting {
-            entries.retain(|(name, _, _)| first.remove(name).is_some());
+            entries.retain(|(name, _, _)| first.remove(&storage::icon_key(name)).is_some());
         }
         storage::encode_icon_storage(&entries)
     }

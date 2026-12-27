@@ -23,17 +23,17 @@ field. The fix is always to enrich them (see the workflow below).
 
 - `scripts/Generate-Samples.ps1` — launches Altium headless (RunScript CLI), runs the
   DelphiScript, copies the authored libraries into `scripts/samples/`.
-- `scripts/Watch-AltiumDialog.ps1` — run alongside the generator. A compile error or
-  a native crash opens a modal dialog that, headless, would just sit there until the
-  7-minute timeout; this catches it, prints the offending identifier and kills
-  Altium. It is what makes batching several unproven names into one run safe.
+- `scripts/Watch-AltiumDialog.ps1` reports modal errors. For the extended
+  samples, pass `-Extended` to both scripts. To watch a particular run,
+  pass `-AltiumProcessId` with the process ID printed by the generator.
+  The generator closes only the instance it launched.
 - `scripts/altium/generate/GenerateSamples.pas` — the **authoring logic** (editable here;
   DelphiScript). Header declares it *iterative by design*: generate → read back → add the next
   feature → regenerate, until coverage is complete.
 - **Standing workflow:** when a read test needs a feature the goldens don't carry, extend the
   `.pas`, run `python scripts/altium/generate/preflight_names.py` and reduce it to **one**
-  unproven interface (one bad identifier aborts the whole script compile), kill any stale
-  `X2` process, regenerate locally, commit the binaries, then write **exact** (non-guarded)
+  unproven interface (one bad identifier aborts the whole script compile), save any work,
+  close Altium, regenerate locally, commit the binaries, then write **exact** (non-guarded)
   assertions against the authored values. No tolerant or skipping tests.
 - **Documented negatives:** when Altium does not persist an authored property, record the
   negative in the `.pas` next to the helper so it is not retried blindly, and mark the row
