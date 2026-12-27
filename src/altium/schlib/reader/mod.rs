@@ -179,6 +179,8 @@ enum Slot {
     DatafileLink(usize),
     /// That link's `RECORD=48` implementation.
     Implementation(usize),
+    /// Path kind and the starting point of its next compatibility record.
+    Path(u32, usize),
     /// Anything else.
     Other,
 }
@@ -204,7 +206,10 @@ fn parse_owned_or_text_record(
         (Some("46"), Some(Slot::Model(f))) => return Ok(Slot::DatafileLink(f)),
         (Some("48"), Some(Slot::Model(f))) => return Ok(Slot::Implementation(f)),
         (Some("45" | "46" | "48"), _)
-        | (_, None | Some(Slot::Other | Slot::Model(_) | Slot::ImplementationList)) => {}
+        | (
+            _,
+            None | Some(Slot::Other | Slot::Model(_) | Slot::ImplementationList | Slot::Path(..)),
+        ) => {}
         (_, Some(Slot::Pin(p))) => {
             symbol.pins[p].owned_records.push(record_segments(text));
             return Ok(Slot::Other);
@@ -225,6 +230,11 @@ fn parse_owned_or_text_record(
     let models = symbol.footprints.len();
     let primitives = symbol.primitive_order.len();
     let id = record.and_then(|s| s.parse().ok());
+    if let Some(kind @ (6 | 7)) = id {
+        if props.get("ignoreonload").is_some_and(|v| v == "T") {
+            return path_continuation(symbol, slots.last(), kind, &props).ok_or(id);
+        }
+    }
     // Only one component header and one designator can be reproduced.
     let duplicate = (id == Some(1) && !symbol.header_params.is_empty())
         || (id == Some(34) && !symbol.designator_params.is_empty());
@@ -232,11 +242,48 @@ fn parse_owned_or_text_record(
     match id {
         Some(45) if symbol.footprints.len() > models => Ok(Slot::Model(models)),
         Some(44) => Ok(Slot::ImplementationList),
+        Some(kind @ (6 | 7))
+            if symbol.primitive_order.len() > primitives
+                && props.contains_key("extralocationcount") =>
+        {
+            Ok(Slot::Path(kind, super::PATH_LIMIT - 1))
+        }
         Some(1 | 34) if !duplicate => Ok(Slot::Other),
         // Every successfully parsed content record appends its kind.
         _ if symbol.primitive_order.len() > primitives => Ok(Slot::Other),
         _ => Err(id),
     }
+}
+
+/// AD24 stores the whole path on its first record, then repeats the tail
+/// in overlapping runs for older readers. Keep their physical slots for
+/// `OwnerIndex`. Refuse a rewrite if a copy disagrees with the main path.
+fn path_continuation(
+    symbol: &Symbol,
+    last: Option<&Slot>,
+    kind: u32,
+    props: &HashMap<String, String>,
+) -> Option<Slot> {
+    let &Slot::Path(previous, start) = last? else {
+        return None;
+    };
+    if previous != kind {
+        return None;
+    }
+    let (points, uid) = if kind == 6 {
+        let line = symbol.polylines.last()?;
+        (&line.points, line.unique_id.as_ref())
+    } else {
+        let polygon = symbol.polygons.last()?;
+        (&polygon.points, polygon.unique_id.as_ref())
+    };
+    let end = (start + super::PATH_LIMIT).min(points.len());
+    if uid? != props.get("uniqueid")?
+        || parsers::read_vertices(props, 2, "continuation")? != points.get(start..end)?
+    {
+        return None;
+    }
+    Some(Slot::Path(kind, end - 1))
 }
 
 /// Parses a text record (pipe-delimited key=value pairs) on its own, outside

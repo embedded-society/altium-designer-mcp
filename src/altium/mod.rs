@@ -563,13 +563,17 @@ pub fn fold_ansi_widened(text: &str) -> Option<String> {
     fold_ansi_widened_page(text).map(|(real, _)| real)
 }
 
+/// Single-byte ANSI pages in preference order for recovering scripted text.
+pub(crate) const WIDENING_PAGES: [u32; 10] =
+    [1252, 1250, 1251, 1253, 1254, 1255, 1256, 1257, 1258, 874];
+
 /// [`fold_ansi_widened`], with the code page that did the widening.
 #[must_use]
 pub fn fold_ansi_widened_page(text: &str) -> Option<(String, u32)> {
     if text.is_ascii() {
         return None;
     }
-    for code_page in [1252, 1250, 1251, 1253, 1254, 1255, 1256, 1257, 1258, 874] {
+    for code_page in WIDENING_PAGES {
         let Some(enc) = ansi_encoding_for(code_page) else {
             continue;
         };

@@ -257,3 +257,99 @@ fn anything_else_gives_none() {
     cut.truncate(cut.len() / 2);
     assert_eq!(model_extent(&cut, 0.0), None);
 }
+
+#[test]
+fn polygon_loops_polylines_and_both_spline_encodings_bound_the_model() {
+    for entity in [
+        "POLY_LOOP('',(#1,#2,#3))",
+        "POLYLINE('',(#1,#2,#3))",
+        "B_SPLINE_CURVE('',2,(#1,#2,#3),.UNSPECIFIED.,.F.,.F.)",
+        "(B_SPLINE_CURVE(2,(#1,#2,#3),.UNSPECIFIED.,.F.,.F.) REPRESENTATION_ITEM(''))",
+    ] {
+        let data = step(&format!(
+            "#1=CARTESIAN_POINT('',(1.,2.,3.));
+             #2=CARTESIAN_POINT('',(8.,-3.,6.));
+             #3=CARTESIAN_POINT('',(3.,7.,-4.));
+             #4={entity};
+             #5=SHAPE_REPRESENTATION('',(#4),#90);"
+        ));
+        assert_extent(model_extent(&data, 0.0), [1., -3., -4.], [8., 7., 6.]);
+        assert_extent(model_extent(&data, 90.0), [-7., 1., -4.], [3., 8., 6.]);
+    }
+}
+
+#[test]
+fn optional_extent_rejects_bad_geometry_without_losing_other_edges() {
+    assert!(model_extent(&step(BOX_EDGE), f64::NAN).is_none());
+    for tail in ["/* unfinished", "#1=CARTESIAN_POINT('',(9.,9.,9.));"] {
+        assert!(model_extent(&step(&format!("{BOX_EDGE}{tail}")), 0.0).is_none());
+    }
+    for invalid in ["(1.,2.)", "(1.,$,2.)"] {
+        let data = step(&BOX_EDGE.replace("(3.,4.,5.)", invalid));
+        assert_extent(model_extent(&data, 0.0), [-1., -2., 0.], [-1., -2., 0.]);
+        let text =
+            format!("{BOX_EDGE}#30=DIRECTION('',{invalid});#31=AXIS2_PLACEMENT_3D('',#1,#30,$);");
+        let entities = parse_data(std::str::from_utf8(&step(&text)).unwrap()).unwrap();
+        assert!(entities.placement(31).is_none());
+    }
+    let text = format!("{BOX_EDGE}#20=AXIS2_PLACEMENT_3D('',#1,#8,$);");
+    let entities = parse_data(std::str::from_utf8(&step(&text)).unwrap()).unwrap();
+    let frame = entities.placement(20).unwrap();
+    for (got, expected) in frame.apply([1., 2., 3.]).into_iter().zip([2., -1., 2.]) {
+        assert!((got - expected).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn conversion_based_units_use_the_supplied_factor_or_fall_back_to_mm() {
+    for (factor, scale) in [
+        ("25.4", 25.4),
+        ("LENGTH_MEASURE(25.4)", 25.4),
+        ("LENGTH_MEASURE($)", 1.0),
+        ("$", 1.0),
+    ] {
+        let data = step(&format!(
+            "{BOX_EDGE}
+            #90=GLOBAL_UNIT_ASSIGNED_CONTEXT((#91));
+            #91=( LENGTH_UNIT() NAMED_UNIT(*) CONVERSION_BASED_UNIT('INCH',#92) );
+            #92=LENGTH_MEASURE_WITH_UNIT({factor},#93);
+            #93=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );"
+        ));
+        assert_extent(
+            model_extent(&data, 0.0),
+            [-scale, -2. * scale, 0.],
+            [3. * scale, 4. * scale, 5. * scale],
+        );
+    }
+}
+
+#[test]
+fn an_unplaced_mapped_part_invalidates_the_box_instead_of_skipping_it() {
+    // A valid item at the root must not hide a missing target placement.
+    let model = step(&format!(
+        "{BOX_EDGE}
+        #20=SHAPE_REPRESENTATION('',(#3,#50),#90);
+        #50=MAPPED_ITEM('',#51,#53);
+        #51=REPRESENTATION_MAP(#52,#10);
+        #52=AXIS2_PLACEMENT_3D('',#1,$,$);"
+    ));
+    assert!(model_extent(&model, 0.0).is_none());
+}
+
+#[test]
+fn broken_curve_metadata_preserves_valid_vertex_bounds() {
+    for record in [
+        "#12=SURFACE_CURVE('',#12,$,$);",
+        "#12=CIRCLE('',#99,10.);",
+        "#12=(REPRESENTATION_ITEM('') CURVE());",
+    ] {
+        let data = step(&format!(
+            "{BOX_EDGE}
+            {record}
+            #13=EDGE_CURVE('',#3,#4,#12,.T.);
+            #14=SHAPE_REPRESENTATION('',(#10,#13),#90);
+            #15=REPRESENTATION_RELATIONSHIP('','',$,$);"
+        ));
+        assert_extent(model_extent(&data, 0.0), [-1., -2., 0.], [3., 4., 5.]);
+    }
+}

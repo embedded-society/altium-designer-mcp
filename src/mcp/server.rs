@@ -1390,6 +1390,45 @@ mod tests {
     };
 
     #[test]
+    fn message_errors_leave_the_server_available_for_negotiation() {
+        let dir = test_temp_dir();
+        let mut server = create_test_server(dir.path());
+        assert_eq!(server.negotiated_protocol_version(), None);
+        for (request, code) in [
+            ("{", -32700),
+            (r#"{"jsonrpc":"2.0","id":8,"method":""}"#, -32600),
+            (r#"{"jsonrpc":"2.0","id":9,"method":"undefined"}"#, -32601),
+        ] {
+            let reply = server.handle_message_text(request).unwrap();
+            let value: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(value["error"]["code"], code);
+            assert_eq!(server.state(), ServerState::AwaitingInit);
+        }
+        let request = r#"{"jsonrpc":"2.0","id":10,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{}}}"#;
+        let reply = server.handle_message_text(request).unwrap();
+        assert_eq!(server.negotiated_protocol_version(), Some("2024-11-05"));
+        assert!(reply.contains("2024-11-05"));
+    }
+
+    #[test]
+    fn nested_schema_bounds_keep_the_argument_path_and_untyped_numbers() {
+        let schema = json!({"properties":{"parts":{"type":"array","items":{"properties":{
+            "mode":{"type":["integer","null"], "maximum":2}, "value":{}
+        }}}}});
+        let mut input = json!({"parts":[{"mode":null},{"mode":3.0,"value":2.0}]});
+        canonicalise_integers(&mut input, &schema);
+        assert_eq!(input["parts"][1]["mode"].as_i64(), Some(3));
+        assert!(input["parts"][1]["value"].is_f64());
+        let message = check_value_against_schema(&input, &schema, "request").unwrap_err();
+        assert!(
+            message.contains("request.parts[1].mode") && message.contains("at most 2"),
+            "{message}"
+        );
+        input["parts"][1]["mode"] = json!(2);
+        check_value_against_schema(&input, &schema, "request").unwrap();
+    }
+
+    #[test]
     fn server_initial_state() {
         let server = McpServer::new(vec![PathBuf::from(".")]);
         assert_eq!(server.state(), ServerState::AwaitingInit);

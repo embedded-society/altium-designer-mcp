@@ -22,20 +22,26 @@
 
 const
     OUT_DIR = 'C:\Users\Public\altium_designer_mcp\samples\';
+    EXT_DIR = 'C:\Users\Public\altium_designer_mcp\samples\extended\';
 
 // Writes a one-line JSON status the wrapper polls for.
-procedure WriteResponse(const Status : String; const Detail : String);
+procedure WriteStatus(const Folder : String; const Status : String; const Detail : String);
 var
     sl : TStringList;
 begin
     sl := TStringList.Create;
     try
         sl.Text := '{"status":"' + Status + '","detail":"' + Detail + '"}';
-        if not DirectoryExists(OUT_DIR) then ForceDirectories(OUT_DIR);
-        sl.SaveToFile(OUT_DIR + 'generate_response.json');
+        if not DirectoryExists(Folder) then ForceDirectories(Folder);
+        sl.SaveToFile(Folder + 'generate_response.json');
     finally
         sl.Free;
     end;
+end;
+
+procedure WriteResponse(const Status : String; const Detail : String);
+begin
+    WriteStatus(OUT_DIR, Status, Detail);
 end;
 
 { Adds one SMD pad to a footprint at (X, 0) mils with the given TShape, size and name.
@@ -3828,6 +3834,186 @@ begin
     // IServerDocument has no DoFileSaveAs; use DoSafeChangeFileNameAndSave.
     Doc.SetModified(True);
     Doc.DoSafeChangeFileNameAndSave(OUT_DIR + 'symbols.SchLib', 'SCHLIB');
+end;
+
+{ Supplemental goldens. Exercise every mechanical layer with every
+  supported layered footprint primitive, including both sides of M16/M17. }
+procedure GenerateLayerMatrix;
+var
+    Lib : IPCB_Library;
+    Comp, DefFP : IPCB_LibComponent;
+    Doc : IServerDocument;
+    I, Lyr : Integer;
+begin
+    Doc := CreateNewDocumentFromDocumentKind('PCBLIB');
+    Lib := PCBServer.GetCurrentPCBLibrary;
+    DefFP := Lib.CurrentComponent;
+    for I := 1 to 32 do
+    begin
+        Comp := PCBServer.CreatePCBLibComp;
+        Comp.Name := 'MECH_' + IntToStr(I);
+        Lib.RegisterComponent(Comp);
+        Lyr := LayerUtils.MechanicalLayer(I);
+        PCBServer.PreProcess;
+        try
+            AddTrack(Comp, -50, 0, 50, 0, 10, Lyr);
+            AddArc(Comp, 0, 60, 20, 0, 180, 10, Lyr);
+            AddText(Comp, 0, 100, 'M' + IntToStr(I), 50, 0, Lyr);
+            AddFill(Comp, -50, 140, 50, 160, Lyr, 0);
+            AddRegionBox(Comp, -50, 180, 50, 220, Lyr);
+            AddPadOnLayer(Comp, 100, 0, 'M', Lyr);
+            AddExtrudedBoxOnLayer(Comp, 100, 100, 40, 40, 20, Lyr);
+        finally
+            PCBServer.PostProcess;
+        end;
+    end;
+    Lib.CurrentComponent := Comp;
+    if DefFP <> nil then
+    begin
+        Lib.DeRegisterComponent(DefFP);
+        Lib.RemoveComponent(DefFP);
+    end;
+    Lib.Board.ViewManager_FullUpdate;
+    Doc.SetModified(True);
+    Doc.DoSafeChangeFileNameAndSave(EXT_DIR + 'footprints.PcbLib', 'PCBLIB');
+end;
+
+{ A regular polygon and a sawtooth polyline. A following arc exposes any
+  accidental advance of IndexInSheet for a compatibility record. }
+procedure AddPaths(Comp : ISch_Component; Corners : Integer; Steps : Integer);
+var
+    Pol : ISch_Polygon;
+    PL : ISch_Polyline;
+    I : Integer;
+    Angle : Double;
+begin
+    Pol := SchServer.SchObjectFactory(ePolygon, eCreate_Default);
+    Pol.ClearAllVertices;
+    for I := 1 to Corners do
+    begin
+        Angle := 6.283185307179586 * (I - 1) / Corners;
+        Pol.InsertVertex(I);
+        Pol.Vertex[I] := Point(MilsToCoord(Round(500 * Cos(Angle))), MilsToCoord(Round(500 * Sin(Angle))));
+    end;
+    Pol.LineWidth := eSmall;
+    Pol.Color := $000000;
+    Pol.AreaColor := $00B0FFFF;
+    Pol.IsSolid := True;
+    Pol.OwnerPartId := 1;
+    Pol.OwnerPartDisplayMode := 0;
+    Comp.AddSchObject(Pol);
+    SchServer.RobotManager.SendMessage(Comp.I_ObjectAddress, c_BroadCast, SCHM_PrimitiveRegistration, Pol.I_ObjectAddress);
+
+    PL := SchServer.SchObjectFactory(ePolyline, eCreate_Default);
+    PL.ClearAllVertices;
+    for I := 1 to Steps do
+    begin
+        PL.InsertVertex(I);
+        PL.Vertex[I] := Point(MilsToCoord((I - 1) * 10), MilsToCoord(((I - 1) mod 3) * 10));
+    end;
+    PL.LineWidth := eSmall;
+    PL.Color := $000000;
+    PL.OwnerPartId := 1;
+    PL.OwnerPartDisplayMode := 0;
+    Comp.AddSchObject(PL);
+    SchServer.RobotManager.SendMessage(Comp.I_ObjectAddress, c_BroadCast, SCHM_PrimitiveRegistration, PL.I_ObjectAddress);
+    AddEllipticalArc(Comp, 240, 0, 50, 50, 0, 270, False, False);
+end;
+
+procedure GenerateSymbolMatrix;
+var
+    Doc : IServerDocument;
+    Lib : ISch_Lib;
+    Comp : ISch_Component;
+    Bez : ISch_Bezier;
+    I, J, Part, Mode : Integer;
+begin
+    Doc := CreateNewDocumentFromDocumentKind('SCHLIB');
+    Lib := SchServer.GetCurrentSchDocument;
+    Comp := Lib.CurrentSchComponent;
+    Comp.LibReference := 'WIDEDESIG';
+    Comp.Designator.Text := 'U?';
+    Comp.ComponentDescription := 'Wide pin designators';
+    Comp.PartCount := 1;
+    Comp.CurrentPartId := 1;
+    Comp.DisplayMode := 0;
+    AddPin(Comp, 0, eElectricInput, 'Ω1', 'CLK');
+    AddPin(Comp, -100, eElectricInput, '中2', 'DATA');
+    AddPin(Comp, -200, eElectricInput, 'Ω3', 'Δ');
+    AddPin(Comp, -300, eElectricInput, 'A4', 'ADDR');
+
+    Comp := NewSymbol(Lib, 'ARCZERO', 'Omitted, fractional and equal secondary radii', 1);
+    AddEllipticalArc(Comp, 0, 0, 50, 0, 0, 270, False, False);
+    AddEllipticalArc(Comp, 120, 0, 50, 5, 0, 270, False, False);
+    AddEllipticalArc(Comp, 240, 0, 50, 50, 0, 270, False, False);
+
+    Comp := NewSymbol(Lib, 'POLY63', 'Polygon with 63 vertices and a 104-point polyline', 1);
+    AddPaths(Comp, 63, 104);
+    for I := 49 to 51 do
+    begin
+        Comp := NewSymbol(Lib, 'PATH_' + IntToStr(I), 'First continuation boundary', 1);
+        AddPaths(Comp, I, I);
+    end;
+    for I := 98 to 100 do
+    begin
+        Comp := NewSymbol(Lib, 'PATH_' + IntToStr(I), 'Second continuation boundary', 1);
+        AddPaths(Comp, I, I);
+    end;
+
+    Comp := NewSymbol(Lib, 'ZPIC', 'Two images', 1);
+    AddImageEmbedded(Comp, -20, -20, 20, 20, EXT_DIR + 'embed.bmp');
+    AddImageEmbedded(Comp, 50, -20, 90, 20, EXT_DIR + 'other.bmp');
+    Comp := NewSymbol(Lib, 'APIC', 'Repeat a bitmap', 1);
+    AddImageEmbedded(Comp, -20, -20, 20, 20, EXT_DIR + 'embed.bmp');
+
+    Comp := NewSymbol(Lib, 'BEZIER10', 'Three joined cubic segments', 1);
+    Bez := SchServer.SchObjectFactory(eBezier, eCreate_Default);
+    Bez.ClearAllVertices;
+    for I := 1 to 10 do
+    begin
+        Bez.InsertVertex(I);
+        Bez.SetState_Vertex(I, Point(MilsToCoord(I * 20), MilsToCoord(((I mod 4) - 2) * 40)));
+    end;
+    Bez.LineWidth := eSmall;
+    Bez.Color := $000000;
+    Bez.OwnerPartId := 1;
+    Bez.OwnerPartDisplayMode := 0;
+    Comp.AddSchObject(Bez);
+    SchServer.RobotManager.SendMessage(Comp.I_ObjectAddress, c_BroadCast, SCHM_PrimitiveRegistration, Bez.I_ObjectAddress);
+
+    for J := 0 to 3 do
+    begin
+        Comp := NewSymbol(Lib, 'LABEL_' + IntToStr(J * 90), 'All nine anchors', 1);
+        for I := 0 to 8 do
+            AddLabel(Comp, 150 * (I mod 3), 150 * (I div 3), 'A' + IntToStr(I), I, J);
+    end;
+
+    Comp := NewSymbol(Lib, 'PARTMODES', 'Two parts with three views each', 2);
+    Comp.DisplayModeCount := 3;
+    for Mode := 0 to 2 do
+    begin
+        Comp.DisplayMode := Mode;
+        for Part := 1 to 2 do
+            AddPinDecor(Comp, -100 * Part, -100 * Mode, 200, eRotate180, eElectricInput,
+                        IntToStr(Part), 'P' + IntToStr(Part) + 'M' + IntToStr(Mode), Part,
+                        eNoSymbol, eNoSymbol, eNoSymbol, eNoSymbol);
+    end;
+    Comp.DisplayMode := 0;
+    Lib.CurrentSchComponent := Comp;
+    Lib.GraphicallyInvalidate;
+    Doc.SetModified(True);
+    Doc.DoSafeChangeFileNameAndSave(EXT_DIR + 'symbols.SchLib', 'SCHLIB');
+end;
+
+procedure RunExtended;
+begin
+    try
+        GenerateLayerMatrix;
+        GenerateSymbolMatrix;
+        WriteStatus(EXT_DIR, 'ok', 'generated extended footprints.PcbLib and symbols.SchLib');
+    except
+        WriteStatus(EXT_DIR, 'error', 'exception during extended generation (see Altium)');
+    end;
 end;
 
 { Opens a library previously saved to the bridge dir and resaves it through

@@ -47,6 +47,213 @@ fn pin_by_designator<'a>(symbol: &'a Symbol, designator: &str) -> &'a Pin {
         .unwrap_or_else(|| panic!("{}: no pin with designator {designator:?}", symbol.name))
 }
 
+/// Altium 24.5.2 confirmed the three radii on reopening the native file.
+/// The long shapes each count once, despite their compatibility records.
+#[test]
+fn extended_schlib_survives_an_append() {
+    let mut lib = SchLib::open(sample("extended/symbols.SchLib")).unwrap();
+    lib.ensure_complete().unwrap();
+    lib.add(Symbol::new("UNRELATED"));
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("extended.SchLib");
+    lib.save(&copy).unwrap();
+    let after = SchLib::open(&copy).unwrap();
+    after.ensure_complete().unwrap();
+
+    for library in [&lib, &after] {
+        let wide = library.get("WIDEDESIG").unwrap();
+        for (number, name) in [("Ω1", "CLK"), ("中2", "DATA"), ("Ω3", "Δ"), ("A4", "ADDR")] {
+            assert_eq!(pin_by_designator(wide, number).name, name);
+        }
+        let arcs = &library.get("ARCZERO").unwrap().elliptical_arcs;
+        assert_eq!(arcs.len(), 3);
+        for (arc, radius) in arcs.iter().zip([0.0, 0.5, 5.0]) {
+            assert!(approx_eq(arc.secondary_radius, radius));
+        }
+        let body = library.get("POLY63").unwrap();
+        assert_eq!(
+            body.primitive_order,
+            [
+                SchPrimitiveKind::Polygon,
+                SchPrimitiveKind::Polyline,
+                SchPrimitiveKind::EllipticalArc,
+                SchPrimitiveKind::Parameter,
+            ]
+        );
+        assert_eq!(body.parameters[0].name, "Comment");
+        let polygon = &body.polygons[0].points;
+        assert_eq!(polygon.len(), 63);
+        assert_eq!(polygon[50], (13.5, -48.1));
+        assert_eq!(polygon[62], (49.8, -5.0));
+        let line = &body.polylines[0].points;
+        assert_eq!(line.len(), 104);
+        for (i, &point) in (0..104).zip(line) {
+            assert_eq!(point, (f64::from(i), f64::from(i % 3)));
+        }
+    }
+}
+
+#[test]
+fn editing_to_an_integer_drops_fractional_keys_in_any_case() {
+    let mut lib = SchLib::open(sample("extended/symbols.SchLib")).unwrap();
+    let polygon = &mut lib.get_mut("POLY63").unwrap().polygons[0];
+    for (original, renamed) in [
+        ("EX51_Frac", "EX51_FRAC"),
+        ("EY51_Frac", "ey51_fRaC"),
+        ("X2_Frac", "x2_FRAC"),
+    ] {
+        let field = polygon
+            .raw_params
+            .iter_mut()
+            .find(|(k, _)| k == original)
+            .unwrap();
+        field.0 = renamed.to_string();
+    }
+    polygon.points[50] = (13., -48.);
+    polygon.points[1].0 = 0.;
+    let expected = polygon.points.clone();
+    let mut out = std::io::Cursor::new(Vec::new());
+    lib.write(&mut out).unwrap();
+    let after = SchLib::read(out).unwrap();
+    after.ensure_complete().unwrap();
+    assert_eq!(after.get("POLY63").unwrap().polygons[0].points, expected);
+}
+
+#[test]
+fn extending_a_path_without_an_id_assigns_one_shared_identity() {
+    let mut lib = SchLib::open(sample("extended/symbols.SchLib")).unwrap();
+    let body = lib.get_mut("PATH_49").unwrap();
+    let line = &mut body.polylines[0];
+    line.unique_id = None;
+    line.raw_params
+        .retain(|(k, _)| !k.eq_ignore_ascii_case("UniqueID"));
+    assert!(!line.raw_params.is_empty());
+    line.points.extend([(49., 0.), (50., 1.)]);
+    let expected = line.points.clone();
+    let mut out = std::io::Cursor::new(Vec::new());
+    lib.write(&mut out).unwrap();
+    let after = SchLib::read(out).unwrap();
+    after.ensure_complete().unwrap();
+    let lines = &after.get("PATH_49").unwrap().polylines;
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].unique_id.is_some());
+    assert_eq!(lines[0].points, expected);
+}
+
+#[test]
+fn shortening_a_native_path_removes_the_old_tail_and_compatibility_copies() {
+    let mut lib = SchLib::open(sample("extended/symbols.SchLib")).unwrap();
+    let body = lib.get_mut("POLY63").unwrap();
+    body.polygons[0].points.truncate(3);
+    body.polylines[0].points.truncate(51);
+    body.polylines[0].points[50] = (1.25, -5.5);
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("edited.SchLib");
+    lib.save(&copy).unwrap();
+    let reopened = SchLib::open(&copy).unwrap();
+    reopened.ensure_complete().unwrap();
+    let body = reopened.get("POLY63").unwrap();
+    assert_eq!(body.polygons.len(), 1);
+    assert_eq!(body.polygons[0].points.len(), 3);
+    assert_eq!(body.polylines.len(), 1);
+    assert_eq!(body.polylines[0].points.len(), 51);
+    assert_eq!(body.polylines[0].points[50], (1.25, -5.5));
+}
+
+#[test]
+fn extended_paths_straddle_both_compatibility_boundaries() {
+    let lib = SchLib::open(sample("extended/symbols.SchLib")).unwrap();
+    lib.ensure_complete().unwrap();
+    assert_eq!(lib.len(), 17);
+    for n in [49_usize, 50, 51, 98, 99, 100] {
+        let symbol = lib.get(&format!("PATH_{n}")).unwrap();
+        assert_eq!(symbol.polygons.len(), 1);
+        assert_eq!(symbol.polylines.len(), 1);
+        assert_eq!(symbol.elliptical_arcs.len(), 1);
+        assert_eq!(symbol.polygons[0].points.len(), n);
+        assert_eq!(symbol.polylines[0].points.len(), n);
+        for i in 0..n {
+            let step = i32::try_from(i).unwrap();
+            assert_eq!(
+                symbol.polylines[0].points[i],
+                (f64::from(step), f64::from(step % 3))
+            );
+            let angle =
+                std::f64::consts::TAU * f64::from(step) / f64::from(i32::try_from(n).unwrap());
+            let (x, y) = symbol.polygons[0].points[i];
+            assert!(
+                approx_eq(x, (angle.cos() * 500.0).round() / 10.0),
+                "x{i} of {n}"
+            );
+            assert!(
+                approx_eq(y, (angle.sin() * 500.0).round() / 10.0),
+                "y{i} of {n}"
+            );
+        }
+    }
+}
+
+#[test]
+fn extended_symbols_preserve_all_anchors_views_and_curve_segments() {
+    let lib = SchLib::open(sample("extended/symbols.SchLib")).unwrap();
+    for angle in [0, 90, 180, 270] {
+        let symbol = lib.get(&format!("LABEL_{angle}")).unwrap();
+        assert_eq!(symbol.labels.len(), 9);
+        for anchor in 0..9_u8 {
+            let label = symbol
+                .labels
+                .iter()
+                .find(|l| l.text == format!("A{anchor}"))
+                .unwrap();
+            assert_eq!(label.justification as u8, anchor);
+            assert!(approx_eq(label.rotation, f64::from(angle)));
+            assert!(approx_eq(label.x, 15.0 * f64::from(anchor % 3)));
+            assert!(approx_eq(label.y, 15.0 * f64::from(anchor / 3)));
+        }
+    }
+    let parts = lib.get("PARTMODES").unwrap();
+    assert_eq!((parts.part_count, parts.display_mode_count), (2, 3));
+    assert_eq!(parts.pins.len(), 6);
+    for part in 1..=2 {
+        for mode in 0..3 {
+            let pin = parts
+                .pins
+                .iter()
+                .find(|p| p.owner_part_id == part && p.owner_part_display_mode == mode)
+                .unwrap();
+            assert_eq!(pin.designator, part.to_string());
+            assert_eq!(pin.name, format!("P{part}M{mode}"));
+        }
+    }
+    let curves = &lib.get("BEZIER10").unwrap().beziers;
+    assert_eq!(curves.len(), 1);
+    assert_eq!(
+        curves[0].extra_points,
+        [
+            (10.0, -4.0),
+            (12.0, 0.0),
+            (14.0, 4.0),
+            (16.0, -8.0),
+            (18.0, -4.0),
+            (20.0, 0.0)
+        ]
+    );
+}
+
+#[test]
+fn extended_bitmap_references_resolve_to_the_correct_pixels() {
+    let lib = SchLib::open(sample("extended/symbols.SchLib")).unwrap();
+    lib.ensure_complete().unwrap();
+    let first = &lib.get("APIC").unwrap().images;
+    let pair = &lib.get("ZPIC").unwrap().images;
+    assert_eq!((first.len(), pair.len()), (1, 2));
+    let mut bmp = std::fs::read(sample("embed.bmp")).unwrap();
+    assert_eq!(first[0].image_data.as_ref(), Some(&bmp));
+    assert_eq!(pair[0].image_data.as_ref(), Some(&bmp));
+    bmp.swap(54, 56);
+    assert_eq!(pair[1].image_data.as_ref(), Some(&bmp));
+}
+
 #[test]
 fn samples_schlib_structure() {
     let lib = SchLib::open(sample("symbols.SchLib")).expect("failed to open symbols.SchLib");

@@ -135,12 +135,15 @@ pub(crate) fn write_binary_pin(
     // hold, with the `PinWideText` stream carrying it whole
     // (`manual/i18n5.SchLib`); a name a script authored keeps the UTF-8 bytes
     // Altium stored for it (`Pin::name_code_page`).
-    let name = if pin.name_code_page.is_some() {
-        pin.name.as_bytes().to_vec()
-    } else {
-        crate::altium::encode_ansi(&pin.name, crate::altium::current_ansi_encoding())
+    let identifier = |value: &str| {
+        if pin.name_code_page.is_some() {
+            value.as_bytes().to_vec()
+        } else {
+            crate::altium::encode_ansi(value, crate::altium::current_ansi_encoding())
+        }
     };
-    let designator = crate::altium::encode_windows1252(&pin.designator);
+    let name = identifier(&pin.name);
+    let designator = identifier(&pin.designator);
     let description = crate::altium::encode_windows1252(&pin.description);
     let swap_id_group = crate::altium::encode_windows1252(&pin.swap_id_group);
     let part_and_sequence = crate::altium::encode_windows1252(&pin.part_and_sequence);
@@ -479,6 +482,7 @@ const MODELLED_RECORD_KEYS: &[&str] = &[
     "Location.Y",
     "Location.Y_Frac",
     "LocationCount",
+    "EXTRALOCATIONCOUNT",
     "Mirror",
     "Name",
     "%UTF8%Name",
@@ -523,13 +527,13 @@ const MODELLED_RECORD_KEYS: &[&str] = &[
 /// Whether `key` is one an encoder can emit: a vertex key (`X3`, `Y12`) or
 /// one of [`MODELLED_RECORD_KEYS`].
 fn is_modelled_record_key(key: &str) -> bool {
-    let vertex = key
-        .strip_prefix('X')
-        .or_else(|| key.strip_prefix('Y'))
-        .is_some_and(|rest| {
-            let rest = rest.strip_suffix("_Frac").unwrap_or(rest);
-            !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+    let axis = key.strip_prefix(['E', 'e']).unwrap_or(key);
+    let vertex = axis.strip_prefix(['X', 'x', 'Y', 'y']).is_some_and(|rest| {
+        let (number, valid) = rest.split_once('_').map_or((rest, true), |(n, suffix)| {
+            (n, suffix.eq_ignore_ascii_case("Frac"))
         });
+        valid && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+    });
     vertex
         || MODELLED_RECORD_KEYS
             .iter()
@@ -562,6 +566,9 @@ fn replay_record(canonical: &str, raw: &[(String, String)]) -> String {
             )
         })
         .collect();
+    // Extending an old shape without an ID creates companion records.
+    // Keep the new identity on the main record as well as on every copy.
+    let needs_id = canonical.iter().any(|(key, _)| key == "EXTRALOCATIONCOUNT");
     let parts = replay_fields(
         raw,
         &canonical,
@@ -575,7 +582,7 @@ fn replay_record(canonical: &str, raw: &[(String, String)]) -> String {
             // without one) is not invented on its behalf: the canonical
             // UniqueID here would be freshly generated, different on every
             // save.
-            !implicit && !name.eq_ignore_ascii_case("UniqueID")
+            !implicit && (needs_id || !name.eq_ignore_ascii_case("UniqueID"))
         },
     );
     format!("|{}", parts.join("|"))
@@ -1121,6 +1128,64 @@ fn encode_designator(symbol: &Symbol) -> String {
     replay_record(&format!("|{}", merged.join("|")), &symbol.designator_params)
 }
 
+/// AD24 gives the main record all vertices, with separate keys after
+/// vertex 50. Its compatibility copies each repeat the preceding endpoint.
+fn push_vertices(parts: &mut Vec<String>, points: &[(f64, f64)]) {
+    let count = points.len().min(super::PATH_LIMIT);
+    parts.push(format!("LocationCount={count}"));
+    for (i, &(x, y)) in points[..count].iter().enumerate() {
+        push_point(parts, i + 1, x, y);
+    }
+    if points.len() > count {
+        parts.push(format!("EXTRALOCATIONCOUNT={}", points.len() - count));
+        for (i, &(x, y)) in points.iter().enumerate().skip(count) {
+            push_coord(parts, &format!("EX{}", i + 1), x);
+            push_coord(parts, &format!("EY{}", i + 1), y);
+        }
+    }
+}
+
+/// A long path consumes a single content slot. All physical records
+/// carry the same identity and the -1 sheet-index sentinel.
+fn push_path_index(parts: &mut Vec<String>, index: usize, len: usize) {
+    // At exactly 50 vertices AD24 already writes -1, even though no
+    // compatibility record is necessary until vertex 51.
+    if len >= super::PATH_LIMIT {
+        parts.push("IndexInSheet=-1".into());
+    } else {
+        push_index_in_sheet(parts, index);
+    }
+}
+
+fn write_path(
+    data: &mut Vec<u8>,
+    canonical: &str,
+    raw: &[(String, String)],
+    points: &[(f64, f64)],
+) -> crate::altium::error::AltiumResult<()> {
+    write_text_record(data, &replay_record(canonical, raw))?;
+    if points.len() > super::PATH_LIMIT {
+        // Both path encoders put the style before the vertices and the
+        // optional line style extension and identity after them.
+        let (prefix, rest) = canonical
+            .split_once("|LocationCount=")
+            .expect("path vertex count");
+        let suffix = rest
+            .find("|LineStyleExt=")
+            .or_else(|| rest.find("|UniqueID="))
+            .expect("path identity");
+        let prefix = prefix.replacen("|IndexInSheet=-1", "|IndexInSheet=-1|IgnoreOnLoad=T", 1);
+        for start in ((super::PATH_LIMIT - 1)..points.len() - 1).step_by(super::PATH_LIMIT - 1) {
+            let end = (start + super::PATH_LIMIT).min(points.len());
+            let mut parts = vec![prefix.clone()];
+            push_vertices(&mut parts, &points[start..end]);
+            let record = parts.join("|") + &rest[suffix..];
+            write_text_record(data, &record)?;
+        }
+    }
+    Ok(())
+}
+
 /// Encodes a polyline record.
 ///
 /// Golden/`AltiumSharp` token order: `LineWidth`, then `LineStyle` /
@@ -1136,7 +1201,7 @@ fn encode_polyline(polyline: &Polyline, index: usize) -> String {
     if polyline.is_not_accessible {
         parts.push("IsNotAccesible=T".to_string());
     }
-    push_index_in_sheet(&mut parts, index);
+    push_path_index(&mut parts, index, polyline.points.len());
     parts.push(format!("OwnerPartId={}", polyline.owner_part_id));
     push_display_flags(&mut parts, polyline.display_flags);
     parts.push(format!("LineWidth={}", polyline.line_width));
@@ -1159,11 +1224,7 @@ fn encode_polyline(polyline: &Polyline, index: usize) -> String {
     if polyline.transparent {
         parts.push("Transparent=T".to_string());
     }
-    parts.push(format!("LocationCount={}", polyline.points.len()));
-
-    for (i, (x, y)) in polyline.points.iter().enumerate() {
-        push_point(&mut parts, i + 1, *x, *y);
-    }
+    push_vertices(&mut parts, &polyline.points);
 
     // A styled polyline carries the LineStyleExt companion after the vertices
     // (AltiumSharp's golden-derived placement), omitted when Solid.
@@ -1190,7 +1251,7 @@ fn encode_polygon(polygon: &Polygon, index: usize) -> String {
     if polygon.is_not_accessible {
         parts.push("IsNotAccesible=T".to_string());
     }
-    push_index_in_sheet(&mut parts, index);
+    push_path_index(&mut parts, index, polygon.points.len());
     parts.push(format!("OwnerPartId={}", polygon.owner_part_id));
     push_display_flags(&mut parts, polygon.display_flags);
     parts.push(format!("LineWidth={}", polygon.line_width));
@@ -1214,11 +1275,7 @@ fn encode_polygon(polygon: &Polygon, index: usize) -> String {
     if polygon.transparent {
         parts.push("Transparent=T".to_string());
     }
-    parts.push(format!("LocationCount={}", polygon.points.len()));
-
-    for (i, (x, y)) in polygon.points.iter().enumerate() {
-        push_point(&mut parts, i + 1, *x, *y);
-    }
+    push_vertices(&mut parts, &polygon.points);
 
     parts.push(format!(
         "UniqueID={}",
@@ -1809,14 +1866,28 @@ pub fn encode_data_stream(symbol: &Symbol) -> crate::altium::error::AltiumResult
                 &encode_line(&symbol.lines[index], index_counter),
                 &symbol.lines[index].raw_params,
             ),
-            SchPrimitiveKind::Polyline => replay_record(
-                &encode_polyline(&symbol.polylines[index], index_counter),
-                &symbol.polylines[index].raw_params,
-            ),
-            SchPrimitiveKind::Polygon => replay_record(
-                &encode_polygon(&symbol.polygons[index], index_counter),
-                &symbol.polygons[index].raw_params,
-            ),
+            SchPrimitiveKind::Polyline => {
+                let p = &symbol.polylines[index];
+                write_path(
+                    &mut data,
+                    &encode_polyline(p, index_counter),
+                    &p.raw_params,
+                    &p.points,
+                )?;
+                index_counter += 1;
+                continue;
+            }
+            SchPrimitiveKind::Polygon => {
+                let p = &symbol.polygons[index];
+                write_path(
+                    &mut data,
+                    &encode_polygon(p, index_counter),
+                    &p.raw_params,
+                    &p.points,
+                )?;
+                index_counter += 1;
+                continue;
+            }
             SchPrimitiveKind::Arc => replay_record(
                 &encode_arc(&symbol.arcs[index], index_counter),
                 &symbol.arcs[index].raw_params,

@@ -120,7 +120,7 @@ pub struct Pin {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frac: Option<PinFrac>,
 
-    /// The ANSI code page a script widened this pin's name through, as Altium
+    /// The ANSI code page a script widened the pin name and designator through, as Altium
     /// stored it: the binary record holds the name's UTF-8 bytes and the
     /// `PinWideText` entry those bytes read through this page (the golden's
     /// pins, scripted on a Windows-1250 machine, store `Résistance` as

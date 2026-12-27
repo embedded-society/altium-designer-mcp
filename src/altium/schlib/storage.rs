@@ -23,10 +23,9 @@
 //!
 //! Real AD24 names each `/Storage` entry with the image's **full file path**
 //! (the record's `FileName` value); `AltiumSharp`'s own writer uses the
-//! zero-based index instead. We follow real AD24 on write. On read the entry
-//! names are ignored entirely: payloads are matched to `EmbedImage=T` images
-//! **in order across all symbols**, exactly like `AltiumSharp`'s
-//! `ParseStorageImageData`.
+//! zero-based index instead. AD24 shares one payload between images with
+//! the same file name. Retain the names for lookup and the ordinals for
+//! libraries written with positional keys.
 //!
 //! # Byte-identity note
 //!
@@ -200,8 +199,13 @@ pub(super) fn start_stream(header_name: &str, count: usize) -> Vec<u8> {
 /// compressed bytes it was read with, reused while they still hold it.
 pub(super) type IconEntry<'a> = (&'a str, &'a [u8], Option<&'a [u8]>);
 
-/// Encodes the root `/Storage` stream for `entries`, one compressed entry per
-/// embedded image in global symbol order.
+/// Return the key as the compressed stream's Pascal reader sees it. The
+/// image record can carry Unicode even when this key narrows to '?'.
+pub(super) fn icon_key(name: &str) -> String {
+    crate::altium::decode_altium_text(&crate::altium::encode_windows1252(name))
+}
+
+/// Encodes the root `/Storage` stream for the named bitmaps in `entries`.
 ///
 /// With no entries the stream is the bare `|HEADER=Icon storage` param block —
 /// byte-identical to the pre-embedded-image writer output (no `Weight` key),
@@ -225,10 +229,7 @@ pub(super) fn encode_icon_storage(entries: &[IconEntry<'_>]) -> AltiumResult<Vec
     Ok(out)
 }
 
-/// Parses the root `/Storage` stream, returning each entry's decompressed
-/// image bytes in stream order. Entry names are ignored — `AltiumSharp`'s
-/// reader matches payloads to `EmbedImage=T` images purely by order — and
-/// malformed entries stop the walk.
+/// Test helper returning just the pixels and compressed bytes in stream order.
 ///
 /// # Errors
 ///
@@ -238,7 +239,19 @@ pub(super) fn parse_icon_storage(
     raw: &[u8],
     budget: &mut Budget,
 ) -> AltiumResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    read_icon_storage(raw, budget, &mut super::ReadWarnings::default())
+    Ok(
+        read_icon_storage(raw, budget, &mut super::ReadWarnings::default())?
+            .into_iter()
+            .map(|icon| (icon.data, icon.compressed))
+            .collect(),
+    )
+}
+
+#[derive(Default)]
+pub(super) struct Icon {
+    pub name: String,
+    pub data: Vec<u8>,
+    pub compressed: Vec<u8>,
 }
 
 /// Keep the slot of each failed payload, so a later picture can never
@@ -247,15 +260,19 @@ pub(super) fn read_icon_storage(
     raw: &[u8],
     budget: &mut Budget,
     warnings: &mut super::ReadWarnings,
-) -> AltiumResult<Vec<(Vec<u8>, Vec<u8>)>> {
+) -> AltiumResult<Vec<Icon>> {
     let mut payloads = Vec::new();
     let skipped = for_each_entry(
         raw,
         MAX_IMAGE_DECOMPRESSED,
         budget,
-        |ordinal, _name, payload, compressed| {
+        |ordinal, name, payload, compressed| {
             payloads.resize_with(ordinal, Default::default);
-            payloads.push((payload.to_vec(), compressed.to_vec()));
+            payloads.push(Icon {
+                name: name.into(),
+                data: payload.to_vec(),
+                compressed: compressed.to_vec(),
+            });
         },
     )?;
     if let Some(offset) = skipped {
@@ -323,8 +340,8 @@ mod tests {
         let images = read_icon_storage(&raw, &mut Budget::default(), &mut warnings).unwrap();
         assert_eq!(warnings.0.len(), 1);
         assert!(warnings.0[0].contains(&format!("byte {start}")));
-        assert!(images[0].0.is_empty());
-        assert_eq!(images[1].0, b"second");
+        assert!(images[0].data.is_empty());
+        assert_eq!(images[1].data, b"second");
     }
 
     #[test]

@@ -75,6 +75,22 @@ impl Default for Budget {
 }
 
 impl Budget {
+    /// Charge another in-memory copy of a shared image without counting
+    /// the compressed stream a second time.
+    pub(crate) fn account_copy(&mut self, bytes: usize) -> AltiumResult<()> {
+        let allowance = self
+            .base
+            .saturating_add(self.compressed.saturating_mul(self.ratio));
+        if bytes > allowance.saturating_sub(self.inflated) {
+            return Err(AltiumError::compression_error(
+                format!("Shared image copies exceed the library allowance of {allowance} bytes"),
+                None,
+            ));
+        }
+        self.inflated += bytes;
+        Ok(())
+    }
+
     /// A budget of `base` bytes, plus `ratio` times the compressed bytes read.
     pub const fn with_limits(base: usize, ratio: usize) -> Self {
         Self {

@@ -23,17 +23,17 @@ field. The fix is always to enrich them (see the workflow below).
 
 - `scripts/Generate-Samples.ps1` — launches Altium headless (RunScript CLI), runs the
   DelphiScript, copies the authored libraries into `scripts/samples/`.
-- `scripts/Watch-AltiumDialog.ps1` — run alongside the generator. A compile error or
-  a native crash opens a modal dialog that, headless, would just sit there until the
-  7-minute timeout; this catches it, prints the offending identifier and kills
-  Altium. It is what makes batching several unproven names into one run safe.
+- `scripts/Watch-AltiumDialog.ps1` reports modal errors. For the extended
+  samples, pass `-Extended` to both scripts. To watch a particular run,
+  pass `-AltiumProcessId` with the process ID printed by the generator.
+  The generator closes only the instance it launched.
 - `scripts/altium/generate/GenerateSamples.pas` — the **authoring logic** (editable here;
   DelphiScript). Header declares it *iterative by design*: generate → read back → add the next
   feature → regenerate, until coverage is complete.
 - **Standing workflow:** when a read test needs a feature the goldens don't carry, extend the
   `.pas`, run `python scripts/altium/generate/preflight_names.py` and reduce it to **one**
-  unproven interface (one bad identifier aborts the whole script compile), kill any stale
-  `X2` process, regenerate locally, commit the binaries, then write **exact** (non-guarded)
+  unproven interface (one bad identifier aborts the whole script compile), save any work,
+  close Altium, regenerate locally, commit the binaries, then write **exact** (non-guarded)
   assertions against the authored values. No tolerant or skipping tests.
 - **Documented negatives:** when Altium does not persist an authored property, record the
   negative in the `.pas` next to the helper so it is not retried blindly, and mark the row
@@ -44,6 +44,22 @@ field. The fix is always to enrich them (see the workflow below).
   component names and per-component primitive counts this reader finds in the goldens —
   the inverse of the fixture direction, so a primitive Altium quietly drops cannot hide
   behind "opened". `tests/golden_expectations.rs` keeps the expectations file current.
+
+## Extended matrix
+
+The [extended goldens](README.md#extended-goldens) add 32 footprints and 17
+symbols. Altium Designer 24.5.2 verified all component names and primitive
+counts in the originals, the extended pair and the MCP rewrites of that pair.
+The [extended expectations](extended/golden_expectations.json) record those
+counts. The Rust tests also compare each stream after a rewrite.
+
+The 224 footprint primitives cover every mechanical layer, including the
+named aliases on M2–M7 and the change in layer encoding between M16 and M17.
+The symbol tests cover the long-path boundaries, wide pin designators,
+named bitmap sharing, multiple parts and display modes, all 36 combinations
+of label anchor and rotation, joined cubic segments and a flat elliptical arc.
+An independent Altium reload returned secondary radii of 0, 50,000 and
+500,000 internal units for the three arcs in `ARCZERO`.
 
 ## Coverage map
 

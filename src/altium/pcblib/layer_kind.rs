@@ -280,6 +280,12 @@ pub fn parse_mechkind_parts(mechkind: &str) -> Option<(LayerKind, bool)> {
 /// `CourtyardTop` → 11), or `None` when the string carries no layer type.
 #[must_use]
 pub fn numeric_kind_from_mechkind(mechkind: &str) -> Option<u8> {
+    // At this point friendly names have been resolved. The stored token
+    // without a side means the legacy single layer. The pair uses
+    // DimensionsTop and DimensionsBottom.
+    if mechkind.trim().eq_ignore_ascii_case("Dimensions") {
+        return LayerKind::DimensionLegacy.numeric_kind_top();
+    }
     let (kind, bottom) = parse_mechkind_parts(mechkind)?;
     if bottom {
         kind.numeric_kind_bottom()
@@ -444,6 +450,70 @@ fn layer_number_to_layer(number: u8) -> Layer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_sides_of_every_pair_map_to_their_own_numbers() {
+        for (name, token, top, bottom) in [
+            ("Assembly", "Assembly", 1, 2),
+            ("Coating", "Coating", 5, 6),
+            ("Component Center", "ComponentCenter", 7, 8),
+            ("Component Outline", "ComponentOutline", 9, 10),
+            ("Courtyard", "Courtyard", 11, 12),
+            ("Designator", "Designator", 13, 14),
+            ("Dimensions", "Dimensions", 16, 17),
+            ("Glue Points", "GluePoints", 19, 20),
+            ("Gold-Plating", "GoldPlating", 21, 22),
+            ("Value", "Value", 23, 24),
+            ("3D Body", "3DBody", 26, 27),
+        ] {
+            let kind = LayerKind::parse(name).unwrap();
+            assert_eq!(kind.mechkind_top(), format!("{token}Top"));
+            assert_eq!(kind.mechkind_bottom(), format!("{token}Bottom"));
+            for (raw, side, expected) in [
+                (kind.mechkind_top(), false, top),
+                (kind.mechkind_bottom(), true, bottom),
+            ] {
+                assert_eq!(
+                    parse_mechkind_parts(&raw.to_ascii_lowercase()),
+                    Some((kind, side))
+                );
+                assert_eq!(numeric_kind_from_mechkind(raw), Some(expected), "{raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn single_layer_tokens_have_no_mirrored_kind() {
+        for (name, raw, id) in [
+            ("Board", "Board", 4),
+            ("Assembly Notes", "AssemblyNotes", 3),
+            ("Fab Notes", "FabNotes", 18),
+            ("Dimensions Legacy", "Dimensions", 15),
+            ("V-Cut", "VCut", 25),
+            ("Sheet", "Sheet", 29),
+            ("Route Tool Path", "RouteToolPath", 28),
+        ] {
+            let kind = LayerKind::parse(name).unwrap();
+            assert_eq!(kind.mechkind_top(), raw);
+            assert_eq!(numeric_kind_from_mechkind(raw), Some(id));
+            assert_eq!(kind.mechkind_bottom(), "");
+            assert_eq!(kind.numeric_kind_bottom(), None);
+        }
+    }
+
+    #[test]
+    fn both_aliases_resolve_across_the_whole_mechanical_stack() {
+        use super::super::writer::mechanical_number;
+        let (top, bottom) = pair_alias_layers("3D Body").unwrap();
+        for n in 1..=32 {
+            let pairs = [(top, bottom, n, 33 - n)];
+            assert_eq!(mechanical_number(resolve_pair_layer(top, &pairs)), Some(n));
+            assert_eq!(
+                mechanical_number(resolve_pair_layer(bottom, &pairs)),
+                Some(33 - n)
+            );
+        }
+    }
 
     #[test]
     fn parses_friendly_names_and_mechkinds() {

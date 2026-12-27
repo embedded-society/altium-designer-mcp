@@ -26,6 +26,42 @@ iterator, which skips a hidden `Comment`. Altium hands back a scripted non-Latin
 its widened form, which the harness decodes before comparing (`ConvertFrom-WireName.ps1`),
 so every name is asserted.
 
+## Extended goldens
+
+The [extended pair](extended/) covers boundary cases separately so a new
+matrix does not change identities in the original samples. From the repository
+root, with Altium closed, run the following in PowerShell.
+
+```powershell
+python scripts/altium/generate/preflight_names.py
+./scripts/Generate-Samples.ps1 -Extended
+$env:UPDATE_GOLDEN_EXPECTATIONS = '1'
+try { cargo test --locked --test golden_expectations }
+finally { Remove-Item -LiteralPath Env:UPDATE_GOLDEN_EXPECTATIONS }
+cargo test --locked --test samples_pcblib --test samples_schlib --test golden_fidelity
+```
+
+For an independent check, copy the two extended libraries into a temporary
+directory, keeping the file names. Run `scripts/Verify-Libraries.ps1` with
+those copies as `-Files` and `scripts/samples/extended/golden_expectations.json`
+as `-Expect`. Verify each pair separately because the verifier compares file
+names. Close the verification session without saving the copies.
+
+The extended [footprints](extended/footprints.PcbLib) put a pad, track, arc,
+fill, text string, region and extruded body on every mechanical layer from
+1 to 32. The 17 [symbols](extended/symbols.SchLib) include the following cases.
+
+| Symbol | What to check |
+|---|---|
+| `WIDEDESIG` | `Ω1`, `中2`, `Ω3` and `A4`, including a pin with both wide fields |
+| `ARCZERO` | Secondary radii 0, 0.5 and 5 for a primary radius of 5 |
+| `POLY63` | One 63-point polygon, one 104-point polyline and an arc at content index 2 |
+| `PATH_49` to `PATH_51`, `PATH_98` to `PATH_100` | The two boundaries at which AD24 adds compatibility records |
+| `APIC` and `ZPIC` | Three references to two distinct embedded bitmaps |
+| `BEZIER10` | Three cubic segments with shared endpoints |
+| `LABEL_0`, `LABEL_90`, `LABEL_180`, `LABEL_270` | All nine text anchors at each quarter turn |
+| `PARTMODES` | Two parts with a different pin caption in each of three display modes |
+
 ## NEVER open-and-save a committed golden in Altium
 
 An AD load+save cycle silently damages fixtures (measured 2026-08-16 by resaving
@@ -48,9 +84,8 @@ UI and are not exposed on the scripting interfaces; others needed a question set
 small probe script of their own. Those fixtures live in `manual/`, each made once — in the
 UI or by its probe — and committed as-is.
 
-**`Generate-Samples.ps1` never touches this folder** — it only copies its own outputs over
-the two top-level libraries. Equally, nothing regenerates these files: if one is deleted,
-it has to be rebuilt by hand from the recipe below.
+**`Generate-Samples.ps1` never touches this folder.** If a manual sample is
+deleted, rebuild it by hand from the recipe below.
 
 Every library here must come back byte-identical from a rewrite:
 `manual_pcblibs_survive_a_round_trip` and `manual_schlibs_survive_a_round_trip` in

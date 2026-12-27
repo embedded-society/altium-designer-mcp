@@ -9,8 +9,8 @@
 //!   so a pin sitting between grid points keeps its sub-unit remainder here.
 //! - **`PinSymbolLineWidth`** — a `SYMBOL_LINEWIDTH=N` parameter per pin whose
 //!   symbol line width is non-default.
-//! - **`PinWideText`** — a Unicode parameter block per pin whose name or
-//!   description leaves ASCII (`|NAME=<text>`, `|DESC=<text>`): the text's
+//! - **`PinWideText`** — a Unicode parameter block per pin whose name,
+//!   designator or description leaves ASCII (`NAME`, `DESIG`, `DESC`): the text's
 //!   authoritative wide form, since the binary record narrows it through the
 //!   writing machine's ANSI code page.
 //! - **`PinFunctionData`** — a Unicode parameter block per pin that has
@@ -134,8 +134,7 @@ pub(super) fn encode_pin_symbol_line_widths(
     Ok(Some(out))
 }
 
-/// Encodes the `PinWideText` stream: one entry per pin whose name leaves
-/// ASCII, keyed by pin ordinal, payload `[u32 len][UTF-16LE "|NAME=<name>"]`.
+/// Encodes the wide text of a pin, keyed by its original position.
 ///
 /// This stream is the pin name's authoritative wide form. The binary pin
 /// record narrows the name through the writing machine's ANSI code page, so a
@@ -143,28 +142,28 @@ pub(super) fn encode_pin_symbol_line_widths(
 /// stream's whole purpose. A name a script authored goes back widened through
 /// its code page, as Altium stored it (`Pin::name_code_page`).
 ///
-/// `NAME` is the only key the golden's 52 streams carry. `DESC` is the pin's
-/// description, the same way: Altium 365-exported symbols store a
-/// `|DESC=<text>` entry for a pin whose description leaves ASCII (`I²C`,
-/// `1-µF`), and the name alone otherwise. A pin needing both writes `NAME`
-/// first — no Altium-authored entry carrying both has been seen, so that
-/// order is this crate's choice. No other key is invented.
+/// AD24 writes a designator as `DESIG` after `NAME` or on its own
+/// (`extended/symbols.SchLib`). Altium 365 also uses `DESC` for descriptions.
 pub(super) fn encode_pin_wide_text(
     pins: &[Pin],
 ) -> crate::altium::error::AltiumResult<Option<Vec<u8>>> {
     let entries: Vec<(usize, String)> = pins
         .iter()
         .enumerate()
-        .filter(|(_, p)| !p.name.is_ascii() || !p.description.is_ascii())
+        .filter(|(_, p)| {
+            !p.name.is_ascii() || !p.designator.is_ascii() || !p.description.is_ascii()
+        })
         .map(|(i, p)| {
             let mut block = String::new();
-            if !p.name.is_ascii() {
-                let name = p.name_code_page.map_or_else(
-                    || p.name.clone(),
-                    |page| crate::altium::widen_through(&p.name, page),
-                );
-                block.push_str("|NAME=");
-                block.push_str(&name);
+            for (key, value) in [("|NAME=", &p.name), ("|DESIG=", &p.designator)] {
+                if !value.is_ascii() {
+                    block.push_str(key);
+                    if let Some(page) = p.name_code_page {
+                        block.push_str(&crate::altium::widen_through(value, page));
+                    } else {
+                        block.push_str(value);
+                    }
+                }
             }
             if !p.description.is_ascii() {
                 block.push_str("|DESC=");
@@ -225,19 +224,29 @@ pub(super) fn apply_pin_wide_text_with_skips(
         if let Some(desc) = params.get("desc").filter(|d| !d.is_empty()) {
             pin.description.clone_from(desc);
         }
-        let Some(wide) = params.get("name") else {
-            return;
-        };
-        if wide.is_empty() {
-            return;
+        // A single identifier can fit more than one page. Require one page
+        // to reproduce both wide values before treating this as a script pin.
+        let fields = [("name", &pin.name), ("desig", &pin.designator)];
+        if fields
+            .iter()
+            .any(|(key, _)| params.get(*key).is_some_and(|v| !v.is_ascii()))
+        {
+            if let Some(page) = crate::altium::WIDENING_PAGES.into_iter().find(|&page| {
+                fields.iter().all(|(key, value)| {
+                    params
+                        .get(*key)
+                        .filter(|wide| !wide.is_empty())
+                        .is_none_or(|wide| crate::altium::widen_through(value, page) == *wide)
+                })
+            }) {
+                pin.name_code_page = Some(page);
+                return;
+            }
         }
-        // A widened-bytes value folds back through the code page that widened
-        // it (the authoring locale's — Windows-1250 for the golden); a real
-        // Unicode value folds through none and is the name as it stands.
-        match crate::altium::fold_ansi_widened_page(wide) {
-            Some((real, page)) if real == pin.name => pin.name_code_page = Some(page),
-            Some((real, _)) => pin.name = real,
-            None => pin.name.clone_from(wide),
+        for (key, field) in [("name", &mut pin.name), ("desig", &mut pin.designator)] {
+            if let Some(wide) = params.get(key).filter(|v| !v.is_empty()) {
+                *field = crate::altium::fold_ansi_widened(wide).unwrap_or_else(|| wide.clone());
+            }
         }
     })
 }
@@ -768,6 +777,24 @@ mod tests {
         apply_pin_wide_text(&mut pins, &raw, &mut Budget::default()).expect("within budget");
         assert_eq!(pins[0].name, "\u{10c}as");
         assert_eq!(pins[0].name_code_page, None, "a real name, no widening");
+    }
+
+    #[test]
+    fn a_shared_code_page_must_reproduce_both_wide_pin_fields() {
+        for (name, designator) in [("Résistance", "Ω1"), ("Ω1", "Résistance")] {
+            let mut original = pin();
+            original.name = name.to_string();
+            original.designator = designator.to_string();
+            original.name_code_page = Some(1250);
+            let bytes = encode_pin_wide_text(std::slice::from_ref(&original))
+                .unwrap()
+                .unwrap();
+            original.name_code_page = None;
+            let mut pins = [original];
+            apply_pin_wide_text(&mut pins, &bytes, &mut Budget::default()).unwrap();
+            assert_eq!(pins[0].name_code_page, Some(1250));
+            assert_eq!(encode_pin_wide_text(&pins).unwrap(), Some(bytes));
+        }
     }
 
     #[test]

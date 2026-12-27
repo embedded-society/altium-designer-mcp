@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Appending a symbol preserves non-ASCII pin numbers and zero secondary
+  radii. SchLib reads now return each long polygon or polyline once, with
+  every vertex, and give repeated image references the correct bitmap.
+- A standalone legacy Dimensions layer keeps its own numeric layer type
+  when saved alongside a top and bottom Dimensions pair.
 - SchLib previews respect the saved visibility of pin names and numbers,
   position labels at their anchors and draw each complete Bézier segment.
   Simple references such as `=Value` display the local parameter value.

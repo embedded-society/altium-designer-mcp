@@ -253,17 +253,12 @@ impl SchLib {
 
     /// The root `/Storage` stream this crate builds (Altium's icon storage).
     ///
-    /// EVERY image with `embed_image` contributes exactly one compressed
-    /// entry, named with the image's `file_name` (real AD24 stores the full
-    /// source file path there; the reader matches by order, not name). An
-    /// embedded image without carried bytes emits an EMPTY entry rather than
-    /// being skipped: the reader assigns payloads to `EmbedImage=T` images
-    /// purely by ordinal, so skipping would shift every later payload onto the
-    /// wrong image (including across symbols). An image's compressed bytes as
-    /// read go back while they still hold it (`Image::image_compressed`).
+    /// AD24 shares an entry by file name. Collapse identical references
+    /// only. Where a name refers to different pixels, retain the original
+    /// positional representation and its empty placeholders.
     /// With no embedded images the stream is just the header param block.
     fn storage_stream(symbols: &[&Symbol]) -> AltiumResult<Vec<u8>> {
-        let entries: Vec<storage::IconEntry<'_>> = symbols
+        let mut entries: Vec<storage::IconEntry<'_>> = symbols
             .iter()
             .flat_map(|s| s.images.iter())
             .filter(|i| i.embed_image)
@@ -275,6 +270,16 @@ impl SchLib {
                 )
             })
             .collect();
+        let mut first = std::collections::HashMap::new();
+        let conflicting = entries.iter().any(|&(name, data, _)| {
+            name.is_empty()
+                || first
+                    .insert(storage::icon_key(name), (name, data))
+                    .is_some_and(|other| other != (name, data))
+        });
+        if !conflicting {
+            entries.retain(|(name, _, _)| first.remove(&storage::icon_key(name)).is_some());
+        }
         storage::encode_icon_storage(&entries)
     }
 }

@@ -601,6 +601,29 @@ mod tests {
     }
 
     #[test]
+    fn extracting_models_refuses_zero_pages_and_an_output_file_in_place_of_a_directory() {
+        let dir = test_temp_dir();
+        let server = create_test_server(dir.path());
+        let file = dir.path().join("Models.PcbLib");
+        create_model_pcblib(&file);
+        let invalid =
+            server.call_extract_step_model(&json!({"filepath":file, "mode":"list", "limit":0}));
+        assert!(invalid.is_error && get_result_text(&invalid).contains("limit"));
+
+        let occupied = dir.path().join("models");
+        std::fs::write(&occupied, b"keep").unwrap();
+        let result = server.call_extract_step_model(&json!({
+            "filepath":file, "mode":"extract_all","output_path":occupied
+        }));
+        let text = get_result_text(&result);
+        assert!(
+            result.is_error && text.contains("output directory"),
+            "{text}"
+        );
+        assert_eq!(std::fs::read(occupied).unwrap(), b"keep");
+    }
+
+    #[test]
     fn extract_step_model_list_mode_paginates() {
         let dir = test_temp_dir();
         let server = create_test_server(dir.path());

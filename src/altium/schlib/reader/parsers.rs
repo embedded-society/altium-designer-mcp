@@ -337,15 +337,18 @@ const ORIGIN_VERTICES: usize = 16;
 /// the list, so a count past that would claim memory out of all proportion to
 /// the file — record after record, enough to abort the process — and the
 /// record is skipped instead.
-fn read_vertices(
+pub(super) fn read_vertices(
     props: &HashMap<String, String>,
     min: usize,
     shape: &str,
 ) -> Option<Vec<(f64, f64)>> {
-    let location_count: usize = props
-        .get("locationcount")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+    let base: usize = props.get("locationcount")?.parse().ok()?;
+    let extra: usize = match props.get("extralocationcount") {
+        Some(n) if base == super::super::PATH_LIMIT => n.parse().ok()?,
+        Some(_) => return None,
+        None => 0,
+    };
+    let location_count = base.checked_add(extra)?;
     if location_count < min {
         return None;
     }
@@ -359,9 +362,10 @@ fn read_vertices(
     Some(
         (1..=location_count)
             .map(|i| {
+                let prefix = if i > base { "e" } else { "" };
                 (
-                    crate::altium::schlib::coord::read(props, &format!("x{i}")),
-                    crate::altium::schlib::coord::read(props, &format!("y{i}")),
+                    crate::altium::schlib::coord::read(props, &format!("{prefix}x{i}")),
+                    crate::altium::schlib::coord::read(props, &format!("{prefix}y{i}")),
                 )
             })
             .collect(),
@@ -881,14 +885,9 @@ pub(super) fn parse_elliptical_arc(props: &HashMap<String, String>) -> Option<El
     // Primary radius with optional fractional part (`Radius` + `Radius_Frac`).
     let radius = crate::altium::schlib::coord::read(props, "radius");
 
-    // Altium coordinates omit a zero integer part. Keep the circular
-    // fallback only when neither half of the secondary radius is present.
-    let secondary_radius =
-        if props.contains_key("secondaryradius") || props.contains_key("secondaryradius_frac") {
-            crate::altium::schlib::coord::read(props, "secondaryradius")
-        } else {
-            radius
-        };
+    // AD24 omits both halves of a zero radius and reads it back as zero.
+    // Equal radii are explicit (extended/symbols.SchLib).
+    let secondary_radius = crate::altium::schlib::coord::read(props, "secondaryradius");
 
     let start_angle = props
         .get("startangle")
@@ -1321,14 +1320,24 @@ mod tests {
         assert!(ellipse.radius_y.abs() < f64::EPSILON);
     }
 
-    /// An elliptical arc without `SecondaryRadius` is circular: the secondary
-    /// radius defaults to the primary.
     #[test]
-    fn an_elliptical_arc_without_a_secondary_radius_reads_as_circular() {
+    fn extended_counts_require_a_full_first_record_and_a_representable_total() {
+        for (base, extra) in [(49, "1"), (50, "-1"), (50, "18446744073709551615")] {
+            let props = HashMap::from([
+                ("locationcount".to_string(), base.to_string()),
+                ("extralocationcount".to_string(), extra.to_string()),
+            ]);
+            assert!(parse_polygon(&props).is_none());
+            assert!(parse_polyline(&props).is_none());
+        }
+    }
+
+    #[test]
+    fn an_elliptical_arc_without_a_secondary_radius_is_flat() {
         let props = HashMap::from([("radius".to_string(), "4".to_string())]);
         let arc = parse_elliptical_arc(&props).expect("a radius-only arc parses");
         assert!((arc.radius - 4.0).abs() < f64::EPSILON);
-        assert!((arc.secondary_radius - 4.0).abs() < f64::EPSILON);
+        assert!(arc.secondary_radius.abs() < f64::EPSILON);
     }
 
     /// An IEEE symbol without `ScaleFactor` takes Altium's 10-unit default.
