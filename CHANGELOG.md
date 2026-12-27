@@ -9,8 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `render_symbol` now shows one display mode at a time. Choose an alternative
+  with `display_mode` or include hidden pins with `show_hidden_pins`. Use
+  `part_id` independently to choose a part or show all parts.
+
 ### Fixed
 
+- SchLib previews respect the saved visibility of pin names and numbers,
+  position labels at their anchors and draw each complete Bézier segment.
+  Simple references such as `=Value` display the local parameter value.
 - SchLib edits now stop before backup or save if the reader skipped a symbol
   or record. You can still inspect the readable symbols. `read_schlib` reports
   what it skipped and `validate_library` flags the omissions as errors.
