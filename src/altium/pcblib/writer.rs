@@ -349,29 +349,14 @@ fn write_common_header_with_byte(data: &mut Vec<u8>, layer_byte: u8, flags: PcbF
     data.extend_from_slice(&[0xFF; 10]);
 }
 
-/// Overlays the common-header connectivity indices onto the `0xFF` fill
-/// [`write_common_header`] writes: net index (u16 @3-4), polygon index
-/// (u16 @5-6) and component index (i32 modelled, stored as u16 @7-8 with
-/// `-1` -> the `0xFFFF` sentinel).
-///
-/// The from-scratch "none" defaults — `net = 0xFFFF`, `polygon = 0xFFFF`,
-/// `component = -1` (-> `0xFFFF`) — reproduce the header's `0xFF FF` bytes exactly,
-/// so a default primitive stays byte-identical to the previous hard-coded output
-/// (the oracle depends on this). `block` must be at least 9 bytes long.
-///
-/// Mirrors how [`encode_region_properties`] / [`encode_via`] already overlay these
-/// bytes; factored so every primitive encoder shares one implementation.
-fn write_common_indices(
-    block: &mut [u8],
-    net_index: u16,
-    polygon_index: u16,
-    component_index: i32,
-) {
-    block[3..5].copy_from_slice(&net_index.to_le_bytes());
-    block[5..7].copy_from_slice(&polygon_index.to_le_bytes());
-    // -1 (free primitive) and any out-of-range value store as the 0xFFFF sentinel.
-    let component_word = u16::try_from(component_index).unwrap_or(0xFFFF);
-    block[7..9].copy_from_slice(&component_word.to_le_bytes());
+/// Writes the common-header connectivity indices of a library primitive:
+/// net (u16 @3-4), polygon (u16 @5-6) and component (u16 @7-8) are all
+/// `0xFFFF`, as are bytes 9-12. "A writer MUST write exactly these values"
+/// (`PCBLIB-FORMAT.md` §5, §10 item 3), whatever indices a primitive read
+/// from another file or given in JSON carries: a footprint has no nets,
+/// polygons or components to index. `block` must be at least 13 bytes long.
+fn write_common_indices(block: &mut [u8]) {
+    block[3..13].fill(0xFF);
 }
 
 /// Encodes footprint primitives to binary format.
@@ -441,6 +426,9 @@ pub fn encode_data_stream(footprint: &Footprint) -> crate::altium::error::Altium
     // way — the sequence below may put other kinds between two texts, but it
     // never reorders the texts themselves.
     let wide_indices = wide_string_indices(footprint);
+    // A custom pad's copper names its pad by record index + 1, counted in
+    // the order written here (`PCBLIB-FORMAT.md` §7.6).
+    let pad_records = footprint.pad_records();
 
     for (kind, index) in footprint.write_sequence() {
         match kind {
@@ -466,7 +454,11 @@ pub fn encode_data_stream(footprint: &Footprint) -> crate::altium::error::Altium
             }
             PrimitiveKind::Region => {
                 data.push(0x0B);
-                encode_region(&mut data, &footprint.regions[index]);
+                let region = &footprint.regions[index];
+                match region.with_record_pad_index(&pad_records) {
+                    Some(stored) => encode_region(&mut data, &stored),
+                    None => encode_region(&mut data, region),
+                }
             }
             PrimitiveKind::Fill => {
                 data.push(0x06);
@@ -896,6 +888,98 @@ pub(super) fn set_custom_pad_mask(pad: &mut Pad, custom: bool, custom_solder: bo
     pad.raw_tail = Some(tail);
 }
 
+// The pad main-block extension length (`N`) a library write uses for every
+// pad, if any; see `with_pad_extension`.
+thread_local! {
+    static PAD_EXTENSION: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with every pad main block written with the extension length
+/// `n` (`PCBDOC-FORMAT.md` §6.16.5: 18 for the 194-byte block of an AD24
+/// library, 26 for the 202-byte block Altium Designer 26 writes), so one
+/// library holds one era's pad blocks (`PCBLIB-FORMAT.md` §8.1, §10 item 5).
+/// Outside such a scope a pad keeps the length it was read with, and a new
+/// pad gets 26.
+pub(super) fn with_pad_extension<R>(n: u32, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<u32>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PAD_EXTENSION.with(|scoped| scoped.set(self.0));
+        }
+    }
+    let _restore = Restore(PAD_EXTENSION.with(|scoped| scoped.replace(Some(n))));
+    f()
+}
+
+/// The pad extension length a library's pads share: 18 when every pad read
+/// with a replayable main block (176 + `N`, `N` ≥ 10) has `N` = 18, else 26,
+/// the current era, which new pads get and to which Altium Designer 26
+/// itself rewrites every pad (`PCBLIB-FORMAT.md` §1.4).
+pub(super) fn library_pad_extension(footprints: &[Footprint]) -> u32 {
+    let mut read = footprints
+        .iter()
+        .flat_map(|fp| &fp.pads)
+        .filter_map(|pad| pad.raw_tail.as_deref())
+        .filter(|tail| tail.len() >= 125)
+        .map(|tail| {
+            let at = 172 - PAD_EXTENDED_TAIL_START;
+            tail.get(at..at + 4)
+                .map_or(0, |n| u32::from_le_bytes([n[0], n[1], n[2], n[3]]))
+        })
+        .peekable();
+    if read.peek().is_some() && read.all(|n| n == 18) {
+        18
+    } else {
+        26
+    }
+}
+
+/// Rewrites a pad main block (`block`, offsets as `PCBDOC-FORMAT.md`
+/// §6.16.1) to the extension length `target` (18 or 26), keeping its
+/// thermal-relief entries (§6.16.5). Fields the shorter form lacks are filled
+/// as the specification gives them: `paste_percent` (186) 0.0, the f64
+/// `pad_to_die_delay` (194) equal to the f32 at 180. A block that is not a
+/// 176 + `N` block with `N` ≥ 10, or whose framing does not add up, is left
+/// as it is.
+fn convert_pad_extension(block: &mut Vec<u8>, target: u32) {
+    let u32_at = |b: &[u8], at: usize| {
+        b.get(at..at + 4)
+            .map(|v| u32::from_le_bytes([v[0], v[1], v[2], v[3]]) as usize)
+    };
+    let (Some(n), Some(k)) = (u32_at(block, 172), u32_at(block, 176)) else {
+        return;
+    };
+    let target_len = target as usize;
+    if n == target_len || n < 10 || ![10, 18, 26].contains(&n) {
+        return;
+    }
+    let entries_end = if k == 0 {
+        176 + n
+    } else {
+        match u32_at(block, 176 + n) {
+            Some(stride) => 176 + n + 4 + k * stride,
+            None => return,
+        }
+    };
+    if block.len() != entries_end {
+        return;
+    }
+    let thermal = block.split_off(176 + n);
+    let delay = block.get(180..184).map_or(0.0, |v| {
+        f64::from(f32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+    });
+    block.truncate(176 + n.min(target_len));
+    while block.len() < 176 + target_len {
+        match block.len() {
+            186 => block.extend_from_slice(&0.0f64.to_le_bytes()),
+            194 => block.extend_from_slice(&delay.to_le_bytes()),
+            _ => block.push(0),
+        }
+    }
+    block[172..176].copy_from_slice(&target.to_le_bytes());
+    block.extend_from_slice(&thermal);
+}
+
 /// Encodes the 202-byte geometry block (`SubRecord-5`) for a pad.
 ///
 /// Offsets 0-60 are typed geometry (common header, location, sizes, hole,
@@ -910,12 +994,7 @@ fn encode_pad_geometry(pad: &Pad) -> Vec<u8> {
         layer_byte(pad.raw_layer_id, pad.layer),
         pad.flags,
     );
-    write_common_indices(
-        &mut block,
-        pad.net_index,
-        pad.polygon_index,
-        pad.component_index,
-    );
+    write_common_indices(&mut block);
 
     // Location (X, Y) - offsets 13-20
     write_i32(&mut block, from_mm(pad.x));
@@ -1000,6 +1079,9 @@ fn encode_pad_geometry(pad: &Pad) -> Vec<u8> {
             || pad.polygon_connect.is_some(),
         "from-scratch pad main block must stay {PAD_MAIN_BLOCK_LEN} bytes"
     );
+    if let Some(target) = PAD_EXTENSION.with(std::cell::Cell::get) {
+        convert_pad_extension(&mut block, target);
+    }
     block
 }
 
@@ -1065,15 +1147,9 @@ fn encode_via(data: &mut Vec<u8>, via: &Via) {
     write_common_header(&mut header, Layer::MultiLayer, via.flags);
     block[0..13].copy_from_slice(&header);
 
-    // Connectivity indices @3-8 (net/polygon/component). Overlays the header's
-    // 0xFF bytes; a default via keeps 0xFFFF/none so the template bytes are
-    // reproduced unchanged (byte-identity).
-    write_common_indices(
-        &mut block,
-        via.net_index,
-        via.polygon_index,
-        via.component_index,
-    );
+    // Connectivity indices @3-8 (net/polygon/component), all 0xFFFF in a
+    // library (`PCBLIB-FORMAT.md` §5).
+    write_common_indices(&mut block);
 
     // Geometry (offsets 13-30).
     block[13..17].copy_from_slice(&from_mm(via.x).to_le_bytes());
@@ -1247,12 +1323,7 @@ fn encode_track(data: &mut Vec<u8>, track: &Track) {
         layer_byte(track.raw_layer_id, track.layer),
         track.flags,
     );
-    write_common_indices(
-        &mut block,
-        track.net_index,
-        track.polygon_index,
-        track.component_index,
-    );
+    write_common_indices(&mut block);
 
     // Start coordinates (X, Y) - offsets 13-20
     write_i32(&mut block, from_mm(track.x1));
@@ -1290,12 +1361,7 @@ fn encode_arc(data: &mut Vec<u8>, arc: &Arc) {
         layer_byte(arc.raw_layer_id, arc.layer),
         arc.flags,
     );
-    write_common_indices(
-        &mut block,
-        arc.net_index,
-        arc.polygon_index,
-        arc.component_index,
-    );
+    write_common_indices(&mut block);
 
     // Centre coordinates (X, Y) - offsets 13-20
     write_i32(&mut block, from_mm(arc.x));
@@ -1411,12 +1477,7 @@ pub fn encode_text_geometry(text: &Text, wide_index: Option<u32>) -> Vec<u8> {
     // Connectivity indices @3-8 (net/polygon/component). Overlays the header's
     // 0xFF bytes; defaults keep 0xFFFF/none so a from-scratch text stays
     // byte-identical to the template.
-    write_common_indices(
-        &mut block,
-        text.net_index,
-        text.polygon_index,
-        text.component_index,
-    );
+    write_common_indices(&mut block);
 
     // Position and height (offsets 13-24).
     block[13..17].copy_from_slice(&from_mm(text.x).to_le_bytes());
@@ -1631,6 +1692,21 @@ pub(super) fn format_mil_coord(mm: f64) -> String {
     format!("{s}mil")
 }
 
+/// Formats a footprint height (mm) the way Altium writes `HEIGHT` and the
+/// TOC `Height`: mil with at most 4 decimals, trailing zeros trimmed
+/// (`PCBLIB-FORMAT.md` §6.3, §7.3: `110.23622mil` is written `110.2362mil`).
+pub(super) fn format_height_mil(mm: f64) -> String {
+    let mils = mm_to_mil(mm);
+    let mut s = format!("{mils:.4}");
+    if s.contains('.') {
+        s = s.trim_end_matches('0').trim_end_matches('.').to_string();
+    }
+    if s == "-0" {
+        s = "0".to_string();
+    }
+    format!("{s}mil")
+}
+
 /// Encodes the properties block for a region.
 ///
 /// Format (matching Altium):
@@ -1732,17 +1808,9 @@ fn encode_region_properties(region: &Region) -> Vec<u8> {
     let mut block = Vec::with_capacity(22 + params_bytes.len() + 4 + vertex_count * 16);
 
     // Common header (13 bytes): layer + flag word, then the net/polygon/component
-    // indices. `write_common_header` fills bytes 3-12 with 0xFF (a free primitive);
-    // `write_common_indices` overlays the modelled indices. Defaults (net=0xFFFF,
-    // poly=0xFFFF, component=-1 -> 0xFFFF) leave the 0xFF bytes untouched, so a
-    // from-scratch region stays byte-identical.
+    // indices, all 0xFFFF in a library (`PCBLIB-FORMAT.md` §5).
     write_common_header(&mut block, region.layer, region.flags);
-    write_common_indices(
-        &mut block,
-        region.net_index,
-        region.polygon_index,
-        region.component_index,
-    );
+    write_common_indices(&mut block);
 
     // @13 reserved | @14-15 hole_count (u16 LE) | @16-17 reserved. With no holes
     // this collapses to `00 00 00 00 00`, byte-identical to the previous output.
@@ -1860,12 +1928,7 @@ fn encode_fill_block(fill: &Fill) -> Vec<u8> {
         layer_byte(fill.raw_layer_id, fill.layer),
         fill.flags,
     );
-    write_common_indices(
-        &mut block,
-        fill.net_index,
-        fill.polygon_index,
-        fill.component_index,
-    );
+    write_common_indices(&mut block);
 
     // Corner coordinates (16 bytes)
     write_i32(&mut block, from_mm(fill.x1));
@@ -1934,12 +1997,7 @@ fn encode_component_body_block(body: &ComponentBody, outline: &[(f64, f64)]) -> 
     // Connectivity indices @3-8 (net/polygon/component). Overlays the 0xFF
     // padding; defaults keep 0xFFFF/none so a from-scratch body's header bytes
     // are reproduced unchanged (byte-identity).
-    write_common_indices(
-        &mut block,
-        body.net_index,
-        body.polygon_index,
-        body.component_index,
-    );
+    write_common_indices(&mut block);
 
     // Zeros (5 bytes)
     block.extend_from_slice(&[0x00; 5]);
@@ -2417,6 +2475,34 @@ impl ParamsPlan {
     }
 }
 
+/// The Unicode twins of the `ComponentParamsTOC` record (`PCBLIB-FORMAT.md`
+/// §6.3), or `None` when no footprint's `Parameters` carries a twin: the
+/// `UNICODE__NAME` of the first footprint and the `UNICODE__DESCRIPTION` of the
+/// last one (ending `13,10`, the CR LF that ends its line), each where that
+/// footprint has one.
+pub(super) fn toc_unicode_twins(
+    footprints: &[Footprint],
+    encoding: &'static encoding_rs::Encoding,
+) -> Option<(Option<String>, Option<String>)> {
+    let plans: Vec<ParamsPlan> = footprints
+        .iter()
+        .map(|fp| ParamsPlan::of(fp, encoding))
+        .collect();
+    plans
+        .iter()
+        .any(|p| p.name_twin.is_some() || p.description_twin.is_some())
+        .then(|| {
+            (
+                plans.first().and_then(|p| p.name_twin.clone()),
+                plans.last().and_then(|p| {
+                    p.description_twin
+                        .as_ref()
+                        .map(|twin| format!("{twin},13,10"))
+                }),
+            )
+        })
+}
+
 /// The footprint's `PATTERN` text, which `Library/Data`, the Data stream's
 /// name block and `SectionKeys` carry in the same bytes: the carried bytes
 /// while they still describe the name, else the name's ANSI form in the
@@ -2476,7 +2562,7 @@ pub(super) fn build_footprint_params_in(
         description_twin,
     } = ParamsPlan::of(footprint, encoding);
     let unicode = name_twin.is_some() || description_twin.is_some();
-    let height = format_mil_coord(footprint.height);
+    let height = format_height_mil(footprint.height);
 
     // A key the writer computes: `Some(None)` drops it from the block.
     let computed = |key: &str| -> Option<Option<String>> {
@@ -2621,6 +2707,19 @@ pub fn encode_model_header_stream(model_count: usize) -> Vec<u8> {
     (model_count as u32).to_le_bytes().to_vec()
 }
 
+/// The checksum of an embedded model, over its **uncompressed** STEP bytes:
+/// `Σ byte[i] × max(i, 1)` modulo 2^32 with `i` zero-based
+/// (`PCBLIB-FORMAT.md` §6.4). `Library/Models/Data` writes it as a signed
+/// number, the body's `MODEL.CHECKSUM` as an unsigned one.
+#[must_use]
+pub fn step_checksum(data: &[u8]) -> u32 {
+    data.iter().enumerate().fold(0u32, |sum, (i, &byte)| {
+        #[allow(clippy::cast_possible_truncation)] // the sum is modulo 2^32
+        let weight = i.max(1) as u32;
+        sum.wrapping_add(u32::from(byte).wrapping_mul(weight))
+    })
+}
+
 /// Encodes the `/Library/Models/Data` stream.
 ///
 /// # Format
@@ -2715,11 +2814,19 @@ fn model_index_params(
             ("ROTY", "0.000"),
             ("ROTZ", "0.000"),
             ("DZ", "0"),
-            ("CHECKSUM", "0"),
+            ("CHECKSUM", ""),
             ("NAME", ""),
         ]
         .iter()
-        .map(|&(k, v)| (k.to_string(), v.to_string()))
+        .map(|&(k, v)| {
+            let value = if k == "CHECKSUM" {
+                // Signed in this stream (`PCBLIB-FORMAT.md` §6.4).
+                (step_checksum(&model.data) as i32).to_string()
+            } else {
+                v.to_string()
+            };
+            (k.to_string(), value)
+        })
         .collect()
     } else {
         model.index_params.clone()
@@ -2996,6 +3103,11 @@ fn guid_bytes_from_string(guid: &str) -> Option<[u8; 16]> {
 /// free text an empty one, and the rewrite must drop neither. A text built
 /// here gets one unless it is empty, with nothing to carry, or a special
 /// string, which Altium resolves at draw time.
+///
+/// Either way a text whose ANSI copy (text block 2) cannot hold it gets an
+/// entry: "a writer MUST write `WideStrings` for every text that is not pure
+/// ANSI" (`PCBLIB-FORMAT.md` §7.4), since the ANSI copy turns every character
+/// outside the code page into `?` and holds at most 255 bytes.
 fn carries_wide_string(text: &Text) -> bool {
     text.raw_geometry
         .as_deref()
@@ -3004,6 +3116,15 @@ fn carries_wide_string(text: &Text) -> bool {
             || !text.text.is_empty() && !text.text.starts_with('.'),
             |field| i32::from_le_bytes([field[0], field[1], field[2], field[3]]) >= 0,
         )
+        || !ansi_copy_holds(&text.text)
+}
+
+/// Whether the ANSI copy of a text (a Pascal string of at most 255 bytes in
+/// the library's code page, `PCBLIB-FORMAT.md` §7.4) reads back as the text.
+fn ansi_copy_holds(text: &str) -> bool {
+    let encoding = crate::altium::current_ansi_encoding();
+    let bytes = crate::altium::encode_ansi(text, encoding);
+    bytes.len() <= 255 && crate::altium::decode_ansi(&bytes, encoding) == text
 }
 
 /// The `WideStrings` entry index for each text primitive, positionally.
@@ -3090,18 +3211,20 @@ pub fn encode_unique_id_header(footprint: &Footprint) -> Vec<u8> {
     (count as u32).to_le_bytes().to_vec()
 }
 
-/// The unique id one primitive carries, addressed the way
-/// [`Footprint::write_sequence`] names it.
+/// The unique id one primitive is written with, addressed the way
+/// [`Footprint::write_sequence`] names it. Only pads have an entry in
+/// `UniqueIDPrimitiveInformation` (`PCBLIB-FORMAT.md` §7.5.1), so a unique id
+/// on any other primitive is not written.
 fn unique_id_of(footprint: &Footprint, kind: PrimitiveKind, index: usize) -> Option<&str> {
     match kind {
-        PrimitiveKind::Arc => footprint.arcs[index].unique_id.as_deref(),
         PrimitiveKind::Pad => footprint.pads[index].unique_id.as_deref(),
-        PrimitiveKind::Via => footprint.vias[index].unique_id.as_deref(),
-        PrimitiveKind::Track => footprint.tracks[index].unique_id.as_deref(),
-        PrimitiveKind::Text => footprint.text[index].unique_id.as_deref(),
-        PrimitiveKind::Region => footprint.regions[index].unique_id.as_deref(),
-        PrimitiveKind::Fill => footprint.fills[index].unique_id.as_deref(),
-        PrimitiveKind::ComponentBody => footprint.component_bodies[index].unique_id.as_deref(),
+        PrimitiveKind::Arc
+        | PrimitiveKind::Via
+        | PrimitiveKind::Track
+        | PrimitiveKind::Text
+        | PrimitiveKind::Region
+        | PrimitiveKind::Fill
+        | PrimitiveKind::ComponentBody => None,
     }
 }
 
@@ -3118,6 +3241,137 @@ fn count_unique_ids(footprint: &Footprint) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `PCBLIB-FORMAT.md` §7.3: `HEIGHT` has at most 4 decimals.
+    #[test]
+    fn a_height_is_written_with_at_most_four_decimals() {
+        assert_eq!(format_height_mil(2.8), "110.2362mil");
+        assert_eq!(format_height_mil(0.9), "35.4331mil");
+        assert_eq!(format_height_mil(2.54), "100mil");
+        assert_eq!(format_height_mil(0.0), "0mil");
+        let mut fp = Footprint::new("H");
+        fp.height = 2.8;
+        let params = build_footprint_params_in(&fp, encoding_rs::WINDOWS_1252);
+        assert!(params.contains("|HEIGHT=110.2362mil"), "{params}");
+    }
+
+    /// Every text that is not pure ANSI gets a `WideStrings` entry
+    /// (`PCBLIB-FORMAT.md` §7.4), also a new text starting with `.` and a
+    /// text read with no entry (index -1) whose content is then edited; a
+    /// pure-ANSI special string keeps going without one.
+    #[test]
+    fn a_text_that_is_not_pure_ansi_always_gets_a_wide_string() {
+        let round_trip = |lib: &mut crate::altium::PcbLib| {
+            let mut buffer = std::io::Cursor::new(Vec::new());
+            lib.write(&mut buffer).unwrap();
+            buffer.set_position(0);
+            crate::altium::PcbLib::read(buffer).unwrap()
+        };
+        let mut fp = Footprint::new("W");
+        fp.add_text(Text::new(0.0, 0.0, ".Designator", 1.0, Layer::TopOverlay));
+        fp.add_text(Text::new(0.0, 2.0, ".5\u{3A9}", 1.0, Layer::TopOverlay));
+        let long = "x".repeat(300);
+        fp.add_text(Text::new(0.0, 4.0, long.clone(), 1.0, Layer::TopOverlay));
+        let mut lib = crate::altium::PcbLib::new();
+        lib.add(fp);
+        let mut back = round_trip(&mut lib);
+        let fp = back.get("W").unwrap();
+        let index = |t: &Text| {
+            let raw = t.raw_geometry.as_deref().unwrap();
+            i32::from_le_bytes(raw[115..119].try_into().unwrap())
+        };
+        assert_eq!(fp.text[0].text, ".Designator");
+        assert_eq!(index(&fp.text[0]), -1, "pure ANSI special string: no entry");
+        assert_eq!(fp.text[1].text, ".5\u{3A9}");
+        assert_eq!(fp.text[2].text, long, "longer than the 255-byte ANSI copy");
+
+        // Edit the entry-less `.Designator` to a non-ANSI text.
+        back.get_mut("W").unwrap().text[0].text = "\u{3A9}-10\u{B5}H\u{7535}".into();
+        let again = round_trip(&mut back);
+        assert_eq!(
+            again.get("W").unwrap().text[0].text,
+            "\u{3A9}-10\u{B5}H\u{7535}"
+        );
+    }
+
+    /// The checksum of `PCBLIB-FORMAT.md` §6.4 reproduces every `CHECKSUM`
+    /// Altium wrote into the fixtures' `Library/Models/Data`.
+    #[test]
+    fn the_step_checksum_matches_altiums_on_every_fixture_model() {
+        assert_eq!(step_checksum(b""), 0);
+        // Byte 0 and byte 1 both weigh 1, byte 2 weighs 2.
+        assert_eq!(step_checksum(&[3, 5, 7]), 3 + 5 + 14);
+        assert_eq!(step_checksum(&[0xFF; 3]), 0xFF * 4);
+        let mut seen = 0;
+        for path in [
+            "scripts/samples/footprints.PcbLib",
+            "scripts/samples/manual/layer_kinds.PcbLib",
+        ] {
+            let lib = crate::altium::PcbLib::open(path).unwrap();
+            for model in &lib.models {
+                let stored = model
+                    .index_params
+                    .iter()
+                    .find(|(k, _)| k == "CHECKSUM")
+                    .map(|(_, v)| v.parse::<i64>().unwrap())
+                    .unwrap();
+                #[allow(clippy::cast_possible_wrap)]
+                let signed = i64::from(step_checksum(&model.data) as i32);
+                assert_eq!(signed, stored, "{path} {}", model.name);
+                let bodies = lib
+                    .footprints
+                    .iter()
+                    .flat_map(|fp| &fp.component_bodies)
+                    .filter(|b| b.model_id.eq_ignore_ascii_case(&model.id));
+                for body in bodies {
+                    assert_eq!(body.model_checksum, i64::from(step_checksum(&model.data)));
+                }
+                seen += 1;
+            }
+        }
+        assert!(seen >= 3, "the fixtures hold three models");
+    }
+
+    /// A model embedded here gets its computed checksum in both places:
+    /// signed in `Library/Models/Data`, unsigned in the body.
+    #[test]
+    fn a_new_model_is_written_with_its_checksum() {
+        let dir = tempfile::tempdir().unwrap();
+        let step = dir.path().join("part.step");
+        // Bytes past 0x80 at high offsets make the sum wrap and turn negative
+        // as a signed number.
+        let mut data = b"ISO-10303-21;\n".to_vec();
+        data.extend(std::iter::repeat_n(0xF0, 200_000));
+        std::fs::write(&step, &data).unwrap();
+        let expected = step_checksum(&data);
+        #[allow(clippy::cast_possible_wrap)]
+        let signed = expected as i32;
+        assert!(signed < 0, "the test wants a checksum with the top bit set");
+
+        let mut lib = crate::altium::PcbLib::new();
+        let mut fp = Footprint::new("M");
+        fp.add_pad(Pad::smd("1", 0.0, 0.0, 1.0, 1.0));
+        fp.model_3d = Some(crate::altium::pcblib::Model3D {
+            filepath: step.to_string_lossy().into_owned(),
+            x_offset: 0.0,
+            y_offset: 0.0,
+            z_offset: 0.0,
+            rotation: 0.0,
+            outline: Vec::new(),
+        });
+        lib.add(fp);
+        let path = dir.path().join("m.PcbLib");
+        lib.save(&path).unwrap();
+
+        let back = crate::altium::PcbLib::open(&path).unwrap();
+        let record = &back.models[0].index_params;
+        assert!(
+            record.contains(&("CHECKSUM".to_string(), signed.to_string())),
+            "{record:?}"
+        );
+        let body = &back.get("M").unwrap().component_bodies[0];
+        assert_eq!(body.model_checksum, i64::from(expected));
+    }
 
     // ============ what a desktop-authored library carries (#594) ============
 
@@ -3498,24 +3752,12 @@ mod tests {
         let mut block = vec![0u8; 13];
         write_common_header(&mut block, Layer::TopLayer, PcbFlags::empty());
         // A from-scratch track/arc/etc. uses these defaults.
-        write_common_indices(&mut block, 0xFFFF, 0xFFFF, -1);
+        write_common_indices(&mut block);
         assert_eq!(
             &block[3..9],
             &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
             "default indices must reproduce the 0xFF header fill @3-8"
         );
-    }
-
-    #[test]
-    fn common_indices_overlay_modelled_values() {
-        // A set net/polygon/component overlays the header fill at the right offsets
-        // in LE, with component `-1` mapping to the 0xFFFF sentinel.
-        let mut block = vec![0u8; 13];
-        write_common_header(&mut block, Layer::TopLayer, PcbFlags::empty());
-        write_common_indices(&mut block, 0x1234, 0x5678, 42);
-        assert_eq!(&block[3..5], &0x1234u16.to_le_bytes(), "net @3-4");
-        assert_eq!(&block[5..7], &0x5678u16.to_le_bytes(), "polygon @5-6");
-        assert_eq!(&block[7..9], &42u16.to_le_bytes(), "component @7-8");
     }
 
     #[test]
@@ -3675,18 +3917,17 @@ mod tests {
     }
 
     #[test]
-    fn track_indices_encode_into_header() {
-        // A track carrying a net/component association writes those indices into
-        // the common header @3-8 (round-trip fidelity for a board-context primitive).
+    fn track_indices_are_always_none_in_a_library() {
+        // A library primitive's net, polygon and component index MUST be
+        // 0xFFFF (`PCBLIB-FORMAT.md` §5), whatever the track carries.
         let mut track = Track::new(0.0, 0.0, 1.0, 0.0, 0.2, Layer::TopLayer);
         track.net_index = 7;
+        track.polygon_index = 0;
         track.component_index = 3;
         let mut data = Vec::new();
         encode_track(&mut data, &track);
         let block = &data[4..];
-        assert_eq!(&block[3..5], &7u16.to_le_bytes(), "net @3-4");
-        assert_eq!(&block[5..7], &0xFFFFu16.to_le_bytes(), "polygon stays none");
-        assert_eq!(&block[7..9], &3u16.to_le_bytes(), "component @7-8");
+        assert_eq!(&block[3..13], &[0xFF; 10], "indices @3-8 and bytes 9-12");
     }
 
     #[test]
@@ -4740,7 +4981,9 @@ mod tests {
         let mut body = ComponentBody::new("{G-1234}", "p.step");
         body.layer = Layer::MultiLayer;
         body.raw_layer_id = Some(150); // unmapped: 86-185 has no Layer variant
-        body.v7_layer = Some("MECHANICAL22".to_string());
+                                       // A token that names no mechanical layer leaves the byte in charge
+                                       // (a mechanical one would decide the layer, `PCBDOC-FORMAT.md` §5.7.1).
+        body.v7_layer = Some("ROUTEGUIDE".to_string());
         original.add_component_body(body);
 
         let data = encode_data_stream(&original).expect("encode");
@@ -4752,7 +4995,7 @@ mod tests {
         assert_eq!(b.raw_layer_id, Some(150), "the authored byte survives");
         assert_eq!(
             b.v7_layer.as_deref(),
-            Some("MECHANICAL22"),
+            Some("ROUTEGUIDE"),
             "the authored token survives"
         );
 
@@ -5407,8 +5650,8 @@ mod tests {
         );
         fp.height = 1.0;
         assert!(
-            build_footprint_params(&fp).contains("|HEIGHT=39.370079mil|"),
-            "1 mm is 39.370079 mil in Altium's 0.###### form"
+            build_footprint_params(&fp).contains("|HEIGHT=39.3701mil|"),
+            "1 mm is 39.3701 mil: at most 4 decimals (`PCBLIB-FORMAT.md` §7.3)"
         );
     }
 

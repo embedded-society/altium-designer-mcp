@@ -25,8 +25,9 @@ use crate::altium::pcblib::primitives::EmbeddedModel;
 ///
 /// The record's position (0, 1, 2, ...) corresponds to the model stream index
 /// (`/Library/Models/0`, `/Library/Models/1`, etc.). A record without an `ID`
-/// keeps its position but is not returned. The walk stops at the first
-/// unusable length.
+/// keeps its position but is not returned. Records are framed strictly by
+/// their length prefixes, which include the NUL; the walk stops at the first
+/// length that runs past the stream.
 pub fn parse_model_data_stream(data: &[u8]) -> ModelIndex {
     let mut index = ModelIndex::new();
     let mut offset = 0usize;
@@ -43,7 +44,7 @@ pub fn parse_model_data_stream(data: &[u8]) -> ModelIndex {
         offset += 4;
 
         // `offset` is within `data`: the four bytes before it were just read.
-        if record_len == 0 || record_len > data.len() - offset {
+        if record_len > data.len() - offset {
             tracing::debug!(
                 offset,
                 record_len,
@@ -84,9 +85,14 @@ pub fn parse_model_data_stream(data: &[u8]) -> ModelIndex {
             });
         }
 
-        // Move past record content and null terminator
+        // The length includes the record's NUL (`PCBLIB-FORMAT.md` §6.4,
+        // `PCBDOC-FORMAT.md` §3.2), so the next record starts right after
+        // it: a record of 256 or 512 bytes is followed by a length whose
+        // first byte is 0, which belongs to that length. Only a record that
+        // does not end in its NUL (builds of this crate before v0.1.0 counted
+        // the text alone and wrote the NUL after it) has a NUL left to skip.
         offset += record_len;
-        if offset < data.len() && data[offset] == 0 {
+        if raw.last() != Some(&0) && data.get(offset) == Some(&0) {
             offset += 1;
         }
 
@@ -209,9 +215,10 @@ mod tests {
     use super::{parse_model_data_stream, parse_model_header_stream, Budget};
 
     #[test]
-    fn a_models_data_stream_stops_at_the_first_unusable_record_length() {
-        // A zero length would loop forever and an overlong one would slice out
-        // of bounds, so both end the walk with whatever parsed before them.
+    fn a_models_data_stream_stops_at_the_first_overlong_record_length() {
+        // A zero length frames an empty record (no ID, so nothing is
+        // returned); an overlong one would slice out of bounds, so it ends the
+        // walk with whatever parsed before it.
         with_tracing(|| {
             assert!(parse_model_data_stream(&[0, 0, 0, 0]).is_empty());
 
@@ -221,6 +228,38 @@ mod tests {
             // Shorter than a single length word.
             assert!(parse_model_data_stream(&[1, 2, 3]).is_empty());
         });
+    }
+
+    /// A record whose length (NUL included) is a multiple of 256 is followed
+    /// by a length prefix whose first byte is 0. Framing by the prefix alone
+    /// (`PCBLIB-FORMAT.md` §6.4) reads both records; skipping a "spare" NUL
+    /// after the first record would eat that byte and lose every later model.
+    #[test]
+    fn a_record_of_256_bytes_does_not_swallow_the_next_length() {
+        fn record(id: &str, len: usize) -> Vec<u8> {
+            let mut text = format!("EMBED=TRUE|MODELSOURCE=Undefined|ID={id}|NAME=");
+            while text.len() < len - 1 {
+                text.push('n');
+            }
+            let mut out = u32::try_from(len).unwrap().to_le_bytes().to_vec();
+            out.extend_from_slice(text.as_bytes());
+            out.push(0);
+            out
+        }
+        for len in [256, 512] {
+            let mut data = record("{A}", len);
+            data.extend(record("{B}", 256));
+            data.extend(record("{C}", 100));
+            let ids: Vec<(usize, String)> = parse_model_data_stream(&data)
+                .iter()
+                .map(|r| (r.stream_index, r.id.clone()))
+                .collect();
+            assert_eq!(
+                ids,
+                [(0, "{A}".into()), (1, "{B}".into()), (2, "{C}".into())],
+                "first record {len} bytes"
+            );
+        }
     }
 
     /// Runs `body` with a TRACE-level subscriber installed on this thread, so

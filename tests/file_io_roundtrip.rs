@@ -540,9 +540,11 @@ fn a_region_with_a_partial_key_order_still_writes_every_canonical_key() {
 
 #[test]
 fn a_pipe_in_record_text_is_refused_by_both_writers() {
-    // Altium's records are pipe-delimited with no escape, so a '|' in any
-    // text the writer places between separators would come back cut. Both
-    // writers refuse it by field; strings kept in binary fields may carry one.
+    // Altium's records are pipe-delimited with no escape. A SchLib text
+    // field takes the pipe stand-ins of SCHDOC-FORMAT.md §4.7 (`¦` in the
+    // `%UTF8%` twin, byte 0x8E in the plain key) and reads back as the pipe;
+    // text written raw (an alias name, PcbLib text) is refused by field;
+    // strings kept in binary fields may carry one.
     use altium_designer_mcp::altium::schlib::{Label, Parameter};
 
     let temp_dir = test_temp_dir();
@@ -551,32 +553,31 @@ fn a_pipe_in_record_text_is_refused_by_both_writers() {
     let mut sym = Symbol::new("PIPES");
     sym.add_pin(Pin::new("a|b", "1|2", -20, 0, 10, PinOrientation::Left));
     sym.add_label(Label::new(0.0, 0.0, "x|y"));
-    lib.add(sym);
-    let err = lib
-        .save(temp_dir.path().join("Pipes.SchLib"))
-        .expect_err("a label with a '|' must be refused");
-    let text = err.to_string();
-    assert!(
-        text.contains("Symbol 'PIPES' labels[].text contains '|'"),
-        "{text}"
-    );
-    assert!(text.contains("U+00A6"), "{text}");
-
-    let mut lib = SchLib::new();
-    let mut sym = Symbol::new("PIPEPIN");
-    sym.add_pin(Pin::new("a|b", "1|2", -20, 0, 10, PinOrientation::Left));
     let mut param = Parameter::new("Value", "1|2");
     param.x = 0.0;
     sym.add_parameter(param);
     lib.add(sym);
+    let path = temp_dir.path().join("Pipes.SchLib");
+    lib.save(&path)
+        .expect("text fields take the pipe stand-ins");
+    let back = SchLib::open(&path).expect("reopen");
+    let sym = back.get("PIPES").expect("symbol");
+    assert_eq!(sym.labels[0].text, "x|y");
+    assert!(sym.parameters.iter().any(|p| p.value == "1|2"));
+
+    let mut lib = SchLib::new();
+    let mut sym = Symbol::new("PIPEALIAS");
+    sym.aliases = vec!["A|B".to_string()];
+    lib.add(sym);
     let err = lib
-        .save(temp_dir.path().join("PipeParam.SchLib"))
-        .expect_err("a parameter value with a '|' must be refused");
+        .save(temp_dir.path().join("PipeAlias.SchLib"))
+        .expect_err("an alias with a '|' must be refused");
+    let text = err.to_string();
     assert!(
-        err.to_string()
-            .contains("Symbol 'PIPEPIN' parameters[].value contains '|'"),
-        "{err}"
+        text.contains("Symbol 'PIPEALIAS' aliases[] contains '|'"),
+        "{text}"
     );
+    assert!(text.contains("U+00A6"), "{text}");
 
     let mut lib = SchLib::new();
     let mut sym = Symbol::new("PINONLY");

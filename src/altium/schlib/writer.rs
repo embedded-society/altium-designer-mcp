@@ -77,13 +77,51 @@ fn write_text_record(data: &mut Vec<u8>, content: &str) -> crate::altium::error:
     write_record_frame(data, &record, 0) // flags 0 = text
 }
 
+/// The largest whole coordinate a writer may store: Altium holds
+/// coordinates as 32-bit counts of 1/100 000 unit, so a value past ±21474
+/// units overflows on load (`SCHLIB-FORMAT.md` §14.2).
+pub const MAX_COORDINATE: i32 = 21_474;
+
+/// Whether `whole` units plus `frac` 1/100 000 units stay within
+/// ±[`MAX_COORDINATE`] units (`SCHLIB-FORMAT.md` §14.2).
+#[must_use]
+pub fn coordinate_fits(whole: i32, frac: i32) -> bool {
+    let value = i64::from(whole) * 100_000 + i64::from(frac);
+    value.abs() <= i64::from(MAX_COORDINATE) * 100_000
+}
+
+/// A pin string as its Pascal field holds it: at most 254 characters
+/// (`SCHLIB-FORMAT.md` §7.3), and at most 254 bytes once encoded, so it
+/// fits the field's length byte. The full text of a longer value goes into
+/// `PinWideText` (§8.6).
+fn pin_field_bytes(value: &str, encode: impl Fn(&str) -> Vec<u8>) -> Vec<u8> {
+    const MAX: usize = super::pin_aux::MAX_PIN_STRING_CHARS;
+    let mut end = value
+        .char_indices()
+        .nth(MAX)
+        .map_or(value.len(), |(i, _)| i);
+    loop {
+        let bytes = encode(&value[..end]);
+        if bytes.len() <= MAX || end == 0 {
+            return bytes;
+        }
+        end = value[..end].char_indices().last().map_or(0, |(i, _)| i);
+    }
+}
+
 /// Writes a binary pin record (type 1) to the output.
+///
+/// The name, designator, description and swap id part are cut to their
+/// first 254 characters, as Altium writes them, with the whole text in
+/// `PinWideText` (`SCHLIB-FORMAT.md` §7.3, §8.6).
 ///
 /// # Errors
 ///
 /// Returns an error if:
-/// - Pin coordinates (x, y, length) exceed the i16 range (±32767)
-/// - Pin name, designator, or description exceeds 255 bytes
+/// - Pin coordinates (x, y, length, with their `PinFrac` fractions) lie
+///   beyond ±21474 units (`SCHLIB-FORMAT.md` §14.2)
+/// - The swap id pin or default value, which have no wide form, exceed 254
+///   bytes
 #[allow(clippy::too_many_lines)] // Complex binary format requires detailed validation and encoding
 pub(crate) fn write_binary_pin(
     data: &mut Vec<u8>,
@@ -94,66 +132,55 @@ pub(crate) fn write_binary_pin(
     // Validation constants
     const I16_MIN: i32 = i16::MIN as i32;
     const I16_MAX: i32 = i16::MAX as i32;
-    const MAX_STRING_LEN: usize = 255;
+    const MAX_STRING_LEN: usize = super::pin_aux::MAX_PIN_STRING_CHARS;
 
-    // Validate that coordinates fit in i16 range
-
-    if pin.x < I16_MIN || pin.x > I16_MAX {
-        return Err(AltiumError::InvalidParameter {
-            name: "pin.x".to_string(),
-            message: format!(
-                "Pin '{}' x coordinate {} exceeds i16 range (±32767)",
-                pin.designator, pin.x
-            ),
-        });
-    }
-    if pin.y < I16_MIN || pin.y > I16_MAX {
-        return Err(AltiumError::InvalidParameter {
-            name: "pin.y".to_string(),
-            message: format!(
-                "Pin '{}' y coordinate {} exceeds i16 range (±32767)",
-                pin.designator, pin.y
-            ),
-        });
-    }
-    if pin.length < I16_MIN || pin.length > I16_MAX {
-        return Err(AltiumError::InvalidParameter {
-            name: "pin.length".to_string(),
-            message: format!(
-                "Pin '{}' length {} exceeds i16 range (±32767)",
-                pin.designator, pin.length
-            ),
-        });
+    // Coordinates and length are 32-bit counts of 1/100 000 unit in Altium
+    // (`SCHLIB-FORMAT.md` §14.2): keep them, with their fractions, within
+    // ±21474 units.
+    let frac = pin.frac.unwrap_or_default();
+    for (field, whole, part) in [
+        ("x", pin.x, frac.x),
+        ("y", pin.y, frac.y),
+        ("length", pin.length, frac.length),
+    ] {
+        if !coordinate_fits(whole, part) {
+            return Err(AltiumError::InvalidParameter {
+                name: format!("pin.{field}"),
+                message: format!(
+                    "Pin '{}' {field} {whole} lies beyond ±{MAX_COORDINATE} units, which Altium \
+                     cannot hold (SCHLIB-FORMAT.md §14.2)",
+                    pin.designator
+                ),
+            });
+        }
     }
 
-    // Strings are stored as Windows-1252 Pascal short strings; validate the
-    // ENCODED byte length (what the u8 length prefix actually holds), not the
-    // UTF-8 String length — otherwise non-ASCII text is wrongly rejected even
-    // though it fits in 255 encoded bytes.
+    // Strings are stored as Pascal short strings; validate the ENCODED byte
+    // length (what the u8 length prefix actually holds), not the UTF-8
+    // String length.
     //
     // The name is stored in the code page, `?` for a character it cannot
     // hold, with the `PinWideText` stream carrying it whole
     // (`manual/i18n5.SchLib`); a name a script authored keeps the UTF-8 bytes
     // Altium stored for it (`Pin::name_code_page`).
     let identifier = |value: &str| {
-        if pin.name_code_page.is_some() {
-            value.as_bytes().to_vec()
-        } else {
-            crate::altium::encode_ansi(value, crate::altium::current_ansi_encoding())
-        }
+        pin_field_bytes(value, |cut| {
+            if pin.name_code_page.is_some() {
+                cut.as_bytes().to_vec()
+            } else {
+                crate::altium::encode_ansi(cut, crate::altium::current_ansi_encoding())
+            }
+        })
     };
     let name = identifier(&pin.name);
     let designator = identifier(&pin.designator);
-    let description = crate::altium::encode_windows1252(&pin.description);
+    let description = pin_field_bytes(&pin.description, crate::altium::encode_windows1252);
     let swap_id_group = crate::altium::encode_windows1252(&pin.swap_id_group);
-    let part_and_sequence = crate::altium::encode_windows1252(&pin.part_and_sequence);
+    let part_and_sequence =
+        pin_field_bytes(&pin.part_and_sequence, crate::altium::encode_windows1252);
     let default_value = crate::altium::encode_windows1252(&pin.default_value);
     for (bytes, field) in [
-        (&name, "name"),
-        (&designator, "designator"),
-        (&description, "description"),
         (&swap_id_group, "swap_id_group"),
-        (&part_and_sequence, "part_and_sequence"),
         (&default_value, "default_value"),
     ] {
         if bytes.len() > MAX_STRING_LEN {
@@ -228,9 +255,9 @@ pub(crate) fn write_binary_pin(
     if pin.show_designator {
         flags |= 0x10;
     }
-    if pin.graphically_locked {
-        flags |= 0x40;
-    }
+    // Bits 0x40 and 0x80: never set by Altium (`SCHLIB-FORMAT.md` §7.1);
+    // written back only as a third-party file had them.
+    flags |= pin.unknown_conglomerate_bits & 0xC0;
     if pin.is_not_accessible {
         flags |= 0x20;
     }
@@ -290,9 +317,11 @@ fn replay_header(symbol: &Symbol, canonical: &[(String, String)]) -> Vec<String>
                 || read.unwrap_or_default() == symbol.description
         },
         |name, _| {
-            !HEADER_CONSTANT_KEYS
-                .iter()
-                .any(|k| k.eq_ignore_ascii_case(name))
+            // Nor is an identity the header never had invented for it.
+            !name.eq_ignore_ascii_case("UniqueID")
+                && !HEADER_CONSTANT_KEYS
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case(name))
         },
     )
 }
@@ -516,10 +545,13 @@ const MODELLED_RECORD_KEYS: &[&str] = &[
     "WordWrap",
     // RECORD=45, the footprint link
     "ModelName",
+    "%UTF8%ModelName",
     "ModelType",
     "DatafileCount",
     "ModelDatafile0",
+    "%UTF8%ModelDatafile0",
     "ModelDatafileEntity0",
+    "%UTF8%ModelDatafileEntity0",
     "ModelDatafileKind0",
     "IsCurrent",
 ];
@@ -680,19 +712,31 @@ fn encode_component_header(symbol: &Symbol) -> String {
             symbol.target_file_name.clone(),
         ),
     ]);
-    // Altium keeps a stale count here, so a read value is carried; a
-    // from-scratch symbol writes its pin count, omitted at zero like every
-    // zero-valued integer key (the golden's pinless symbols carry none).
-    #[allow(clippy::cast_possible_truncation)]
-    let all_pin_count = symbol.all_pin_count.unwrap_or(symbol.pins.len() as u32);
-    if all_pin_count != 0 || symbol.all_pin_count.is_some() {
-        canonical.push(("AllPinCount".to_string(), all_pin_count.to_string()));
-    }
+    // The component's own identity (`SCHLIB-FORMAT.md` §5.5, §6): the one
+    // read, or a new one for a component built here. A read header that has
+    // none is not given one (see `replay_header`).
+    let unique_id = symbol
+        .header_params
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("UniqueID"))
+        .map_or_else(generate_unique_id, |(_, v)| v.clone());
     canonical.extend([
+        ("UniqueID".to_string(), unique_id),
         ("AreaColor".to_string(), "11599871".to_string()), // Light yellow fill
         ("Color".to_string(), "128".to_string()),          // Dark red outline
         ("PartIDLocked".to_string(), part_id_locked.to_string()),
     ]);
+    // After `PartIDLocked` in the §6 key order. Altium keeps a stale count
+    // here (`SCHDOC-FORMAT.md` §6.1: kept as read), so a read value is
+    // carried; a from-scratch symbol writes the count of §6
+    // ([`super::all_pin_count`]), omitted at zero like every zero-valued
+    // integer key (the golden's pinless symbols carry none).
+    let all_pin_count = symbol
+        .all_pin_count
+        .unwrap_or_else(|| super::all_pin_count(&symbol.pins));
+    if all_pin_count != 0 || symbol.all_pin_count.is_some() {
+        canonical.push(("AllPinCount".to_string(), all_pin_count.to_string()));
+    }
 
     let parts: Vec<String> = if from_file {
         replay_header(symbol, &canonical)
@@ -710,16 +754,18 @@ fn encode_component_header(symbol: &Symbol) -> String {
 /// UTF-8 bytes, two empty segments, then the plain `<key>` in the code page
 /// ([`crate::altium::plain_text_value`]).
 ///
-/// The gate is ASCII, not Windows-1252-representability: Altium writes a twin
-/// for `Résistance` too, although `é` has a single-byte form.
+/// The gate is any character above `~` (U+007F included) or a pipe, not
+/// Windows-1252-representability: Altium writes a twin for `Résistance` too,
+/// although `é` has a single-byte form (`SCHDOC-FORMAT.md` §4.6). A pipe is
+/// `¦` in the twin and byte `0x8E` in the plain key (§4.7).
 fn text_segments(key: &str, value: &str) -> Vec<(String, String)> {
-    if value.is_ascii() {
+    if !crate::altium::needs_utf8_twin(value) {
         return vec![(key.to_string(), value.to_string())];
     }
     vec![
         (
             format!("%UTF8%{key}"),
-            crate::altium::encode_utf8_param_value(value),
+            crate::altium::utf8_twin_value(value),
         ),
         (String::new(), String::new()),
         (String::new(), String::new()),
@@ -1742,6 +1788,8 @@ fn encode_footprint_model(model: &FootprintModel, owner_index: usize, is_current
             .find(|(k, _)| k.eq_ignore_ascii_case(key))
             .map(|(_, value)| value.as_str())
     };
+    // A text field as read, by its `%UTF8%` twin where it has one.
+    let read_text = |key: &str| super::reader::field_text(read(key), read(&format!("%UTF8%{key}")));
     let linked = model.library_path.is_some()
         || model.raw_params.is_empty()
         || read("DatafileCount").is_some();
@@ -1750,7 +1798,7 @@ fn encode_footprint_model(model: &FootprintModel, owner_index: usize, is_current
         let path = model
             .library_path
             .as_deref()
-            .map(|p| format!("|ModelDatafile0={p}"))
+            .map(|p| format!("|{}", text_field("ModelDatafile0", p)))
             .unwrap_or_default();
         // The group as read while the link names what it was read with: a
         // simulation model can list more datafiles than one, and a 3D
@@ -1758,9 +1806,9 @@ fn encode_footprint_model(model: &FootprintModel, owner_index: usize, is_current
         let count = read("DatafileCount")
             .filter(|count| count.trim() != "0" || model.library_path.is_none())
             .unwrap_or("1");
-        let entity = read("ModelDatafileEntity0")
-            .filter(|_| read("ModelName") == Some(model.name.as_str()))
-            .unwrap_or(&model.name);
+        let entity = read_text("ModelDatafileEntity0")
+            .filter(|_| read_text("ModelName").as_deref() == Some(model.name.as_str()))
+            .unwrap_or_else(|| model.name.clone());
         let kind = read("ModelDatafileKind0").unwrap_or_else(|| {
             if model.is_footprint() {
                 "PCBLib"
@@ -1769,7 +1817,8 @@ fn encode_footprint_model(model: &FootprintModel, owner_index: usize, is_current
             }
         });
         format!(
-            "|DatafileCount={count}{path}|ModelDatafileEntity0={entity}|ModelDatafileKind0={kind}"
+            "|DatafileCount={count}{path}|{}|ModelDatafileKind0={kind}",
+            text_field("ModelDatafileEntity0", &entity)
         )
     } else {
         String::new()
@@ -1778,10 +1827,10 @@ fn encode_footprint_model(model: &FootprintModel, owner_index: usize, is_current
     // from-scratch model gets a fresh one.
     let unique_id = model.unique_id.clone().unwrap_or_else(generate_unique_id);
     format!(
-        "|RECORD=45|OwnerIndex={}|IndexInSheet=-1|{}|ModelName={}|ModelType={}{}{}|UniqueID={}",
+        "|RECORD=45|OwnerIndex={}|IndexInSheet=-1|{}|{}|ModelType={}{}{}|UniqueID={}",
         owner_index,
         text_field("Description", &model.description),
-        model.name,
+        text_field("ModelName", &model.name),
         model_type,
         datafiles,
         if is_current { "|IsCurrent=T" } else { "" },
@@ -2040,8 +2089,13 @@ pub(crate) fn component_list_segments(symbols: &[&Symbol]) -> Vec<String> {
         // Altium lists a component's aliases after its part count.
         if !symbol.aliases.is_empty() {
             segments.push(format!("AliasCount{i}={}", symbol.aliases.len()));
+            // Twinned like any text value (`SCHDOC-FORMAT.md` §4.6).
             for (j, alias) in symbol.aliases.iter().enumerate() {
-                segments.push(format!("Comp{i}Alias{j}={alias}"));
+                segments.extend(
+                    text_field(&format!("Comp{i}Alias{j}"), alias)
+                        .split('|')
+                        .map(str::to_string),
+                );
             }
         }
     }
@@ -2123,8 +2177,23 @@ pub fn encode_file_header(
             (Some(a), Some(b)) => (&read[..a], &read[a..=b], &read[b + 1..]),
             _ => (read, &[][..], &[][..]),
         };
+        // A library whose keys are upper case (E0 and E1, `SCHLIB-FORMAT.md`
+        // §1.4) gets its rebuilt list in upper case too, so the header does
+        // not mix the two.
+        let upper = read.iter().any(|segment| {
+            segment
+                .split_once('=')
+                .is_some_and(|(key, _)| key == "WEIGHT")
+        });
         let list = if !as_read.is_empty() && list == read_basis {
             as_read.to_vec()
+        } else if upper {
+            list.into_iter()
+                .map(|segment| match segment.split_once('=') {
+                    Some((key, value)) => format!("{}={value}", key.to_ascii_uppercase()),
+                    None => segment,
+                })
+                .collect()
         } else {
             list
         };
@@ -2155,7 +2224,7 @@ pub fn encode_file_header(
 
 /// The header fields a library built from scratch gets, before its
 /// component list.
-fn file_header_template(unique_id: &str, weight: usize) -> Vec<String> {
+pub(super) fn file_header_template(unique_id: &str, weight: usize) -> Vec<String> {
     vec![
         "HEADER=Protel for Windows - Schematic Library Editor Binary File Version 5.0".to_string(),
         format!("Weight={weight}"),
@@ -2504,62 +2573,79 @@ mod tests {
         }
 
         #[test]
-        fn pin_strings_longer_than_the_length_prefix_are_refused_by_field() {
-            // Each string is a Pascal short string: one byte of length. Over
-            // 255 the prefix wraps and the reader takes the wrong byte count,
-            // desyncing the rest of the record.
+        fn pin_strings_are_cut_to_254_or_refused_by_field() {
+            // Each string is a Pascal short string: one byte of length, and
+            // Altium writes at most 254 characters (`SCHLIB-FORMAT.md` §7.3).
+            // The strings `PinWideText` can hold whole (§8.6) are cut to
+            // 254; the swap id pin and default value, which have no wide
+            // form, are refused rather than cut.
+            type Field = (&'static str, fn(&mut Pin, String), fn(&Pin) -> &String);
             let long = "x".repeat(256);
+            let cut: [Field; 4] = [
+                ("name", |p, s| p.name = s, |p| &p.name),
+                ("designator", |p, s| p.designator = s, |p| &p.designator),
+                ("description", |p, s| p.description = s, |p| &p.description),
+                (
+                    "part_and_sequence",
+                    |p, s| p.part_and_sequence = s,
+                    |p| &p.part_and_sequence,
+                ),
+            ];
+            for (field, set, get) in cut {
+                let mut subject = pin();
+                set(&mut subject, long.clone());
+                let mut data = Vec::new();
+                write_binary_pin(&mut data, &subject)
+                    .unwrap_or_else(|e| panic!("{field} is cut, not refused: {e}"));
+                let read = crate::altium::schlib::reader::parsers::parse_binary_pin(&data[4..])
+                    .expect("the record reads");
+                assert_eq!(get(&read).len(), 254, "{field}");
+                assert_eq!(get(&read).as_str(), &long[..254], "{field}");
+            }
             for (field, mutate) in [
                 (
-                    "pin.name",
-                    (|p: &mut Pin, s: String| p.name = s) as fn(&mut Pin, String),
+                    "pin.swap_id_group",
+                    (|p: &mut Pin, s: String| p.swap_id_group = s) as fn(&mut Pin, String),
                 ),
-                ("pin.designator", |p: &mut Pin, s: String| p.designator = s),
-                ("pin.description", |p: &mut Pin, s: String| {
-                    p.description = s;
-                }),
-                ("pin.swap_id_group", |p: &mut Pin, s: String| {
-                    p.swap_id_group = s;
-                }),
-                ("pin.part_and_sequence", |p: &mut Pin, s: String| {
-                    p.part_and_sequence = s;
-                }),
                 ("pin.default_value", |p: &mut Pin, s: String| {
                     p.default_value = s;
                 }),
             ] {
                 let mut subject = pin();
-                mutate(&mut subject, long.clone());
+                mutate(&mut subject, "x".repeat(255));
                 rejects(write_binary_pin(&mut Vec::new(), &subject), field);
+                mutate(&mut subject, "x".repeat(254));
+                write_binary_pin(&mut Vec::new(), &subject).expect("254 bytes fit");
             }
         }
 
         #[test]
         fn the_limit_is_encoded_bytes_not_characters() {
-            // The description is Windows-1252 (single-byte), so 255 non-ASCII
+            // The swap id pin is Windows-1252 (single-byte), so 254 non-ASCII
             // characters fit where a UTF-8 length check would have wrongly
             // rejected them.
             let mut subject = pin();
-            subject.description = "\u{b5}".repeat(255); // 255 x MICRO SIGN
+            subject.swap_id_group = "\u{b5}".repeat(254); // 254 x MICRO SIGN
             write_binary_pin(&mut Vec::new(), &subject)
-                .expect("255 encoded bytes is within the prefix");
-            subject.description = "\u{b5}".repeat(256);
+                .expect("254 encoded bytes is within the limit");
+            subject.swap_id_group = "\u{b5}".repeat(255);
             rejects(
                 write_binary_pin(&mut Vec::new(), &subject),
-                "pin.description",
+                "pin.swap_id_group",
             );
 
-            // The name is stored in the code page too, so 255 micro signs
-            // fit; a name a script authored keeps its UTF-8 bytes, whose
-            // limit is theirs: 127 micro signs are 254 bytes, 128 are 256.
+            // A name a script authored keeps its UTF-8 bytes, whose limit is
+            // theirs: 127 micro signs are 254 bytes and go in whole, 128 are
+            // cut back to 127 (the whole name rides in `PinWideText`).
             let mut subject = pin();
-            subject.name = "\u{b5}".repeat(255);
-            write_binary_pin(&mut Vec::new(), &subject).expect("255 code-page bytes fit");
             subject.name_code_page = Some(1250);
-            subject.name = "\u{b5}".repeat(127);
-            write_binary_pin(&mut Vec::new(), &subject).expect("254 UTF-8 bytes fit");
             subject.name = "\u{b5}".repeat(128);
-            rejects(write_binary_pin(&mut Vec::new(), &subject), "pin.name");
+            let mut data = Vec::new();
+            write_binary_pin(&mut data, &subject).expect("cut, not refused");
+            let utf8 = "\u{b5}".repeat(127);
+            let mut field = vec![254u8];
+            field.extend_from_slice(utf8.as_bytes());
+            assert!(data.windows(field.len()).any(|w| w == field.as_slice()));
         }
 
         /// A pin name is stored in the code page, `?` for a character it
@@ -2652,8 +2738,11 @@ mod tests {
             };
 
             let plain = encoded(|_| {});
+            // Altium never sets 0x40 (`SCHLIB-FORMAT.md` §7.1): the flag a
+            // client sends does not set it; only bits read go back.
+            assert_eq!(encoded(|p| p.graphically_locked = true), plain);
             for mutate in [
-                (|p: &mut Pin| p.graphically_locked = true) as fn(&mut Pin),
+                (|p: &mut Pin| p.unknown_conglomerate_bits = 0x40) as fn(&mut Pin),
                 |p: &mut Pin| p.is_not_accessible = true,
             ] {
                 assert_ne!(
@@ -2960,9 +3049,25 @@ mod tests {
                 .contains("|ComponentDescription=Resistor|PartCount=2|"),
             "a description is written once set"
         );
-        assert!(header.contains("|LibraryPath=*|SourceLibraryName=*|SheetPartFileName=*|TargetFileName=*|AllPinCount=1|"), "{header}");
+        // `SCHLIB-FORMAT.md` §6 key order, with the component's UniqueID.
+        let (_, tail) = header
+            .split_once("|TargetFileName=*|UniqueID=")
+            .unwrap_or_else(|| panic!("{header}"));
+        assert!(
+            header.contains("|LibraryPath=*|SourceLibraryName=*|SheetPartFileName=*|"),
+            "{header}"
+        );
+        assert_eq!(
+            &tail[8..],
+            "|AreaColor=11599871|Color=128|PartIDLocked=F|AllPinCount=1",
+            "{header}"
+        );
+        assert!(
+            tail[..8].bytes().all(|b| b.is_ascii_uppercase()),
+            "{header}"
+        );
         symbol.all_pin_count = Some(7);
-        assert!(encode_component_header(&symbol).contains("|AllPinCount=7|"));
+        assert!(encode_component_header(&symbol).ends_with("|AllPinCount=7"));
     }
 
     /// Only Altium's own `Comment` is the system parameter: a user parameter
@@ -3461,24 +3566,40 @@ mod tests {
     #[test]
     fn test_encode_pin_coordinate_overflow() {
         let mut symbol = Symbol::new("TEST");
-        symbol.add_pin(Pin::new("IN", "1", 50000, 0, 10, PinOrientation::Right)); // x exceeds i16
+        // `SCHLIB-FORMAT.md` §14.2: a writer MUST keep coordinates within
+        // ±21474 units.
+        symbol.add_pin(Pin::new("IN", "1", 21_475, 0, 10, PinOrientation::Right));
 
         let result = encode_data_stream(&symbol);
         assert!(result.is_err());
         let err = result.unwrap_err();
-        assert!(err.to_string().contains("exceeds i16 range"));
+        assert!(err.to_string().contains("21474"), "{err}");
+
+        // The limit holds the fraction too: 21474 units plus 0.9 is past it.
+        let mut pin = Pin::new("IN", "1", 21_474, -21_474, 10, PinOrientation::Right);
+        write_binary_pin(&mut Vec::new(), &pin).expect("21474 fits");
+        pin.frac = Some(crate::altium::schlib::PinFrac {
+            x: 90_000,
+            y: 0,
+            length: 0,
+        });
+        assert!(write_binary_pin(&mut Vec::new(), &pin).is_err());
     }
 
     #[test]
-    fn test_encode_pin_name_too_long() {
+    fn test_encode_pin_name_longer_than_254_is_cut_and_kept_whole_in_wide_text() {
+        // `SCHLIB-FORMAT.md` §7.3, §8.6: the record holds the first 254
+        // characters, `PinWideText` the whole name.
         let mut symbol = Symbol::new("TEST");
-        let long_name = "A".repeat(256); // Exceeds 255 byte limit
+        let long_name = "A".repeat(300);
         symbol.add_pin(Pin::new(&long_name, "1", 0, 0, 10, PinOrientation::Right));
 
-        let result = encode_data_stream(&symbol);
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(err.to_string().contains("exceeds maximum of 255 bytes"));
+        let data = encode_data_stream(&symbol).expect("a long name is written");
+        let mut field = vec![254u8];
+        field.extend_from_slice(&[b'A'; 254]);
+        assert!(data.windows(field.len()).any(|w| w == field.as_slice()));
+        let streams = super::super::pin_aux::encode_side_streams(&symbol.pins, "Weight").unwrap();
+        assert!(streams.iter().any(|(name, _)| name == "PinWideText"));
     }
 
     #[test]

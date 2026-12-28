@@ -413,14 +413,12 @@ use super::units::{to_mm, INTERNAL_UNITS_TO_MM, MM_PER_MIL};
 /// Reads a length-prefixed block from data.
 /// Returns the block data and the new offset.
 ///
-/// Wraps the shared [`crate::altium::framing::read_block`] frame with a
-/// `PcbLib`-side 100 kB sanity cap to reject corrupt/oversized length prefixes.
+/// The shared [`crate::altium::framing::read_block`] frame: the block is
+/// sized from its own length prefix and only refused when it runs past the
+/// stream (`PCBLIB-FORMAT.md` §1.4, §8.1). There is no size cap: a region or
+/// body with many thousand vertices is an ordinary record.
 fn read_block(data: &[u8], offset: usize) -> Option<(&[u8], usize)> {
-    let (block, next) = crate::altium::framing::read_block(data, offset)?;
-    if block.len() > 100_000 {
-        return None;
-    }
-    Some((block, next))
+    crate::altium::framing::read_block(data, offset)
 }
 
 /// Reads a length-prefixed string from block data.
@@ -683,150 +681,169 @@ const fn stroke_font_from_id(id: u16) -> StrokeFont {
     }
 }
 
-/// Parses primitives from a `PcbLib` Data stream.
+/// Parses primitives from a `PcbLib` Data stream, ignoring a refused record,
+/// for tests
+/// (see [`parse_records`] for the checked form the library reader uses).
 ///
 /// # Arguments
 ///
 /// * `footprint` - The footprint to populate with parsed primitives
 /// * `data` - The raw Data stream bytes
 /// * `wide_strings` - Optional `WideStrings` lookup for text content
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 pub fn parse_data_stream(
     footprint: &mut Footprint,
     data: &[u8],
     wide_strings: Option<&WideStrings>,
 ) {
-    // Read name block: [block_len:4][str_len:1][name:str_len]
-    let Some(name_block_len) = read_u32(data, 0) else {
-        tracing::warn!("Data stream too short for a name block");
-        return;
-    };
+    if let Err(e) = parse_records(footprint, data, wide_strings, None) {
+        tracing::debug!("{e}");
+    }
+}
 
-    // Saturating: a name block past the end of memory leaves no records.
-    let mut offset = (name_block_len as usize).saturating_add(4);
+/// The number of blocks of each record type of a footprint `Data` stream
+/// (`PCBLIB-FORMAT.md` §3): arc 1, pad 6, via 1, track 1, text 2, fill 1,
+/// region 1, body 1. `None` for a type that does not occur.
+const fn record_block_count(record_type: u8) -> Option<usize> {
+    match record_type {
+        0x01 | 0x03 | 0x04 | 0x06 | 0x0B | 0x0C => Some(1),
+        0x02 => Some(6),
+        0x05 => Some(2),
+        _ => None,
+    }
+}
 
-    // Parse primitives until end marker (0x00) or end of data
-    while offset < data.len() {
-        let record_type = data[offset];
-
-        if record_type == 0x00 {
-            // End of records
-            break;
-        }
-
-        offset += 1;
-
-        match record_type {
-            0x01 => {
-                // Arc
-                match parse_arc(data, offset) {
-                    Ok((arc, new_offset)) => {
-                        footprint.add_arc(arc);
-                        offset = new_offset;
-                    }
-                    Err(e) => {
-                        tracing::debug!("Failed to parse Arc: {e}");
-                        break;
-                    }
-                }
-            }
-            0x02 => {
-                // Pad
-                match parse_pad(data, offset) {
-                    Ok((pad, new_offset)) => {
-                        footprint.add_pad(pad);
-                        offset = new_offset;
-                    }
-                    Err(e) => {
-                        tracing::debug!("Failed to parse Pad: {e}");
-                        break;
-                    }
-                }
-            }
-            0x04 => {
-                // Track
-                match parse_track(data, offset) {
-                    Ok((track, new_offset)) => {
-                        footprint.add_track(track);
-                        offset = new_offset;
-                    }
-                    Err(e) => {
-                        tracing::debug!("Failed to parse Track: {e}");
-                        break;
-                    }
-                }
-            }
-            0x05 => {
-                // Text
-                match parse_text(data, offset, wide_strings) {
-                    Ok((text, new_offset)) => {
-                        footprint.add_text(text);
-                        offset = new_offset;
-                    }
-                    Err(e) => {
-                        tracing::debug!("Failed to parse Text: {e}");
-                        break;
-                    }
-                }
-            }
-            0x0B => {
-                // Region (filled polygon)
-                match parse_region(data, offset) {
-                    Ok((region, new_offset)) => {
-                        footprint.add_region(region);
-                        offset = new_offset;
-                    }
-                    Err(e) => {
-                        tracing::debug!("Failed to parse Region: {e}");
-                        break;
-                    }
-                }
-            }
-            0x06 => {
-                // Fill (filled rectangle)
-                match parse_fill(data, offset) {
-                    Ok((fill, new_offset)) => {
-                        footprint.add_fill(fill);
-                        offset = new_offset;
-                    }
-                    Err(e) => {
-                        tracing::debug!("Failed to parse Fill: {e}");
-                        break;
-                    }
-                }
-            }
-            0x0C => {
-                // ComponentBody (3D model reference)
-                match parse_component_body(data, offset) {
-                    Ok((body, new_offset)) => {
-                        footprint.add_component_body(body);
-                        offset = new_offset;
-                    }
-                    Err(e) => {
-                        tracing::debug!("Failed to parse ComponentBody: {e}");
-                        break;
-                    }
-                }
-            }
-            0x03 => {
-                // Via
-                match parse_via(data, offset) {
-                    Ok((via, new_offset)) => {
-                        footprint.add_via(via);
-                        offset = new_offset;
-                    }
-                    Err(e) => {
-                        tracing::debug!("Failed to parse Via: {e}");
-                        break;
-                    }
-                }
-            }
-            _ => {
-                tracing::debug!("Unknown record type {record_type:#x} at offset {offset:#x}");
-                break;
-            }
+/// Whether all `blocks` length-prefixed blocks starting at `offset` lie
+/// inside `data`.
+fn record_fits(data: &[u8], mut offset: usize, blocks: usize) -> bool {
+    for _ in 0..blocks {
+        match crate::altium::framing::read_block(data, offset) {
+            Some((_, next)) => offset = next,
+            None => return false,
         }
     }
+    true
+}
+
+/// Parses the records of a footprint `Data` stream into `footprint` and
+/// returns the bytes of the footprint name held by the stream's name block
+/// (`PCBLIB-FORMAT.md` §7.1; the name as Altium Designer shows it, §2.6).
+///
+/// Follows the reader checklist (`PCBLIB-FORMAT.md` §11 item 3): every block
+/// is sized from its own length prefix (§1.4, §8.1), reading stops after
+/// `record_limit` records (the footprint `Header` count, §7.2) or at the end
+/// of the stream, whichever comes first, and trailing bytes too short for a
+/// record, or a last record cut short by the end of the stream, end the
+/// records as they do in Altium Designer (§7.1).
+///
+/// # Errors
+///
+/// A record that lies wholly inside the stream but cannot be read — an
+/// unknown record type, or blocks a parser refuses — is an error rather than
+/// the end of the footprint: stopping there would drop that record and every
+/// later one without a word, and the next write would save the truncated
+/// footprint.
+pub fn parse_records(
+    footprint: &mut Footprint,
+    data: &[u8],
+    wide_strings: Option<&WideStrings>,
+    record_limit: Option<usize>,
+) -> Result<Vec<u8>, String> {
+    // Name block: [block_len:4][str_len:1][name:str_len] (an `lps`).
+    let Some((name_block, mut offset)) = crate::altium::framing::read_block(data, 0) else {
+        tracing::warn!("Data stream too short for a name block");
+        return Ok(Vec::new());
+    };
+    let name = name_block.first().map_or_else(Vec::new, |&len| {
+        name_block[1..name_block.len().min(1 + usize::from(len))].to_vec()
+    });
+
+    let mut records = 0usize;
+    while offset < data.len() {
+        if record_limit.is_some_and(|limit| records >= limit) {
+            tracing::warn!(
+                footprint = %footprint.name,
+                header = records,
+                trailing_bytes = data.len() - offset,
+                "Data holds more records than its Header count; Altium Designer reads only \
+                 the counted records, and so does this reader"
+            );
+            break;
+        }
+        let record_type = data[offset];
+        let Some(blocks) = record_block_count(record_type) else {
+            // A type byte and one length prefix are the least any record
+            // holds; fewer bytes are trailing bytes too short for a record.
+            if data.len() - offset < 5 {
+                tracing::debug!(
+                    trailing_bytes = data.len() - offset,
+                    "Ignoring trailing bytes too short for a record"
+                );
+                break;
+            }
+            return Err(format!(
+                "Footprint '{}': record {records} at offset {offset:#x} has the unknown type \
+                 {record_type:#04x}; the footprint cannot be read completely",
+                footprint.name
+            ));
+        };
+        offset += 1;
+        if !record_fits(data, offset, blocks) {
+            tracing::warn!(
+                footprint = %footprint.name,
+                record = records,
+                offset,
+                "The last record is cut short by the end of the Data stream; reading the \
+                 complete records before it"
+            );
+            break;
+        }
+        let parsed = match record_type {
+            0x01 => parse_arc(data, offset).map(|(arc, next)| {
+                footprint.add_arc(arc);
+                next
+            }),
+            0x02 => parse_pad(data, offset).map(|(pad, next)| {
+                footprint.add_pad(pad);
+                next
+            }),
+            0x03 => parse_via(data, offset).map(|(via, next)| {
+                footprint.add_via(via);
+                next
+            }),
+            0x04 => parse_track(data, offset).map(|(track, next)| {
+                footprint.add_track(track);
+                next
+            }),
+            0x05 => parse_text(data, offset, wide_strings).map(|(text, next)| {
+                footprint.add_text(text);
+                next
+            }),
+            0x06 => parse_fill(data, offset).map(|(fill, next)| {
+                footprint.add_fill(fill);
+                next
+            }),
+            0x0B => parse_region(data, offset).map(|(region, next)| {
+                footprint.add_region(region);
+                next
+            }),
+            _ => parse_component_body(data, offset).map(|(body, next)| {
+                footprint.add_component_body(body);
+                next
+            }),
+        };
+        offset = parsed.map_err(|e| {
+            format!(
+                "Footprint '{}': record {records} (type {record_type:#04x}) at offset \
+                 {:#x} could not be read: {e}",
+                footprint.name,
+                offset - 1
+            )
+        })?;
+        records += 1;
+    }
+    footprint.resolve_pad_index_on_read();
+    Ok(name)
 }
 
 #[cfg(test)]
@@ -1002,13 +1019,13 @@ mod tests {
         assert_eq!(block.len(), 5);
         assert_eq!(offset, 9);
 
-        // The 100 kB sanity cap: a block claiming more is refused as corrupt.
-        let mut over = 100_001_u32.to_le_bytes().to_vec();
-        over.resize(4 + 100_001, 0);
-        assert!(read_block(&over, 0).is_none());
-        let mut at_cap = 100_000_u32.to_le_bytes().to_vec();
-        at_cap.resize(4 + 100_000, 0);
-        assert!(read_block(&at_cap, 0).is_some());
+        // No size cap (`PCBLIB-FORMAT.md` §1.4, §8.1): a block is sized
+        // from its prefix and refused only when it runs past the stream.
+        let mut large = 1_000_000_u32.to_le_bytes().to_vec();
+        large.resize(4 + 1_000_000, 0);
+        assert!(read_block(&large, 0).is_some());
+        large.truncate(4 + 999_999);
+        assert!(read_block(&large, 0).is_none());
     }
 
     #[test]

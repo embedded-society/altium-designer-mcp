@@ -259,6 +259,41 @@ impl LayerKind {
     }
 }
 
+/// The `MECHKIND` string for a `LayerKindMapping` numeric kind (11 →
+/// `CourtyardTop`), or `None` for a number no Layer Type carries.
+#[must_use]
+pub fn mechkind_from_numeric(kind: u8) -> Option<&'static str> {
+    const ALL: [LayerKind; 18] = [
+        LayerKind::Assembly,
+        LayerKind::Coating,
+        LayerKind::ComponentCenter,
+        LayerKind::ComponentOutline,
+        LayerKind::Courtyard,
+        LayerKind::Designator,
+        LayerKind::Dimensions,
+        LayerKind::GluePoints,
+        LayerKind::GoldPlating,
+        LayerKind::Value,
+        LayerKind::Body3D,
+        LayerKind::Board,
+        LayerKind::AssemblyNotes,
+        LayerKind::FabNotes,
+        LayerKind::DimensionLegacy,
+        LayerKind::VCut,
+        LayerKind::Sheet,
+        LayerKind::RouteToolPath,
+    ];
+    ALL.iter().find_map(|&k| {
+        if k.numeric_kind_top() == Some(kind) {
+            Some(k.mechkind_top())
+        } else if k.numeric_kind_bottom() == Some(kind) {
+            Some(k.mechkind_bottom())
+        } else {
+            None
+        }
+    })
+}
+
 /// Parses a `MECHKIND` string (which always carries a side) and returns the
 /// `LayerKind` plus whether it is the bottom side. Friendly bare names default
 /// to the top side.

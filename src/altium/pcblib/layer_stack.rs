@@ -268,15 +268,24 @@ pub fn write_stack_into_params(
             continue;
         };
         let field = |name: &str| format!("V9_CACHE_LAYER{slot}_{name}");
+        // The V8 and V6 tables carry the same layer's name, state and Layer
+        // Type, equal to the V9 ones (`PCBDOC-FORMAT.md` §6.1.6.3, §6.1.6.4,
+        // §6.1.6.6); `PCBLIB-FORMAT.md` §9.2 has writers keep the kinds of all
+        // three families equal. Only a table the block already holds is
+        // edited: a library without V8 or V6 entries does not gain them.
+        let legacy = LegacyEntries::of(block, slot, *number);
         if let Some(name) = &spec.name {
             set_token(&mut out, &field("NAME"), name);
+            for (prefix, _) in legacy.prefixes() {
+                replace_token(&mut out, &format!("{prefix}NAME"), name);
+            }
         }
         if let Some(enabled) = spec.enabled {
-            set_token(
-                &mut out,
-                &field("MECHENABLED"),
-                if enabled { "TRUE" } else { "FALSE" },
-            );
+            let enabled = if enabled { "TRUE" } else { "FALSE" };
+            set_token(&mut out, &field("MECHENABLED"), enabled);
+            for (prefix, _) in legacy.prefixes() {
+                replace_token(&mut out, &format!("{prefix}MECHENABLED"), enabled);
+            }
         }
         if let Some(used) = spec.used_by_prims {
             set_token(
@@ -287,8 +296,23 @@ pub fn write_stack_into_params(
         }
         match &spec.kind {
             KindSpec::Keep => {}
-            KindSpec::Clear => remove_token(&mut out, &field("MECHKIND")),
-            KindSpec::Set(kind) => set_token(&mut out, &field("MECHKIND"), kind),
+            KindSpec::Clear => {
+                remove_token(&mut out, &field("MECHKIND"));
+                for (prefix, _) in legacy.prefixes() {
+                    remove_token(&mut out, &format!("{prefix}MECHKIND"));
+                }
+            }
+            KindSpec::Set(kind) => {
+                set_token(&mut out, &field("MECHKIND"), kind);
+                for (prefix, after) in legacy.prefixes() {
+                    set_token_after(
+                        &mut out,
+                        &format!("{prefix}MECHKIND"),
+                        kind,
+                        &format!("{prefix}{after}"),
+                    );
+                }
+            }
         }
     }
 
@@ -415,6 +439,77 @@ fn set_token(block: &mut String, key: &str, value: &str) {
     block.push_str(value);
 }
 
+/// Replaces one key's value; a block without the key is left as it is.
+fn replace_token(block: &mut String, key: &str, value: &str) {
+    if block.contains(&format!("|{key}=")) {
+        set_token(block, key, value);
+    }
+}
+
+/// Replaces one key's value, or inserts the key right after `after` when the
+/// block lacks it; a block holding neither is left as it is.
+fn set_token_after(block: &mut String, key: &str, value: &str, after: &str) {
+    if block.contains(&format!("|{key}=")) {
+        set_token(block, key, value);
+        return;
+    }
+    let needle = format!("|{after}=");
+    if let Some(at) = block.find(&needle) {
+        let insert = block[at + 1..]
+            .find('|')
+            .map_or(block.len(), |next| at + 1 + next);
+        block.insert_str(insert, &format!("|{key}={value}"));
+    }
+}
+
+/// The key prefixes of the V8 and V6 entries of one mechanical layer.
+struct LegacyEntries {
+    /// `LAYER_V8_<k>`: the V8 entry with the V9 entry's `LAYERID`
+    /// (`PCBDOC-FORMAT.md` §6.1.6.4).
+    v8: Option<String>,
+    /// `LAYER<n>`: V6 layer 56 + n for Mechanical 1-16 (§5.7.1); Mechanical
+    /// 17-32 have none (§6.1.6.6).
+    v6: Option<String>,
+}
+
+impl LegacyEntries {
+    /// The entries of Mechanical `number`, whose V9 entry sits in `slot`, that
+    /// `block` holds.
+    fn of(block: &str, slot: u32, number: u8) -> Self {
+        let id_key = format!("|V9_CACHE_LAYER{slot}_LAYERID=");
+        let layer_id = block.find(&id_key).map(|at| {
+            let start = at + id_key.len();
+            let end = block[start..]
+                .find('|')
+                .map_or(block.len(), |next| start + next);
+            &block[start..end]
+        });
+        let v8 = layer_id.and_then(|layer_id| {
+            block.split('|').find_map(|token| {
+                let (key, value) = token.split_once('=')?;
+                let k = key.strip_prefix("LAYER_V8_")?.strip_suffix("LAYERID")?;
+                (value == layer_id && !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| format!("LAYER_V8_{k}"))
+            })
+        });
+        let v6 = (number <= 16)
+            .then(|| format!("LAYER{}", 56 + u32::from(number)))
+            .filter(|v6| block.contains(&format!("|{v6}NAME=")));
+        Self { v8, v6 }
+    }
+
+    /// Each prefix held, with the field `MECHKIND` follows in its table: V8
+    /// writes it after `MECHENABLED` (as V9 does), V6 after `COPTHICK`
+    /// (`PCBDOC-FORMAT.md` §6.1.6.6).
+    fn prefixes(&self) -> impl Iterator<Item = (&str, &'static str)> {
+        self.v8
+            .as_deref()
+            .map(|p| (p, "MECHENABLED"))
+            .into_iter()
+            .chain(self.v6.as_deref().map(|p| (p, "COPTHICK")))
+    }
+}
+
 /// Removes one key and its value, if the block carries it.
 fn remove_token(block: &mut String, key: &str) {
     let needle = format!("|{key}=");
@@ -436,6 +531,21 @@ pub fn layer_kind_entries(stack: &BTreeMap<u8, MechLayerSpec>) -> Vec<(u32, u8)>
                 numeric_kind_from_mechkind(kind).map(|kind| (layer_kind_id(*number), kind))
             }
             KindSpec::Keep | KindSpec::Clear => None,
+        })
+        .collect()
+}
+
+/// The `LayerKindMapping` entries the V9 `MECHKIND` keys of `block` state, in
+/// layer order: the mapping Altium builds for a library whose own is empty
+/// (`PCBLIB-FORMAT.md` §9.2). A kind with no numeric value is left out.
+pub fn layer_kind_entries_from_keys(block: &str) -> Vec<(u32, u8)> {
+    v9_slots(block)
+        .into_iter()
+        .filter_map(|(number, slot)| {
+            let key = format!("|V9_CACHE_LAYER{slot}_MECHKIND=");
+            let at = block.find(&key)? + key.len();
+            let end = block[at..].find('|').map_or(block.len(), |next| at + next);
+            numeric_kind_from_mechkind(&block[at..end]).map(|kind| (layer_kind_id(number), kind))
         })
         .collect()
 }
@@ -481,7 +591,7 @@ pub fn merge_layer_kind_mapping(
 }
 
 /// The `(layer id, numeric kind)` entries of a `LayerKindMapping` stream.
-fn decode_layer_kind_mapping(bytes: &[u8]) -> Vec<(u32, u8)> {
+pub fn decode_layer_kind_mapping(bytes: &[u8]) -> Vec<(u32, u8)> {
     let text_len = bytes
         .get(..4)
         .and_then(|b| b.try_into().ok())
@@ -1165,5 +1275,95 @@ LAYERSET5FLIPBOARD=FALSE|RECORD=Board|BIGVISIBLEGRIDSIZE=0.000";
         let layers = back.mechanical_layers();
         let layer = layers.iter().find(|l| l.number == 21).expect("M21");
         assert_eq!(layer.name, "Z\u{142}\u{105}cze");
+    }
+
+    /// `PCBLIB-FORMAT.md` §9.2: the V8 and V6 tables carry the same Layer Type
+    /// as V9, so a kind set or cleared in V9 is set or cleared in all three.
+    #[test]
+    fn a_layer_type_is_written_in_all_three_tables() {
+        let block = "|V9_CACHE_LAYER70_NAME=Top Assembly|V9_CACHE_LAYER70_LAYERID=16908290\
+|V9_CACHE_LAYER70_MECHENABLED=TRUE|V9_CACHE_LAYER70_MECHKIND=AssemblyTop\
+|V9_CACHE_LAYER77_NAME=Mechanical 9|V9_CACHE_LAYER77_LAYERID=16908297\
+|V9_CACHE_LAYER77_MECHENABLED=FALSE\
+|LAYER_V8_12NAME=Top Assembly|LAYER_V8_12LAYERID=16908290|LAYER_V8_12MECHENABLED=TRUE\
+|LAYER_V8_12MECHKIND=AssemblyTop|LAYER_V8_19NAME=Mechanical 9|LAYER_V8_19LAYERID=16908297\
+|LAYER_V8_19MECHENABLED=FALSE|LAYER58NAME=Top Assembly|LAYER58MECHENABLED=TRUE\
+|LAYER58COPTHICK=1.4mil|LAYER58MECHKIND=AssemblyTop|LAYER58DIELTYPE=0\
+|LAYER65NAME=Mechanical 9|LAYER65MECHENABLED=FALSE|LAYER65COPTHICK=1.4mil|LAYER65DIELTYPE=0";
+        let mut stack = BTreeMap::new();
+        stack.insert(2, spec("Mechanical 2", false, KindSpec::Clear));
+        stack.insert(
+            9,
+            spec(
+                "Top Assembly",
+                true,
+                KindSpec::Set("AssemblyTop".to_string()),
+            ),
+        );
+        let out = write_stack_into_params(block, &stack, &[], &[]);
+
+        for key in [
+            "V9_CACHE_LAYER70_MECHKIND",
+            "LAYER_V8_12MECHKIND",
+            "LAYER58MECHKIND",
+        ] {
+            assert!(!out.contains(key), "{key} is cleared: {out}");
+        }
+        for (key, value) in [
+            ("LAYER_V8_12NAME", "Mechanical 2"),
+            ("LAYER58NAME", "Mechanical 2"),
+            ("LAYER58MECHENABLED", "FALSE"),
+            ("LAYER_V8_19NAME", "Top Assembly"),
+            ("LAYER65MECHENABLED", "TRUE"),
+        ] {
+            assert!(
+                out.contains(&format!("|{key}={value}|")),
+                "{key}={value}: {out}"
+            );
+        }
+        // A new kind goes where each table writes it.
+        assert!(out.contains("|LAYER_V8_19MECHENABLED=TRUE|LAYER_V8_19MECHKIND=AssemblyTop|"));
+        assert!(
+            out.contains("|LAYER65COPTHICK=1.4mil|LAYER65MECHKIND=AssemblyTop|LAYER65DIELTYPE=0")
+        );
+        assert!(out.contains("|V9_CACHE_LAYER77_MECHKIND=AssemblyTop"));
+    }
+
+    /// A library whose blocks hold no V8 or V6 tables does not gain them.
+    #[test]
+    fn a_block_without_legacy_tables_gains_none() {
+        let block = "|V9_CACHE_LAYER77_NAME=Mechanical 9|V9_CACHE_LAYER77_LAYERID=16908297";
+        let mut stack = BTreeMap::new();
+        stack.insert(
+            9,
+            spec(
+                "Top Assembly",
+                true,
+                KindSpec::Set("AssemblyTop".to_string()),
+            ),
+        );
+        let out = write_stack_into_params(block, &stack, &[], &[]);
+        assert!(!out.contains("LAYER_V8_"));
+        assert!(!out.contains("|LAYER65"));
+    }
+
+    #[test]
+    fn the_keys_give_the_mapping_altium_would_build() {
+        let block = "|V9_CACHE_LAYER70_LAYERID=16908290|V9_CACHE_LAYER70_MECHKIND=AssemblyTop\
+|V9_CACHE_LAYER83_LAYERID=16908303|V9_CACHE_LAYER83_MECHKIND=CourtyardTop\
+|V9_CACHE_LAYER77_LAYERID=16908297";
+        assert_eq!(
+            layer_kind_entries_from_keys(block),
+            vec![
+                (
+                    layer_kind_id(2),
+                    numeric_kind_from_mechkind("AssemblyTop").unwrap()
+                ),
+                (
+                    layer_kind_id(15),
+                    numeric_kind_from_mechkind("CourtyardTop").unwrap()
+                ),
+            ]
+        );
     }
 }

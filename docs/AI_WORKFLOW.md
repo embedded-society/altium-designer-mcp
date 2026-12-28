@@ -257,8 +257,8 @@ tool — full details in **[docs/TOOLS.md](TOOLS.md)**.
 | Backups | `list_backups`, `restore_backup` |
 
 Editing tools such as `update_pad` back up an existing library before changing it. Creating
-a library has no previous file to back up, and `write_libpkg` writes its project file
-without a backup. See [Automatic Backups](../README.md#automatic-backups) for the tools
+a library has no previous file to back up. `write_libpkg` refuses an existing project file
+unless `overwrite` is true, and then backs it up before replacing its document list. See [Automatic Backups](../README.md#automatic-backups) for the tools
 that make backups and those that support `dry_run: true`.
 
 ## Tips for AI Assistants

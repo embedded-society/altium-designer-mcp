@@ -4,41 +4,61 @@
 #[allow(clippy::wildcard_imports)] // tightly-coupled reader split
 use super::*;
 
-/// Parses a binary pin record.
-pub(super) fn parse_binary_pin(data: &[u8]) -> Option<Pin> {
-    if data.len() < 20 {
+/// The shortest binary pin record: every field present and every string
+/// empty (`SCHLIB-FORMAT.md` §7.1).
+pub(super) const MIN_BINARY_PIN_LEN: usize = 31;
+
+/// A Pascal string of a binary pin record (`SCHLIB-FORMAT.md` §3.3): `u8`
+/// length then that many bytes in the writing machine's ANSI code page,
+/// decoded through the library's code page where the read detected one
+/// (§7.3; raw UTF-8 bytes, as a script stores them, are kept as UTF-8).
+/// `None` when the declared length overruns the record.
+fn pin_string(data: &[u8], offset: usize) -> Option<(String, usize)> {
+    let len = usize::from(*data.get(offset)?);
+    let start = offset + 1;
+    let end = start + len;
+    let bytes = data.get(start..end)?;
+    Some((
+        crate::altium::decode_altium_text_in(bytes, crate::altium::current_ansi_encoding()),
+        end,
+    ))
+}
+
+/// Parses a binary pin record (`SCHLIB-FORMAT.md` §7.1).
+///
+/// Only the first byte is the record type (§7.2: some third-party writers
+/// put other bytes in the remaining three). `None` for a damaged record — one
+/// shorter than 31 bytes, whose type byte is not 2, or whose strings overrun
+/// it (§7.2) — which the caller reports before it stops reading the stream.
+pub(in crate::altium::schlib) fn parse_binary_pin(data: &[u8]) -> Option<Pin> {
+    if data.len() < MIN_BINARY_PIN_LEN || data[0] != 2 {
         return None;
     }
 
-    let mut offset = 0;
+    // record type (4 bytes): only the first byte is read (above)
+    let mut offset = 4;
 
-    // record type (4 bytes) - should be 2 for pin
-    let _record_type = read_i32(data, offset)?;
-    offset += 4;
-
-    // unknown byte
+    // reserved byte
     offset += 1;
 
     // owner_part_id (2 bytes)
     let owner_part_id = read_i16(data, offset)?;
     offset += 2;
 
-    // owner_part_display_mode (1 byte): the pin's own alternate-view index,
-    // stored in the binary record (AltiumSharp reads it here). Preserved so a
-    // pin authored on a non-default display mode round-trips; the golden pins
-    // carry 0, so a from-scratch pin stays byte-identical.
-    let owner_part_display_mode = i32::from(data.get(offset).copied().unwrap_or(0));
+    // owner_part_display_mode (1 byte): the pin's own display mode (§7.1,
+    // §9.3).
+    let owner_part_display_mode = i32::from(*data.get(offset)?);
     offset += 1;
 
     // symbol flags (4 bytes: inner_edge, outer_edge, inside, outside)
-    let symbol_inner_edge = PinSymbol::from_id(data.get(offset).copied().unwrap_or(0));
-    let symbol_outer_edge = PinSymbol::from_id(data.get(offset + 1).copied().unwrap_or(0));
-    let symbol_inside = PinSymbol::from_id(data.get(offset + 2).copied().unwrap_or(0));
-    let symbol_outside = PinSymbol::from_id(data.get(offset + 3).copied().unwrap_or(0));
+    let symbol_inner_edge = PinSymbol::from_id(*data.get(offset)?);
+    let symbol_outer_edge = PinSymbol::from_id(*data.get(offset + 1)?);
+    let symbol_inside = PinSymbol::from_id(*data.get(offset + 2)?);
+    let symbol_outside = PinSymbol::from_id(*data.get(offset + 3)?);
     offset += 4;
 
     // description: Pascal short string [length:1][string]
-    let (description, next) = crate::altium::framing::read_pascal_string(data, offset);
+    let (description, next) = pin_string(data, offset)?;
     offset = next;
 
     // formal_type (1 byte): preserved on round-trip (Altium emits 1).
@@ -58,8 +78,10 @@ pub(super) fn parse_binary_pin(data: &[u8]) -> Option<Pin> {
     let hidden = (flags & 0x04) != 0;
     let show_name = (flags & 0x08) != 0;
     let show_designator = (flags & 0x10) != 0;
-    let graphically_locked = (flags & 0x40) != 0;
     let is_not_accessible = (flags & 0x20) != 0;
+    // Bits 0x40 and 0x80 are never set by Altium (§7.1); a third-party
+    // file's are kept as read.
+    let unknown_conglomerate_bits = flags & 0xC0;
 
     // length (2 bytes)
     let length = i32::from(read_i16(data, offset)?);
@@ -75,69 +97,49 @@ pub(super) fn parse_binary_pin(data: &[u8]) -> Option<Pin> {
     let colour = read_u32(data, offset)?;
     offset += 4;
 
-    // name: [length:1][string]
-    let (name, next) = crate::altium::framing::read_pascal_string(data, offset);
+    // name, designator, swap ids and default value: Pascal strings, every
+    // one present (a record whose strings overrun it is damaged, §7.2).
+    let (name, next) = pin_string(data, offset)?;
     offset = next;
-
-    // designator: [length:1][string]
-    let (designator, next) = crate::altium::framing::read_pascal_string(data, offset);
+    let (designator, next) = pin_string(data, offset)?;
     offset = next;
+    let (swap_id_group, next) = pin_string(data, offset)?;
+    offset = next;
+    let (part_and_sequence, next) = pin_string(data, offset)?;
+    offset = next;
+    let (default_value, _) = pin_string(data, offset)?;
 
-    // The Pascal reader advances by the declared size even for a short
-    // string. Every field through the designator must fit in this record.
-    if offset > data.len() {
-        return None;
-    }
-
-    // Legacy pins may omit whole tail fields. A length byte still promises
-    // that many bytes of text. Keep an empty part_and_sequence verbatim.
-    let mut tail_field = || {
-        if offset == data.len() {
-            return Some(String::new());
-        }
-        let (value, next) = crate::altium::framing::read_pascal_string(data, offset);
-        offset = next;
-        (next <= data.len()).then_some(value)
-    };
-    let swap_id_group = tail_field()?;
-    let part_and_sequence = tail_field()?;
-    let default_value = tail_field()?;
-
-    Some(Pin {
+    let mut pin = Pin::new(
         name,
         designator,
         x,
         y,
         length,
-        orientation: PinOrientation::from_flags(rotated, flipped),
-        electrical_type: PinElectricalType::from_id(electrical_type),
-        hidden,
-        show_name,
-        show_designator,
-        description,
-        owner_part_id: owner_part_id.into(),
-        owner_part_display_mode,
-        colour,
-        graphically_locked,
-        is_not_accessible,
-        symbol_inner_edge,
-        symbol_outer_edge,
-        symbol_inside,
-        symbol_outside,
-        formal_type,
-        swap_id_group,
-        part_and_sequence,
-        default_value,
-        // Aux-stream fields, filled by apply_pin_frac / apply_pin_symbol_line_widths
-        // after the whole Data stream is parsed (they are keyed by pin ordinal).
-        symbol_line_width: 0,
-        frac: None,
-        name_code_page: None,
-        owned_records: Vec::new(),
-        functions: Vec::new(),
-        selected_functions: Vec::new(),
-        function_params: Vec::new(),
-    })
+        PinOrientation::from_flags(rotated, flipped),
+    );
+    pin.electrical_type = PinElectricalType::from_id(electrical_type);
+    pin.hidden = hidden;
+    pin.show_name = show_name;
+    pin.show_designator = show_designator;
+    pin.description = description;
+    pin.owner_part_id = owner_part_id.into();
+    pin.owner_part_display_mode = owner_part_display_mode;
+    pin.colour = colour;
+    pin.graphically_locked = unknown_conglomerate_bits & 0x40 != 0;
+    pin.unknown_conglomerate_bits = unknown_conglomerate_bits;
+    pin.is_not_accessible = is_not_accessible;
+    pin.symbol_inner_edge = symbol_inner_edge;
+    pin.symbol_outer_edge = symbol_outer_edge;
+    pin.symbol_inside = symbol_inside;
+    pin.symbol_outside = symbol_outside;
+    pin.formal_type = formal_type;
+    pin.swap_id_group = swap_id_group;
+    pin.part_and_sequence = part_and_sequence;
+    pin.default_value = default_value;
+    // The side-stream fields (`frac`, `symbol_line_width`, `name_text`, …)
+    // are filled after the whole Data stream is read: they are keyed by pin
+    // index (§8).
+    Some(pin)
 }
 
 /// Parses a rectangle from properties.
@@ -1022,7 +1024,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn binary_pin_requires_the_designator_but_accepts_absent_tail_fields() {
+    fn a_short_or_overrunning_pin_record_is_damaged() {
+        // `SCHLIB-FORMAT.md` §7.2: a pin record shorter than 31 bytes, or
+        // whose strings overrun it, is damaged.
         use crate::altium::schlib::writer::write_binary_pin;
 
         let mut pin = Pin::new("CLK", "AB12", 0, 0, 10, PinOrientation::Right);
@@ -1031,14 +1035,33 @@ mod tests {
         let mut data = Vec::new();
         write_binary_pin(&mut data, &pin).unwrap();
         let body = &data[4..];
-        let core = body.windows(4).position(|w| w == b"AB12").unwrap() + 4;
-        for end in 0..core {
+        assert!(body.len() >= MIN_BINARY_PIN_LEN);
+        for end in 0..body.len() {
             assert!(parse_binary_pin(&body[..end]).is_none(), "cut at {end}");
         }
-        let legacy = parse_binary_pin(&body[..core]).unwrap();
-        assert_eq!(legacy.designator, "AB12");
-        assert!(legacy.swap_id_group.is_empty());
-        assert!(parse_binary_pin(&body[..core + 2]).is_none());
+        assert!(parse_binary_pin(body).is_some());
+        // A minimal record of exactly 31 bytes (all strings empty) is whole.
+        let mut bare = Pin::new("", "", 0, 0, 10, PinOrientation::Right);
+        bare.part_and_sequence = String::new();
+        let mut data = Vec::new();
+        write_binary_pin(&mut data, &bare).unwrap();
+        assert_eq!(data.len() - 4, MIN_BINARY_PIN_LEN);
+        assert!(parse_binary_pin(&data[4..]).is_some());
+    }
+
+    #[test]
+    fn only_the_first_byte_is_the_pin_record_type() {
+        // `SCHLIB-FORMAT.md` §7.2: some writers put `02 30 14 00` there.
+        use crate::altium::schlib::writer::write_binary_pin;
+
+        let pin = Pin::new("CLK", "7", 0, 0, 10, PinOrientation::Right);
+        let mut data = Vec::new();
+        write_binary_pin(&mut data, &pin).unwrap();
+        let mut body = data[4..].to_vec();
+        body[1..4].copy_from_slice(&[0x30, 0x14, 0x00]);
+        assert_eq!(parse_binary_pin(&body).unwrap().designator, "7");
+        body[0] = 3;
+        assert!(parse_binary_pin(&body).is_none());
     }
 
     #[test]

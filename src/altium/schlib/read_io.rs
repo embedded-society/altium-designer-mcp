@@ -40,10 +40,53 @@ impl SchLib {
     /// `budget`.
     pub(crate) fn read_with_budget<R: Read + Seek>(
         reader: R,
-        mut budget: Budget,
+        budget: Budget,
     ) -> AltiumResult<Self> {
         let mut cfb = crate::altium::open_ole(reader)?;
+        // Pascal strings and untwinned text are in the ANSI code page of the
+        // machine that wrote the file (`SCHLIB-FORMAT.md` §3.3, §7.3), which
+        // the file does not name (§16): it is detected from the header's
+        // twinned names, and everything below reads through it.
+        let code_page = Self::detect_code_page(&mut cfb);
+        let encoding = code_page
+            .and_then(crate::altium::ansi_encoding_for)
+            .unwrap_or_else(crate::altium::current_ansi_encoding);
+        let mut lib =
+            crate::altium::with_ansi_encoding(encoding, || Self::read_scoped(cfb, budget))?;
+        lib.ansi_code_page = code_page;
+        Ok(lib)
+    }
 
+    /// The ANSI code page the library was written in, from every header
+    /// name or description (`LibRef<n>`, `CompDescr<n>`) that carries a
+    /// `%UTF8%` twin beside its plain ANSI value; `None` without such
+    /// evidence (see [`crate::altium::detect_ansi_code_page`]).
+    fn detect_code_page<R: Read + Seek>(cfb: &mut CompoundFile<R>) -> Option<u32> {
+        let header = read_file_header(cfb).ok()?;
+        let fields: HashMap<String, &str> = header
+            .segments
+            .iter()
+            .filter_map(|segment| segment.split_once('='))
+            .map(|(key, value)| (key.to_ascii_lowercase(), value))
+            .collect();
+        let pairs: Vec<(String, String)> = fields
+            .iter()
+            .filter_map(|(key, plain)| {
+                let twin = fields.get(&format!("%utf8%{key}"))?;
+                Some((
+                    crate::altium::decode_utf8_param_value(twin),
+                    (*plain).to_string(),
+                ))
+            })
+            .collect();
+        crate::altium::detect_ansi_code_page(&pairs)
+    }
+
+    /// [`Self::read_with_budget`] inside the library's ANSI scope.
+    fn read_scoped<R: Read + Seek>(
+        mut cfb: CompoundFile<R>,
+        mut budget: Budget,
+    ) -> AltiumResult<Self> {
         let mut lib = Self::new();
         let warnings = &mut lib.read_warnings;
 
@@ -91,7 +134,7 @@ impl SchLib {
 
             let skipped_pins =
                 reader::parse_data_stream_with_warnings(&mut symbol, &data, &comp_name, warnings);
-            apply_pin_aux_streams(
+            let adopted = apply_pin_aux_streams(
                 &mut cfb,
                 &comp_name,
                 &mut symbol,
@@ -99,7 +142,7 @@ impl SchLib {
                 &mut budget,
                 warnings,
             )?;
-            carry_extra_streams(&mut cfb, &comp_name, &mut symbol, warnings);
+            carry_extra_streams(&mut cfb, &comp_name, &mut symbol, &adopted, warnings);
             read.push((comp_name, symbol));
         }
 
@@ -114,6 +157,24 @@ impl SchLib {
         // locale widens its storage names through a code page we cannot
         // reconstruct, which is why the declared name comes first.
         lib.section_keys_read = warnings.read_stream(&mut cfb, "/SectionKeys");
+        // Root streams nothing here reads are kept for the rewrite
+        // (`SCHLIB-FORMAT.md` §14.5), except the third-party placeholder
+        // `\x01Sh33tJ5`, which readers ignore (§2.2).
+        let root_streams: Vec<String> = cfb
+            .read_root_storage()
+            .filter(cfb::Entry::is_stream)
+            .map(|entry| entry.name().to_string())
+            .filter(|name| {
+                !["FileHeader", "Storage", "SectionKeys", "\u{1}Sh33tJ5"]
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(name))
+            })
+            .collect();
+        for name in root_streams {
+            if let Some(bytes) = warnings.read_stream(&mut cfb, &format!("/{name}")) {
+                lib.root_streams.push((name, bytes));
+            }
+        }
         let section_keys = lib
             .section_keys_read
             .as_deref()
@@ -435,11 +496,17 @@ fn section_keys_map(data: &[u8]) -> HashMap<String, String> {
         .collect()
 }
 
-/// Applies the optional per-component pin auxiliary streams. They sit
-/// alongside `Data` in the same storage and are keyed by pin ordinal, so they
-/// must be applied AFTER the pins are parsed. Absent streams (the common case)
-/// leave the pins untouched; an error once they inflate past the read's
-/// `budget`.
+/// Applies the optional per-component pin side streams (`SCHLIB-FORMAT.md`
+/// §8). They sit alongside `Data` in the same storage and are keyed by pin
+/// index, so they must be applied AFTER the pins are parsed. Absent streams
+/// (the common case) leave the pins untouched; an error once they inflate
+/// past the read's `budget`.
+///
+/// Every modelled stream sets the pin fields it holds. Any other stream of
+/// the storage in the same framing, whose entries all name pins, is adopted
+/// per pin ([`super::Pin::side_entries`]) so its entries move with their pin
+/// when pins are inserted or deleted (§14.5); a stream of any other form is
+/// left for [`carry_extra_streams`].
 fn apply_pin_aux_streams<R: Read + Seek>(
     cfb: &mut CompoundFile<R>,
     comp_name: &str,
@@ -447,19 +514,14 @@ fn apply_pin_aux_streams<R: Read + Seek>(
     skipped_pins: &[usize],
     budget: &mut Budget,
     warnings: &mut ReadWarnings,
-) -> AltiumResult<()> {
-    type Apply =
-        fn(&mut [super::Pin], &[usize], &[u8], &mut Budget) -> AltiumResult<storage::SkippedEntry>;
-    let streams: [(&str, Apply); 4] = [
-        ("PinFrac", pin_aux::apply_pin_frac),
-        ("PinSymbolLineWidth", pin_aux::apply_pin_symbol_line_widths),
-        ("PinWideText", pin_aux::apply_pin_wide_text_with_skips),
-        ("PinFunctionData", pin_aux::apply_pin_functions),
-    ];
-    for (name, apply) in streams {
-        let path = format!("{comp_name}/{name}");
+) -> AltiumResult<Vec<String>> {
+    let mut adopted = Vec::new();
+    for stream in &pin_aux::SIDE_STREAMS {
+        let path = format!("{comp_name}/{}", stream.name);
         if let Some(raw) = warnings.read_stream(cfb, &path) {
-            if let Some(offset) = apply(&mut symbol.pins, skipped_pins, &raw, budget)? {
+            if let Some(offset) =
+                pin_aux::apply_side_stream(stream, &mut symbol.pins, skipped_pins, &raw, budget)?
+            {
                 warnings.report(
                     &path,
                     format_args!("invalid compressed entry at byte {offset}"),
@@ -467,37 +529,65 @@ fn apply_pin_aux_streams<R: Read + Seek>(
             }
         }
     }
-    Ok(())
+    for name in storage_streams(cfb, comp_name) {
+        if READ_STREAMS.contains(&name.as_str()) || !name.starts_with("Pin") {
+            continue;
+        }
+        let path = format!("{comp_name}/{name}");
+        if let Some(raw) = warnings.read_stream(cfb, &path) {
+            if pin_aux::adopt_unknown_side_stream(
+                &name,
+                &mut symbol.pins,
+                skipped_pins,
+                &raw,
+                budget,
+            )? {
+                adopted.push(name);
+            }
+        }
+    }
+    Ok(adopted)
 }
 
-/// The streams of the component's storage this crate does not read — a
-/// `PinTextData`, say — are the names beside `Data` and
-/// the pin auxiliaries, kept verbatim as [`Symbol::extra_streams`].
-const READ_STREAMS: &[&str] = &[
-    "Data",
-    "PinFrac",
-    "PinSymbolLineWidth",
-    "PinWideText",
-    "PinFunctionData",
-];
-
-/// Carries every stream of the component's storage that nothing above reads.
-fn carry_extra_streams<R: Read + Seek>(
-    cfb: &mut CompoundFile<R>,
-    comp_name: &str,
-    symbol: &mut Symbol,
-    warnings: &mut ReadWarnings,
-) {
-    let extra: Vec<String> = cfb
-        .read_storage(format!("/{comp_name}"))
+/// The names of the streams in the component's storage.
+fn storage_streams<R: Read + Seek>(cfb: &CompoundFile<R>, comp_name: &str) -> Vec<String> {
+    cfb.read_storage(format!("/{comp_name}"))
         .map(|entries| {
             entries
                 .filter(cfb::Entry::is_stream)
                 .map(|entry| entry.name().to_string())
-                .filter(|name| !READ_STREAMS.contains(&name.as_str()))
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// The streams of the component's storage this crate reads: `Data` and the
+/// modelled pin side streams (`SCHLIB-FORMAT.md` §2.2).
+const READ_STREAMS: &[&str] = &[
+    "Data",
+    "PinFrac",
+    "PinSymbolLineWidth",
+    "PinPackageLength",
+    "PinTextData",
+    "PinWideText",
+    "PinFunctionData",
+    "PinMiscData",
+    "PinVerticalMarginData",
+];
+
+/// Carries every stream of the component's storage that nothing above reads
+/// or `adopted` per pin, verbatim, as [`Symbol::extra_streams`].
+fn carry_extra_streams<R: Read + Seek>(
+    cfb: &mut CompoundFile<R>,
+    comp_name: &str,
+    symbol: &mut Symbol,
+    adopted: &[String],
+    warnings: &mut ReadWarnings,
+) {
+    let extra: Vec<String> = storage_streams(cfb, comp_name)
+        .into_iter()
+        .filter(|name| !READ_STREAMS.contains(&name.as_str()) && !adopted.contains(name))
+        .collect();
     for name in extra {
         if let Some(bytes) = warnings.read_stream(cfb, &format!("{comp_name}/{name}")) {
             symbol.extra_streams.push((name, bytes));
@@ -621,38 +711,29 @@ fn read_file_header<R: Read + Seek>(cfb: &mut CompoundFile<R>) -> AltiumResult<F
             fields.get(&format!("%utf8%{key}")).copied(),
         )
     };
-    // Every listed component needs its own `LibRef{i}` field, so a count
-    // beyond the number of fields is malformed. Refusing it keeps a crafted
-    // count from sizing the vector below and aborting the process.
-    if comp_count > segments.len() {
-        return Err(AltiumError::parse_error(
-            4,
-            format!(
-                "FileHeader CompCount {comp_count} exceeds its {} fields",
-                segments.len()
-            ),
-        ));
-    }
-    let mut component_names = Vec::with_capacity(comp_count);
+    // Every listed component needs its own `LibRef{i}` field, so the walk
+    // is held to the fields there are: a count past them lists ghost
+    // entries, which Altium drops (`SCHLIB-FORMAT.md` §14.2, §15.2), and a
+    // crafted count cannot size the vector below.
+    let listed = comp_count.min(segments.len());
+    let mut component_names = Vec::with_capacity(listed);
     let mut component_descriptions = HashMap::new();
     let mut component_aliases = HashMap::new();
-    for i in 0..comp_count {
+    for i in 0..listed {
         if let Some(name) = text(format!("libref{i}")) {
             if let Some(desc) = text(format!("compdescr{i}")) {
                 component_descriptions.insert(name.clone(), desc);
             }
             // The component's aliases, as stored. Each takes a field of its
             // own, so the count is held to the fields there are.
+            // Each by its `%UTF8%` twin where it has one
+            // (`SCHDOC-FORMAT.md` §4.6).
             let aliases: Vec<String> = (0..fields
                 .get(&format!("aliascount{i}"))
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .unwrap_or(0)
                 .min(fields.len()))
-                .filter_map(|j| {
-                    fields
-                        .get(&format!("comp{i}alias{j}"))
-                        .map(|v| (*v).to_string())
-                })
+                .filter_map(|j| text(format!("comp{i}alias{j}")))
                 .collect();
             if !aliases.is_empty() {
                 component_aliases.insert(crate::altium::folded_name(&name), aliases);
@@ -822,7 +903,7 @@ mod tests {
     }
 
     #[test]
-    fn rejected_pins_do_not_shift_the_auxiliary_streams() {
+    fn a_damaged_pin_ends_the_stream_and_earlier_pins_keep_their_side_data() {
         use crate::altium::schlib::{pin_aux, writer, Pin, PinFrac, PinOrientation};
         use std::io::Cursor;
 
@@ -845,7 +926,7 @@ mod tests {
             pin.symbol_line_width = i;
             pin.functions = vec![format!("FUNC{i}")];
             writer::write_binary_pin(&mut data, &pin).unwrap();
-            if i == 1 || i == 3 {
+            if i == 3 {
                 // The last Pascal string claims a byte beyond the record.
                 // The frame still ends exactly at the following pin.
                 *data.last_mut().unwrap() = 1;
@@ -869,11 +950,12 @@ mod tests {
         }
         cfb.flush().unwrap();
         let lib = SchLib::read(cfb.into_inner()).unwrap();
-        assert_eq!(lib.read_warnings().len(), 2);
+        // `SCHLIB-FORMAT.md` §7.2: the damaged pin ends the stream.
+        assert_eq!(lib.read_warnings().len(), 1);
         assert!(lib.ensure_complete().is_err());
         let actual = &lib.get("REAL").unwrap().pins;
         assert_eq!(actual.len(), 2);
-        for (got, original) in actual.iter().zip([&pins[1], &pins[3]]) {
+        for (got, original) in actual.iter().zip([&pins[0], &pins[1]]) {
             assert_eq!(got.designator, original.designator);
             assert_eq!(got.frac, original.frac);
             assert_eq!(got.name, original.name);
@@ -1158,17 +1240,20 @@ mod tests {
     }
 
     #[test]
-    fn a_comp_count_past_the_header_fields_is_refused() {
-        // CompCount is file-derived and sizes the name vector, so an unchecked
-        // huge count aborts the process on allocation failure. It has to be
-        // refused as a parse error instead.
+    fn a_comp_count_past_the_header_fields_lists_ghost_entries() {
+        // CompCount is file-derived; a count past the header's fields lists
+        // ghost entries, which Altium drops (`SCHLIB-FORMAT.md` §14.2). The
+        // library opens, the walk is held to the fields (a huge count cannot
+        // size a vector), and the ghosts are reported.
         let dir = temp_dir();
         let path = dir.path().join("HugeCount.SchLib");
-        let header = header_block("|HEADER=Schematic Library|CompCount=500000000000000");
-        library_with(&path, &header, &[]);
+        let header =
+            header_block("|HEADER=Schematic Library|CompCount=500000000000000|LibRef0=REAL");
+        library_with(&path, &header, &["REAL"]);
 
-        let err = SchLib::open(&path).expect_err("a huge CompCount must be refused");
-        assert!(err.to_string().contains("CompCount"), "{err}");
+        let lib = SchLib::open(&path).expect("a ghost entry does not refuse the library");
+        assert!(lib.get("REAL").is_some());
+        assert!(lib.read_warnings().iter().any(|w| w.contains("CompCount")));
     }
 
     #[test]

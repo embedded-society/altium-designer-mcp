@@ -42,7 +42,7 @@
 //! genuinely Altium-authored stream still *reads* correctly (zlib inflate is
 //! standardised), so round-tripping a real off-grid pin is lossless.
 
-use super::primitives::{Pin, PinFrac};
+use super::primitives::{Pin, PinFrac, PinTextSettings};
 use super::storage;
 use crate::altium::bytes::{read_i32_le, read_u32_le};
 use crate::altium::error::AltiumResult;
@@ -52,6 +52,10 @@ use crate::altium::inflate::Budget;
 /// corrupt stream. The payloads are tiny (12 bytes, or a short parameter
 /// block), so 64 KiB is generous.
 const MAX_ENTRY_DECOMPRESSED: usize = 64 * 1024;
+
+/// Altium writes at most 254 characters of a pin string into the binary
+/// record and the whole text into `PinWideText` (`SCHLIB-FORMAT.md` §7.3).
+pub(super) const MAX_PIN_STRING_CHARS: usize = 254;
 
 /// Walks the compressed-storage entries after the header block, invoking
 /// `on_entry(pin_index, decompressed_payload)` for each well-formed entry
@@ -74,182 +78,569 @@ fn for_each_entry<F: FnMut(usize, &[u8])>(
     })
 }
 
-/// Encodes the `PinFrac` stream for `pins`, or `None` when every pin is on-grid
-/// (no fractional parts) — in which case Altium writes no stream and the
-/// storage stays byte-identical to the golden.
+// ======================= the modelled side streams =========================
+
+/// One pin side stream this crate models (`SCHLIB-FORMAT.md` §8): how a
+/// pin's fields become its entry, and how an entry sets them.
+pub(super) struct SideStream {
+    /// The stream's name, also its header's `HEADER` value (§3.4).
+    pub(super) name: &'static str,
+    /// The keys of a managed-text payload (§3.5) the pin's fields hold,
+    /// upper case; empty for a binary payload (`PinFrac`, `PinTextData`).
+    keys: &'static [&'static str],
+    /// The pin's entry, `None` when its fields are at their defaults.
+    encode: fn(&Pin) -> Option<Vec<u8>>,
+    /// Sets the pin's fields of this stream from an entry. Every field the
+    /// stream models is set, to its default when the entry lacks it.
+    apply: fn(&mut Pin, &[u8]),
+    /// Whether an entry the fields do not reproduce byte for byte is kept in
+    /// [`Pin::side_entries`] so it can go back as stored. Off for `PinFrac`
+    /// (Altium itself rewrites a short or long payload as 12 bytes, §8.2) and
+    /// `PinFunctionData` (whose pairs [`Pin::function_params`] keep).
+    keep_raw: bool,
+}
+
+/// The modelled pin side streams, in the order Altium creates them in a
+/// component's storage (`SCHLIB-FORMAT.md` §2.2).
+pub(super) const SIDE_STREAMS: [SideStream; 8] = [
+    SideStream {
+        name: "PinFrac",
+        keys: &[],
+        encode: frac_entry,
+        apply: apply_frac_entry,
+        keep_raw: false,
+    },
+    SideStream {
+        name: "PinSymbolLineWidth",
+        keys: &["SYMBOL_LINEWIDTH"],
+        encode: line_width_entry,
+        apply: apply_line_width_entry,
+        keep_raw: true,
+    },
+    SideStream {
+        name: "PinPackageLength",
+        keys: &["PINPACKAGELENGTH"],
+        encode: package_length_entry,
+        apply: apply_package_length_entry,
+        keep_raw: true,
+    },
+    SideStream {
+        name: "PinTextData",
+        keys: &[],
+        encode: text_data_entry,
+        apply: apply_text_data_entry,
+        keep_raw: true,
+    },
+    SideStream {
+        name: "PinWideText",
+        keys: &["NAME", "DESIG", "DESCRIPTION", "SWAPIDPART"],
+        encode: wide_text_entry,
+        apply: apply_wide_text_entry,
+        keep_raw: true,
+    },
+    SideStream {
+        name: "PinFunctionData",
+        keys: &[],
+        encode: function_entry,
+        apply: apply_function_entry,
+        keep_raw: false,
+    },
+    SideStream {
+        name: "PinMiscData",
+        keys: &["PAIRSWAPID"],
+        encode: misc_entry,
+        apply: apply_misc_entry,
+        keep_raw: true,
+    },
+    SideStream {
+        name: "PinVerticalMarginData",
+        keys: &["PINDESIGNATORVERTICALMARGIN", "PINNAMEVERTICALMARGIN"],
+        encode: vertical_margin_entry,
+        apply: apply_vertical_margin_entry,
+        keep_raw: true,
+    },
+];
+
+/// The modelled stream named `name`.
+pub(super) fn side_stream(name: &str) -> Option<&'static SideStream> {
+    SIDE_STREAMS.iter().find(|s| s.name == name)
+}
+
+/// The pairs of a managed-text payload (`SCHLIB-FORMAT.md` §3.5), in order;
+/// `None` when the payload is not managed text.
+fn text_pairs(payload: &[u8]) -> Option<Vec<(String, String)>> {
+    let text = decode_unicode_param_block(payload)?;
+    Some(
+        text.split('|')
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                part.split_once('=').map_or_else(
+                    || (part.to_string(), String::new()),
+                    |(k, v)| (k.to_string(), v.to_string()),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// A managed-text payload holding `pairs`, or `None` for no pair.
+fn text_payload(pairs: &[(String, String)]) -> Option<Vec<u8>> {
+    use std::fmt::Write as _;
+    if pairs.is_empty() {
+        return None;
+    }
+    let text = pairs.iter().fold(String::new(), |mut text, (k, v)| {
+        let _ = write!(text, "|{k}={v}");
+        text
+    });
+    Some(encode_unicode_param_block(&text))
+}
+
+/// The value of `key` (matched case-insensitively) among `pairs`.
+fn pair<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    pairs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.as_str())
+}
+
+impl SideStream {
+    /// The pairs of a managed-text entry this stream models, normalised for
+    /// comparison: keys upper case (`DESC`, a spelling some files use for the
+    /// description, as `DESCRIPTION`), sorted.
+    fn modelled(&self, pairs: &[(String, String)]) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(k, v)| {
+                let key = k.to_ascii_uppercase();
+                let key = if self.name == "PinWideText" && key == "DESC" {
+                    "DESCRIPTION".to_string()
+                } else {
+                    key
+                };
+                (key, v.clone())
+            })
+            .filter(|(k, _)| self.keys.contains(&k.as_str()))
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// The entry `pin` stores in this stream: the one kept as stored while it
+    /// still holds what the pin's fields do, else the fields' own entry
+    /// (managed text keeping the stored entry's other keys after it).
+    fn entry(&self, pin: &Pin) -> Option<Vec<u8>> {
+        let canonical = (self.encode)(pin);
+        let Some((_, raw)) = pin.side_entries.iter().find(|(n, _)| n == self.name) else {
+            return canonical;
+        };
+        if self.keys.is_empty() {
+            // A binary payload: kept while it decodes to the pin's fields.
+            let mut probe = pin.clone();
+            (self.apply)(&mut probe, raw);
+            return if probe == *pin {
+                Some(raw.clone())
+            } else {
+                canonical
+            };
+        }
+        let raw_pairs = text_pairs(raw).unwrap_or_default();
+        let canonical_pairs = canonical
+            .as_deref()
+            .and_then(text_pairs)
+            .unwrap_or_default();
+        if self.modelled(&raw_pairs) == self.modelled(&canonical_pairs) {
+            return Some(raw.clone());
+        }
+        let mut pairs = canonical_pairs;
+        pairs.extend(raw_pairs.into_iter().filter(|(k, _)| {
+            let key = k.to_ascii_uppercase();
+            !self.keys.contains(&key.as_str()) && (self.name != "PinWideText" || key != "DESC")
+        }));
+        text_payload(&pairs)
+    }
+
+    /// Applies one stored entry to `pin`, keeping it in
+    /// [`Pin::side_entries`] when the pin's fields do not reproduce it.
+    fn read_entry(&self, pin: &mut Pin, payload: &[u8]) {
+        (self.apply)(pin, payload);
+        if self.keep_raw && (self.encode)(pin).as_deref() != Some(payload) {
+            pin.side_entries.retain(|(n, _)| n != self.name);
+            pin.side_entries
+                .push((self.name.to_string(), payload.to_vec()));
+        }
+    }
+}
+
+/// Encodes one side stream for `pins`, or `None` when no pin has an entry
+/// (Altium then writes no stream, `SCHLIB-FORMAT.md` §8). `weight_key` is the
+/// header's `Weight` key in the library's key case (§8.1).
+fn encode_stream(
+    stream: &SideStream,
+    pins: &[Pin],
+    weight_key: &str,
+) -> AltiumResult<Option<Vec<u8>>> {
+    let entries: Vec<(usize, Vec<u8>)> = pins
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| stream.entry(p).map(|payload| (i, payload)))
+        .collect();
+    write_stream(stream.name, &entries, weight_key)
+}
+
+/// A side stream holding `entries` (pin index, payload) in ascending index
+/// order (§3.4), or `None` for none.
+fn write_stream(
+    name: &str,
+    entries: &[(usize, Vec<u8>)],
+    weight_key: &str,
+) -> AltiumResult<Option<Vec<u8>>> {
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let mut out = storage::start_stream_with(name, entries.len(), weight_key);
+    for (index, payload) in entries {
+        storage::write_entry(&mut out, &index.to_string(), payload)?;
+    }
+    Ok(Some(out))
+}
+
+/// Every pin side stream of a component, in the order they are written:
+/// the modelled ones (`SCHLIB-FORMAT.md` §2.2 order), then the streams only
+/// [`Pin::side_entries`] carry, in the order they first appear. Each entry
+/// is keyed by the pin's current index, so a pin inserted or deleted takes
+/// its side data with it (§14.5).
 ///
 /// # Errors
 ///
-/// Returns an error if an entry's compressed payload exceeds the 24-bit block
-/// size (never in practice — each payload is 12 bytes).
-pub(super) fn encode_pin_frac(pins: &[Pin]) -> crate::altium::error::AltiumResult<Option<Vec<u8>>> {
-    let entries: Vec<(usize, PinFrac)> = pins
-        .iter()
-        .enumerate()
-        .filter_map(|(i, p)| match p.frac {
-            Some(f) if !f.is_zero() => Some((i, f)),
-            _ => None,
-        })
-        .collect();
-    if entries.is_empty() {
-        return Ok(None);
-    }
-
-    let mut out = storage::start_stream("PinFrac", entries.len());
-    for (index, frac) in entries {
-        let mut payload = Vec::with_capacity(12);
-        payload.extend_from_slice(&frac.x.to_le_bytes());
-        payload.extend_from_slice(&frac.y.to_le_bytes());
-        payload.extend_from_slice(&frac.length.to_le_bytes());
-        storage::write_entry(&mut out, &index.to_string(), &payload)?;
-    }
-    Ok(Some(out))
-}
-
-/// Encodes the `PinSymbolLineWidth` stream for `pins`, or `None` when every pin
-/// has the default (zero) width — matching Altium's omit-when-default.
-///
-/// # Errors
-///
-/// Returns an error if an entry's compressed payload exceeds the 24-bit block
-/// size (never in practice — each payload is a short param block).
-pub(super) fn encode_pin_symbol_line_widths(
+/// When an entry cannot be framed.
+pub(super) fn encode_side_streams(
     pins: &[Pin],
-) -> crate::altium::error::AltiumResult<Option<Vec<u8>>> {
-    let entries: Vec<(usize, i32)> = pins
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.symbol_line_width != 0)
-        .map(|(i, p)| (i, p.symbol_line_width))
-        .collect();
-    if entries.is_empty() {
-        return Ok(None);
+    weight_key: &str,
+) -> AltiumResult<Vec<(String, Vec<u8>)>> {
+    let mut out = Vec::new();
+    for stream in &SIDE_STREAMS {
+        if let Some(bytes) = encode_stream(stream, pins, weight_key)? {
+            out.push((stream.name.to_string(), bytes));
+        }
     }
-
-    let mut out = storage::start_stream("PinSymbolLineWidth", entries.len());
-    for (index, width) in entries {
-        let payload = encode_unicode_param_block(&format!("|SYMBOL_LINEWIDTH={width}"));
-        storage::write_entry(&mut out, &index.to_string(), &payload)?;
+    let mut unknown: Vec<&str> = Vec::new();
+    for (name, _) in pins.iter().flat_map(|p| &p.side_entries) {
+        if side_stream(name).is_none() && !unknown.contains(&name.as_str()) {
+            unknown.push(name);
+        }
     }
-    Ok(Some(out))
+    for name in unknown {
+        let entries: Vec<(usize, Vec<u8>)> = pins
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                p.side_entries
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, payload)| (i, payload.clone()))
+            })
+            .collect();
+        if let Some(bytes) = write_stream(name, &entries, weight_key)? {
+            out.push((name.to_string(), bytes));
+        }
+    }
+    Ok(out)
 }
 
-/// Encodes the wide text of a pin, keyed by its original position.
-///
-/// This stream is the pin name's authoritative wide form. The binary pin
-/// record narrows the name through the writing machine's ANSI code page, so a
-/// name typed as real Unicode in the AD UI survives only here — which is the
-/// stream's whole purpose. A name a script authored goes back widened through
-/// its code page, as Altium stored it (`Pin::name_code_page`).
-///
-/// AD24 writes a designator as `DESIG` after `NAME` or on its own
-/// (`extended/symbols.SchLib`). Altium 365 also uses `DESC` for descriptions.
-pub(super) fn encode_pin_wide_text(
-    pins: &[Pin],
-) -> crate::altium::error::AltiumResult<Option<Vec<u8>>> {
-    let entries: Vec<(usize, String)> = pins
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| {
-            !p.name.is_ascii() || !p.designator.is_ascii() || !p.description.is_ascii()
-        })
-        .map(|(i, p)| {
-            let mut block = String::new();
-            for (key, value) in [("|NAME=", &p.name), ("|DESIG=", &p.designator)] {
-                if !value.is_ascii() {
-                    block.push_str(key);
-                    if let Some(page) = p.name_code_page {
-                        block.push_str(&crate::altium::widen_through(value, page));
-                    } else {
-                        block.push_str(value);
-                    }
-                }
-            }
-            if !p.description.is_ascii() {
-                block.push_str("|DESC=");
-                block.push_str(&p.description);
-            }
-            (i, block)
-        })
-        .collect();
-    if entries.is_empty() {
-        return Ok(None);
-    }
-
-    let mut out = storage::start_stream("PinWideText", entries.len());
-    for (index, block) in entries {
-        let payload = encode_unicode_param_block(&block);
-        storage::write_entry(&mut out, &index.to_string(), &payload)?;
-    }
-    Ok(Some(out))
-}
-
-/// Applies a parsed `PinWideText` stream onto `pins`, keyed by pin ordinal.
-///
-/// The stream's value is the name: the binary record holds only its narrowing
-/// through the authoring machine's code page — `?`s for what the page cannot
-/// hold, and bytes this crate would read as Windows-1252 even where they were
-/// Windows-1250 (`Čas` as `Èas`). A wide value that is itself the
-/// ANSI-widened form of UTF-8 bytes (a script's name, as in the golden) is
-/// folded back to the real name, and where the record held those UTF-8 bytes
-/// the page is kept so a rewrite stores the name the same way.
+/// Applies a stored modelled side stream to the pins it addresses.
 ///
 /// # Errors
 ///
 /// When the entries inflate past what the read's `budget` allows.
-pub(super) fn apply_pin_wide_text(
-    pins: &mut [Pin],
-    raw: &[u8],
-    budget: &mut Budget,
-) -> AltiumResult<()> {
-    apply_pin_wide_text_with_skips(pins, &[], raw, budget).map(|_| ())
-}
-
-/// Apply wide text to the surviving pins of a possibly incomplete read.
-pub(super) fn apply_pin_wide_text_with_skips(
+pub(super) fn apply_side_stream(
+    stream: &SideStream,
     pins: &mut [Pin],
     skipped_pins: &[usize],
     raw: &[u8],
     budget: &mut Budget,
 ) -> AltiumResult<storage::SkippedEntry> {
     for_each_entry(skipped_pins, raw, budget, |idx, payload| {
-        let Some(text) = decode_unicode_param_block(payload) else {
-            return;
-        };
-        let params = crate::altium::parse_pipe_params(&text);
-        let Some(pin) = pins.get_mut(idx) else {
-            return;
-        };
-        // The description's wide form, where the binary record narrowed it.
-        if let Some(desc) = params.get("desc").filter(|d| !d.is_empty()) {
-            pin.description.clone_from(desc);
-        }
-        // A single identifier can fit more than one page. Require one page
-        // to reproduce both wide values before treating this as a script pin.
-        let fields = [("name", &pin.name), ("desig", &pin.designator)];
-        if fields
-            .iter()
-            .any(|(key, _)| params.get(*key).is_some_and(|v| !v.is_ascii()))
-        {
-            if let Some(page) = crate::altium::WIDENING_PAGES.into_iter().find(|&page| {
-                fields.iter().all(|(key, value)| {
-                    params
-                        .get(*key)
-                        .filter(|wide| !wide.is_empty())
-                        .is_none_or(|wide| crate::altium::widen_through(value, page) == *wide)
-                })
-            }) {
-                pin.name_code_page = Some(page);
-                return;
-            }
-        }
-        for (key, field) in [("name", &mut pin.name), ("desig", &mut pin.designator)] {
-            if let Some(wide) = params.get(key).filter(|v| !v.is_empty()) {
-                *field = crate::altium::fold_ansi_widened(wide).unwrap_or_else(|| wide.clone());
-            }
+        if let Some(pin) = pins.get_mut(idx) {
+            stream.read_entry(pin, payload);
         }
     })
 }
+
+/// Reads a stream of the component's storage this crate does not model as a
+/// pin side stream: in the framing of `SCHLIB-FORMAT.md` §3.4, its header's
+/// `HEADER` its own name, every entry well formed and naming a pin. Each
+/// entry then travels with its pin ([`Pin::side_entries`]) and is
+/// renumbered with it (§14.5). Returns `false`, changing nothing, for a
+/// stream of any other form, which the caller carries whole.
+///
+/// # Errors
+///
+/// When the entries inflate past what the read's `budget` allows.
+pub(super) fn adopt_unknown_side_stream(
+    name: &str,
+    pins: &mut [Pin],
+    skipped_pins: &[usize],
+    raw: &[u8],
+    budget: &mut Budget,
+) -> AltiumResult<bool> {
+    let Some((header, _)) = crate::altium::framing::read_block(raw, 0) else {
+        return Ok(false);
+    };
+    let header = crate::altium::decode_windows1252(header);
+    let header = header.trim_end_matches('\0');
+    let named_so = header.split('|').any(|field| {
+        field
+            .split_once('=')
+            .is_some_and(|(k, v)| k.eq_ignore_ascii_case("HEADER") && v == name)
+    });
+    if !named_so {
+        return Ok(false);
+    }
+    let total = pins.len() + skipped_pins.len();
+    let mut entries: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut well_formed = true;
+    let skipped =
+        storage::for_each_entry(raw, MAX_ENTRY_DECOMPRESSED, budget, |_, key, payload, _| {
+            match key.parse::<usize>() {
+                Ok(ordinal) if ordinal < total && key == ordinal.to_string() => {
+                    if let Err(before) = skipped_pins.binary_search(&ordinal) {
+                        entries.push((ordinal - before, payload.to_vec()));
+                    }
+                }
+                _ => well_formed = false,
+            }
+        })?;
+    if skipped.is_some() || !well_formed {
+        return Ok(false);
+    }
+    for (idx, payload) in entries {
+        if let Some(pin) = pins.get_mut(idx) {
+            pin.side_entries.retain(|(n, _)| n != name);
+            pin.side_entries.push((name.to_string(), payload));
+        }
+    }
+    Ok(true)
+}
+
+// ---- PinFrac (§8.2) ----
+
+fn frac_entry(pin: &Pin) -> Option<Vec<u8>> {
+    let frac = pin.frac.filter(|f| !f.is_zero())?;
+    let mut payload = Vec::with_capacity(12);
+    payload.extend_from_slice(&frac.x.to_le_bytes());
+    payload.extend_from_slice(&frac.y.to_le_bytes());
+    payload.extend_from_slice(&frac.length.to_le_bytes());
+    Some(payload)
+}
+
+/// `SCHLIB-FORMAT.md` §8.2: 12 bytes; Altium also reads an 8-byte payload
+/// (the length fraction reads as 0) and a longer one by its first 12 bytes.
+/// A payload shorter than 8 bytes holds no position and is not applied.
+fn apply_frac_entry(pin: &mut Pin, payload: &[u8]) {
+    let (Some(x), Some(y)) = (read_i32_le(payload, 0), read_i32_le(payload, 4)) else {
+        return;
+    };
+    let length = read_i32_le(payload, 8).unwrap_or(0);
+    let frac = PinFrac { x, y, length };
+    pin.frac = if frac.is_zero() { None } else { Some(frac) };
+}
+
+// ---- PinSymbolLineWidth (§8.3) ----
+
+fn line_width_entry(pin: &Pin) -> Option<Vec<u8>> {
+    (pin.symbol_line_width != 0).then(|| {
+        encode_unicode_param_block(&format!("|SYMBOL_LINEWIDTH={}", pin.symbol_line_width))
+    })
+}
+
+fn apply_line_width_entry(pin: &mut Pin, payload: &[u8]) {
+    let Some(pairs) = text_pairs(payload) else {
+        return;
+    };
+    if let Some(width) = pair(&pairs, "SYMBOL_LINEWIDTH").and_then(|s| s.trim().parse::<i32>().ok())
+    {
+        pin.symbol_line_width = width;
+    }
+}
+
+// ---- PinPackageLength (§8.4) ----
+
+fn package_length_entry(pin: &Pin) -> Option<Vec<u8>> {
+    (pin.package_length != 0)
+        .then(|| encode_unicode_param_block(&format!("|PINPACKAGELENGTH={}", pin.package_length)))
+}
+
+fn apply_package_length_entry(pin: &mut Pin, payload: &[u8]) {
+    let Some(pairs) = text_pairs(payload) else {
+        return;
+    };
+    pin.package_length = pair(&pairs, "PINPACKAGELENGTH")
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+}
+
+// ---- PinTextData (§8.5) ----
+
+/// One block of a `PinTextData` entry: `u8` bit field, then the margin
+/// (`i32`) with bit `0x01` and the font id (`u16`) and colour (`u32`) with
+/// bit `0x10`.
+fn push_text_block(out: &mut Vec<u8>, block: &PinTextSettings) {
+    out.push(block.conglomerate);
+    if block.conglomerate & 0x01 != 0 {
+        out.extend_from_slice(&block.margin.to_le_bytes());
+    }
+    if block.conglomerate & 0x10 != 0 {
+        out.extend_from_slice(&block.font_id.to_le_bytes());
+        out.extend_from_slice(&block.color.to_le_bytes());
+    }
+}
+
+fn text_data_entry(pin: &Pin) -> Option<Vec<u8>> {
+    if pin.name_text.block_is_default() && pin.designator_text.block_is_default() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(22);
+    push_text_block(&mut out, &pin.name_text);
+    push_text_block(&mut out, &pin.designator_text);
+    Some(out)
+}
+
+/// Reads one block at `offset`, a field the payload ends inside reading its
+/// missing bytes as 0 (Altium loads a payload short of its layout so, §8.5).
+fn read_text_block(payload: &[u8], offset: &mut usize, into: &mut PinTextSettings) {
+    let byte = |at: usize| payload.get(at).copied().unwrap_or(0);
+    let mut take = |n: usize| {
+        let mut value = [0u8; 4];
+        for (i, slot) in value.iter_mut().enumerate().take(n) {
+            *slot = byte(*offset + i);
+        }
+        *offset += n;
+        value
+    };
+    into.conglomerate = take(1)[0];
+    into.margin = if into.conglomerate & 0x01 != 0 {
+        i32::from_le_bytes(take(4))
+    } else {
+        0
+    };
+    if into.conglomerate & 0x10 != 0 {
+        let font = take(2);
+        into.font_id = u16::from_le_bytes([font[0], font[1]]);
+        into.color = u32::from_le_bytes(take(4));
+    } else {
+        into.font_id = 0;
+        into.color = 0;
+    }
+}
+
+fn apply_text_data_entry(pin: &mut Pin, payload: &[u8]) {
+    let mut offset = 0;
+    read_text_block(payload, &mut offset, &mut pin.name_text);
+    read_text_block(payload, &mut offset, &mut pin.designator_text);
+}
+
+// ---- PinWideText (§8.6) ----
+
+/// Whether a pin string needs its wide form: it leaves ASCII (the record
+/// narrows it through the ANSI code page), or it has `from` characters or
+/// more — 254 for the name and designator, for which Altium writes an entry
+/// from 254 characters on, else 255, the first the record cannot hold
+/// (§7.3, §8.6).
+fn needs_wide(value: &str, from: usize) -> bool {
+    !value.is_ascii() || value.chars().count() >= from
+}
+
+/// The pin's `PinWideText` entry (`SCHLIB-FORMAT.md` §8.6): the full text of
+/// each string the binary record cannot hold faithfully — longer than 254
+/// characters, or outside ASCII — under `NAME`, `DESIG`, `DESCRIPTION` and
+/// `SWAPIDPART`.
+///
+/// A name a script authored goes back widened through its code page, as
+/// Altium stored it (`Pin::name_code_page`).
+fn wide_text_entry(p: &Pin) -> Option<Vec<u8>> {
+    let mut block = String::new();
+    for (key, value) in [("|NAME=", &p.name), ("|DESIG=", &p.designator)] {
+        if needs_wide(value, MAX_PIN_STRING_CHARS) {
+            block.push_str(key);
+            match p.name_code_page {
+                Some(page) if !value.is_ascii() => {
+                    block.push_str(&crate::altium::widen_through(value, page));
+                }
+                _ => block.push_str(value),
+            }
+        }
+    }
+    for (key, value) in [
+        ("|DESCRIPTION=", &p.description),
+        ("|SWAPIDPART=", &p.part_and_sequence),
+    ] {
+        if needs_wide(value, MAX_PIN_STRING_CHARS + 1) {
+            block.push_str(key);
+            if key == "|SWAPIDPART=" {
+                // A pipe would end the value: the swap id part stores it as
+                // the stand-in `Ž` (`SCHLIB-FORMAT.md` §8.6), a real `Ž`
+                // doubled (`SCHDOC-FORMAT.md` §4.7).
+                block.push_str(&value.replace('Ž', "ŽŽ").replace('|', "Ž"));
+            } else {
+                block.push_str(value);
+            }
+        }
+    }
+    (!block.is_empty()).then(|| encode_unicode_param_block(&block))
+}
+
+/// Applies a `PinWideText` entry to `pin`.
+///
+/// The stream's value is the name: the binary record holds only its narrowing
+/// through the authoring machine's code page — `?`s for what the page cannot
+/// hold, its first 254 characters for a longer one (§7.3), and bytes this
+/// crate would read as Windows-1252 even where they were Windows-1250 (`Čas`
+/// as `Èas`). A wide value that is itself the ANSI-widened form of UTF-8
+/// bytes (a script's name, as in the golden) is folded back to the real name,
+/// and where the record held those UTF-8 bytes the page is kept so a rewrite
+/// stores the name the same way. The description is read from `DESCRIPTION`
+/// (§8.6) or `DESC`, the swap id from `SWAPIDPART`.
+fn apply_wide_text_entry(pin: &mut Pin, payload: &[u8]) {
+    let Some(pairs) = text_pairs(payload) else {
+        return;
+    };
+    let get = |key: &str| pair(&pairs, key).filter(|v| !v.is_empty());
+    // The description's wide form, where the binary record narrowed it.
+    if let Some(desc) = get("DESCRIPTION").or_else(|| get("DESC")) {
+        pin.description = desc.to_string();
+    }
+    if let Some(swap) = get("SWAPIDPART") {
+        // `Ž` here is the pipe stand-in (§8.6: `SWAPIDPART=Ž&Ž` for `|&|`),
+        // `ŽŽ` a real `Ž` (`SCHDOC-FORMAT.md` §4.7).
+        pin.part_and_sequence = crate::altium::unescape_pipe_stand_in(swap);
+    }
+    // A single identifier can fit more than one page. Require one page
+    // to reproduce both wide values before treating this as a script pin.
+    let fields = [("NAME", &pin.name), ("DESIG", &pin.designator)];
+    if fields
+        .iter()
+        .any(|(key, _)| get(key).is_some_and(|v| !v.is_ascii()))
+    {
+        if let Some(page) = crate::altium::WIDENING_PAGES.into_iter().find(|&page| {
+            fields.iter().all(|(key, value)| {
+                get(key).is_none_or(|wide| {
+                    wide.is_ascii() || crate::altium::widen_through(value, page) == wide
+                })
+            })
+        }) {
+            pin.name_code_page = Some(page);
+            return;
+        }
+    }
+    for (key, field) in [("NAME", &mut pin.name), ("DESIG", &mut pin.designator)] {
+        if let Some(wide) = get(key) {
+            *field = crate::altium::fold_ansi_widened(wide).unwrap_or_else(|| wide.to_string());
+        }
+    }
+}
+
+// ---- PinFunctionData (§8.7) ----
 
 /// The two function lists of a `PinFunctionData` entry, by key stem, in the
 /// order Altium writes them: the preselected functions, then the defined.
@@ -270,12 +661,7 @@ fn is_function_key(key: &str, stem: &str) -> bool {
 /// The list `stem` names in a `PinFunctionData` entry's pairs, in order; the
 /// count is held to the pairs there are.
 fn function_list(pairs: &[(String, String)], stem: &str) -> Vec<String> {
-    let value = |key: &str| {
-        pairs
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(key))
-            .map(|(_, v)| v.clone())
-    };
+    let value = |key: &str| pair(pairs, key).map(str::to_string);
     let count = value(&format!("{stem}SCOUNT"))
         .and_then(|n| n.trim().parse::<usize>().ok())
         .unwrap_or(0)
@@ -317,86 +703,137 @@ fn pin_function_pairs(pin: &Pin) -> Option<Vec<(String, String)>> {
     (!pairs.is_empty()).then_some(pairs)
 }
 
+fn function_entry(pin: &Pin) -> Option<Vec<u8>> {
+    pin_function_pairs(pin).and_then(|pairs| text_payload(&pairs))
+}
+
+/// Applies a `PinFunctionData` entry: each pair as read, and the functions
+/// they define. The count is held to the fields the entry carries, so a
+/// crafted one cannot drive the walk.
+fn apply_function_entry(pin: &mut Pin, payload: &[u8]) {
+    let Some(text) = decode_unicode_param_block(payload) else {
+        return;
+    };
+    // Every pair verbatim, in stored order.
+    let pairs: Vec<(String, String)> = text
+        .split('|')
+        .filter_map(|part| part.split_once('='))
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+    pin.functions = function_list(&pairs, DEFINED);
+    pin.selected_functions = function_list(&pairs, SELECTED);
+    pin.function_params = pairs;
+}
+
+// ---- PinMiscData (§8.8) ----
+
+fn misc_entry(pin: &Pin) -> Option<Vec<u8>> {
+    (!pin.pair_swap_id.is_empty())
+        .then(|| encode_unicode_param_block(&format!("|PAIRSWAPID={}", pin.pair_swap_id)))
+}
+
+fn apply_misc_entry(pin: &mut Pin, payload: &[u8]) {
+    let Some(pairs) = text_pairs(payload) else {
+        return;
+    };
+    pin.pair_swap_id = pair(&pairs, "PAIRSWAPID").unwrap_or_default().to_string();
+}
+
+// ---- PinVerticalMarginData (§8.9) ----
+
+fn vertical_margin_entry(pin: &Pin) -> Option<Vec<u8>> {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    if let Some(margin) = pin.designator_text.vertical_margin {
+        let _ = write!(text, "|PINDESIGNATORVERTICALMARGIN={margin}");
+    }
+    if let Some(margin) = pin.name_text.vertical_margin {
+        let _ = write!(text, "|PINNAMEVERTICALMARGIN={margin}");
+    }
+    (!text.is_empty()).then(|| encode_unicode_param_block(&text))
+}
+
+fn apply_vertical_margin_entry(pin: &mut Pin, payload: &[u8]) {
+    let Some(pairs) = text_pairs(payload) else {
+        return;
+    };
+    let margin = |key: &str| pair(&pairs, key).and_then(|v| v.trim().parse::<i64>().ok());
+    pin.designator_text.vertical_margin = margin("PINDESIGNATORVERTICALMARGIN");
+    pin.name_text.vertical_margin = margin("PINNAMEVERTICALMARGIN");
+}
+
+// ============== slice-level forms of the streams (and their tests) ==========
+
+/// Encodes the `PinFrac` stream for `pins`, or `None` when every pin is
+/// on-grid (no fractional parts) — in which case Altium writes no stream.
+///
+/// # Errors
+///
+/// Returns an error if an entry's compressed payload exceeds the 24-bit block
+/// size (never in practice — each payload is 12 bytes).
+#[cfg(test)]
+pub(super) fn encode_pin_frac(pins: &[Pin]) -> AltiumResult<Option<Vec<u8>>> {
+    encode_stream(&SIDE_STREAMS[0], pins, "Weight")
+}
+
+/// Encodes the `PinSymbolLineWidth` stream for `pins`, or `None` when every
+/// pin has the default (zero) width — matching Altium's omit-when-default.
+///
+/// # Errors
+///
+/// When an entry cannot be framed.
+#[cfg(test)]
+pub(super) fn encode_pin_symbol_line_widths(pins: &[Pin]) -> AltiumResult<Option<Vec<u8>>> {
+    encode_stream(&SIDE_STREAMS[1], pins, "Weight")
+}
+
+/// Encodes the `PinWideText` stream for `pins` ([`wide_text_entry`]).
+///
+/// # Errors
+///
+/// When an entry cannot be framed.
+#[cfg(test)]
+pub(super) fn encode_pin_wide_text(pins: &[Pin]) -> AltiumResult<Option<Vec<u8>>> {
+    encode_stream(&SIDE_STREAMS[4], pins, "Weight")
+}
+
 /// Encodes the `PinFunctionData` stream for `pins`, or `None` when no pin has
 /// an entry — in which case Altium writes no stream.
 ///
 /// # Errors
 ///
 /// When an entry cannot be framed.
-pub(super) fn encode_pin_functions(
-    pins: &[Pin],
-) -> crate::altium::error::AltiumResult<Option<Vec<u8>>> {
-    use std::fmt::Write as _;
-    let entries: Vec<(usize, String)> = pins
-        .iter()
-        .enumerate()
-        .filter_map(|(i, p)| {
-            pin_function_pairs(p).map(|pairs| {
-                let block = pairs.iter().fold(String::new(), |mut block, (key, value)| {
-                    let _ = write!(block, "|{key}={value}");
-                    block
-                });
-                (i, block)
-            })
-        })
-        .collect();
-    if entries.is_empty() {
-        return Ok(None);
-    }
-
-    let mut out = storage::start_stream("PinFunctionData", entries.len());
-    for (index, block) in entries {
-        storage::write_entry(
-            &mut out,
-            &index.to_string(),
-            &encode_unicode_param_block(&block),
-        )?;
-    }
-    Ok(Some(out))
+#[cfg(test)]
+pub(super) fn encode_pin_functions(pins: &[Pin]) -> AltiumResult<Option<Vec<u8>>> {
+    encode_stream(&SIDE_STREAMS[5], pins, "Weight")
 }
 
-/// Applies a parsed `PinFunctionData` stream onto `pins`, keyed by pin
-/// ordinal: each entry's pairs as read, and the functions they define. The
-/// count is held to the fields the entry carries, so a crafted one cannot
-/// drive the walk.
+/// Applies a parsed `PinWideText` stream onto `pins`, keyed by pin ordinal.
 ///
 /// # Errors
 ///
 /// When the entries inflate past what the read's `budget` allows.
+pub(super) fn apply_pin_wide_text(
+    pins: &mut [Pin],
+    raw: &[u8],
+    budget: &mut Budget,
+) -> AltiumResult<()> {
+    apply_side_stream(&SIDE_STREAMS[4], pins, &[], raw, budget).map(|_| ())
+}
+
+/// Applies a parsed `PinFunctionData` stream onto `pins`.
+///
+/// # Errors
+///
+/// When the entries inflate past what the read's `budget` allows.
+#[cfg(test)]
 pub(super) fn apply_pin_functions(
     pins: &mut [Pin],
     skipped_pins: &[usize],
     raw: &[u8],
     budget: &mut Budget,
 ) -> AltiumResult<storage::SkippedEntry> {
-    for_each_entry(skipped_pins, raw, budget, |idx, payload| {
-        let Some(text) = decode_unicode_param_block(payload) else {
-            return;
-        };
-        // Every pair verbatim, in stored order.
-        let pairs: Vec<(String, String)> = text
-            .split('|')
-            .filter_map(|part| part.split_once('='))
-            .map(|(key, value)| (key.to_string(), value.to_string()))
-            .collect();
-        if let Some(pin) = pins.get_mut(idx) {
-            pin.functions = function_list(&pairs, DEFINED);
-            pin.selected_functions = function_list(&pairs, SELECTED);
-            pin.function_params = pairs;
-        }
-    })
-}
-
-/// Encodes a Unicode (UTF-16LE) parameter block: `[u32 LE byte_len][utf16le]`.
-/// The length counts the UTF-16 byte count (not including its own 4 bytes),
-/// matching `AltiumSharp`'s `WriteUnicodeParameterBlock` / `ReadUnicodeParameterBlock`.
-fn encode_unicode_param_block(text: &str) -> Vec<u8> {
-    let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    let mut out = Vec::with_capacity(4 + utf16.len());
-    #[allow(clippy::cast_possible_truncation)] // a SYMBOL_LINEWIDTH param block is tiny
-    out.extend_from_slice(&(utf16.len() as u32).to_le_bytes());
-    out.extend_from_slice(&utf16);
-    out
+    apply_side_stream(&SIDE_STREAMS[5], pins, skipped_pins, raw, budget)
 }
 
 /// Applies a parsed `PinFrac` stream onto `pins`, keyed by pin ordinal.
@@ -404,55 +841,40 @@ fn encode_unicode_param_block(text: &str) -> Vec<u8> {
 /// # Errors
 ///
 /// When the entries inflate past what the read's `budget` allows.
+#[cfg(test)]
 pub(super) fn apply_pin_frac(
     pins: &mut [Pin],
     skipped_pins: &[usize],
     raw: &[u8],
     budget: &mut Budget,
 ) -> AltiumResult<storage::SkippedEntry> {
-    for_each_entry(skipped_pins, raw, budget, |idx, payload| {
-        if payload.len() < 12 {
-            return;
-        }
-        let (Some(x), Some(y), Some(length)) = (
-            read_i32_le(payload, 0),
-            read_i32_le(payload, 4),
-            read_i32_le(payload, 8),
-        ) else {
-            return;
-        };
-        if let Some(pin) = pins.get_mut(idx) {
-            let frac = PinFrac { x, y, length };
-            pin.frac = if frac.is_zero() { None } else { Some(frac) };
-        }
-    })
+    apply_side_stream(&SIDE_STREAMS[0], pins, skipped_pins, raw, budget)
 }
 
-/// Applies a parsed `PinSymbolLineWidth` stream onto `pins`, keyed by pin ordinal.
+/// Applies a parsed `PinSymbolLineWidth` stream onto `pins`.
 ///
 /// # Errors
 ///
 /// When the entries inflate past what the read's `budget` allows.
+#[cfg(test)]
 pub(super) fn apply_pin_symbol_line_widths(
     pins: &mut [Pin],
     skipped_pins: &[usize],
     raw: &[u8],
     budget: &mut Budget,
 ) -> AltiumResult<storage::SkippedEntry> {
-    for_each_entry(skipped_pins, raw, budget, |idx, payload| {
-        let Some(text) = decode_unicode_param_block(payload) else {
-            return;
-        };
-        let params = crate::altium::parse_pipe_params(&text);
-        if let Some(width) = params
-            .get("symbol_linewidth")
-            .and_then(|s| s.trim().parse::<i32>().ok())
-        {
-            if let Some(pin) = pins.get_mut(idx) {
-                pin.symbol_line_width = width;
-            }
-        }
-    })
+    apply_side_stream(&SIDE_STREAMS[1], pins, skipped_pins, raw, budget)
+}
+
+/// Encodes a Unicode (UTF-16LE) parameter block: `[u32 LE byte_len][utf16le]`
+/// (`SCHLIB-FORMAT.md` §3.5, managed text).
+fn encode_unicode_param_block(text: &str) -> Vec<u8> {
+    let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut out = Vec::with_capacity(4 + utf16.len());
+    #[allow(clippy::cast_possible_truncation)] // bounded by MAX_ENTRY_DECOMPRESSED in practice
+    out.extend_from_slice(&(utf16.len() as u32).to_le_bytes());
+    out.extend_from_slice(&utf16);
+    out
 }
 
 /// Decodes a Unicode parameter block written by [`encode_unicode_param_block`].
@@ -563,12 +985,16 @@ mod tests {
 
     #[test]
     fn a_description_outside_ascii_rides_in_pin_wide_text() {
-        // Altium 365 stores `|DESC=` for a pin whose description leaves ASCII.
+        // `SCHLIB-FORMAT.md` §8.6: the key is `DESCRIPTION`.
         let mut wide = pin();
         wide.description = "I\u{b2}C clock, 1-\u{b5}F".to_string();
         let stream = encode_pin_wide_text(std::slice::from_ref(&wide))
             .expect("encode")
-            .expect("a DESC entry");
+            .expect("a DESCRIPTION entry");
+        assert_eq!(
+            wide_text_entry(&wide).and_then(|p| decode_unicode_param_block(&p)),
+            Some(format!("|DESCRIPTION={}", wide.description))
+        );
         let mut narrowed = pin();
         narrowed.description = "I?C clock, 1-?F".to_string();
         let mut pins = [narrowed];
@@ -598,18 +1024,40 @@ mod tests {
     }
 
     #[test]
-    fn a_frac_entry_too_short_to_hold_three_coordinates_is_skipped() {
-        // A partial entry would otherwise read whichever bytes followed it as
-        // a coordinate, nudging the pin off-grid by an arbitrary amount.
-        let mut pins = vec![pin()];
-        apply_pin_frac(
-            &mut pins,
-            &[],
-            &aux_stream(&[(0, vec![0_u8; 11])]),
-            &mut Budget::default(),
-        )
-        .expect("within budget");
-        assert!(pins[0].frac.is_none(), "a short entry must not apply");
+    fn a_frac_entry_reads_as_altium_reads_it() {
+        // `SCHLIB-FORMAT.md` §8.2: an 8-byte payload reads with
+        // `Length_Frac` = 0, a 16-byte one by its first 12 bytes; a payload
+        // too short for X and Y holds no position.
+        let words = |w: &[i32]| w.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        for (payload, expected) in [
+            (words(&[7]), None),
+            (
+                words(&[7, 8]),
+                Some(PinFrac {
+                    x: 7,
+                    y: 8,
+                    length: 0,
+                }),
+            ),
+            (
+                words(&[7, 8, 9, 10]),
+                Some(PinFrac {
+                    x: 7,
+                    y: 8,
+                    length: 9,
+                }),
+            ),
+        ] {
+            let mut pins = vec![pin()];
+            apply_pin_frac(
+                &mut pins,
+                &[],
+                &aux_stream(&[(0, payload.clone())]),
+                &mut Budget::default(),
+            )
+            .expect("within budget");
+            assert_eq!(pins[0].frac, expected, "{payload:?}");
+        }
 
         // An entry naming a pin the symbol does not have.
         let mut pins = vec![pin()];
@@ -927,5 +1375,210 @@ mod tests {
         let raw = aux_stream(&[(7, encode_unicode_param_block("|NAME=GHOST"))]);
         apply_pin_wide_text(&mut pins, &raw, &mut Budget::default()).expect("within budget");
         assert_eq!(pins[0].name, "A", "the one real pin stays untouched");
+    }
+
+    // ==================== the §8.4, §8.5, §8.8, §8.9 streams =================
+
+    /// Applies one modelled stream's single entry for pin 0.
+    fn read_one(stream: &str, payload: &[u8]) -> Pin {
+        let mut pins = vec![pin()];
+        let raw = aux_stream(&[(0, payload.to_vec())]);
+        apply_side_stream(
+            side_stream(stream).expect("modelled"),
+            &mut pins,
+            &[],
+            &raw,
+            &mut Budget::default(),
+        )
+        .expect("within budget");
+        pins.remove(0)
+    }
+
+    #[test]
+    fn pin_text_data_decodes_the_spec_example() {
+        // `SCHLIB-FORMAT.md` §8.5: `17 20A10700 0400 FF000000 | 01 E0930400`.
+        let payload = [
+            0x17, 0x20, 0xA1, 0x07, 0x00, 0x04, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x01, 0xE0, 0x93,
+            0x04, 0x00,
+        ];
+        let read = read_one("PinTextData", &payload);
+        assert_eq!(read.name_text.conglomerate, 0x17);
+        assert_eq!(read.name_text.margin, 500_000);
+        assert_eq!(read.name_text.font_id, 4);
+        assert_eq!(read.name_text.color, 0x0000_00FF);
+        assert_eq!(read.designator_text.conglomerate, 0x01);
+        assert_eq!(read.designator_text.margin, 300_000);
+        assert_eq!(
+            (read.designator_text.font_id, read.designator_text.color),
+            (0, 0)
+        );
+        // The fields reproduce the entry, so nothing is kept raw.
+        assert!(read.side_entries.is_empty());
+        assert_eq!(text_data_entry(&read).as_deref(), Some(&payload[..]));
+    }
+
+    #[test]
+    fn a_short_pin_text_data_entry_reads_its_missing_bytes_as_zero() {
+        // §8.5: a payload 2 bytes short loads with the missing bytes 0, and
+        // the save writes the full block.
+        let payload = [
+            0x17, 0x20, 0xA1, 0x07, 0x00, 0x04, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x01, 0xE0, 0x93,
+        ];
+        let read = read_one("PinTextData", &payload);
+        assert_eq!(read.designator_text.margin, 37_856);
+        // Kept as stored while the fields are unchanged...
+        let stream = side_stream("PinTextData").unwrap();
+        assert_eq!(stream.entry(&read).as_deref(), Some(&payload[..]));
+        // ...and written whole once they are edited.
+        let mut edited = read;
+        edited.designator_text.margin = 300_000;
+        assert_eq!(stream.entry(&edited).map(|e| e.len()), Some(16));
+    }
+
+    #[test]
+    fn package_length_pair_swap_id_and_vertical_margins_decode() {
+        let text = |t: &str| encode_unicode_param_block(t);
+        // §8.4: 100 mil is 1000000.
+        let read = read_one("PinPackageLength", &text("|PINPACKAGELENGTH=1000000"));
+        assert_eq!(read.package_length, 1_000_000);
+        assert!(read.side_entries.is_empty());
+        // §8.8.
+        let read = read_one("PinMiscData", &text("|PAIRSWAPID=PR1"));
+        assert_eq!(read.pair_swap_id, "PR1");
+        assert!(read.side_entries.is_empty());
+        // §8.9.
+        let read = read_one(
+            "PinVerticalMarginData",
+            &text("|PINDESIGNATORVERTICALMARGIN=0|PINNAMEVERTICALMARGIN=0"),
+        );
+        assert_eq!(read.designator_text.vertical_margin, Some(0));
+        assert_eq!(read.name_text.vertical_margin, Some(0));
+        assert!(read.side_entries.is_empty());
+    }
+
+    #[test]
+    fn a_managed_text_entry_keeps_the_keys_it_does_not_model() {
+        let stored = encode_unicode_param_block("|PAIRSWAPID=PR1|FUTURE=7");
+        let read = read_one("PinMiscData", &stored);
+        assert_eq!(read.pair_swap_id, "PR1");
+        let stream = side_stream("PinMiscData").unwrap();
+        assert_eq!(stream.entry(&read), Some(stored));
+        let mut edited = read;
+        edited.pair_swap_id = "PR2".to_string();
+        let rebuilt = stream
+            .entry(&edited)
+            .and_then(|e| decode_unicode_param_block(&e));
+        assert_eq!(rebuilt.as_deref(), Some("|PAIRSWAPID=PR2|FUTURE=7"));
+    }
+
+    #[test]
+    fn wide_text_reads_description_desc_and_swap_id_part() {
+        // §8.6: `DESCRIPTION` and `SWAPIDPART`; `DESC` is read too.
+        let read = read_one(
+            "PinWideText",
+            &encode_unicode_param_block("|DESCRIPTION=\u{4e2d}\u{6587}|SWAPIDPART=\u{17d}&\u{17d}"),
+        );
+        assert_eq!(read.description, "\u{4e2d}\u{6587}");
+        assert_eq!(read.part_and_sequence, "|&|");
+        let read = read_one("PinWideText", &encode_unicode_param_block("|DESC=\u{4e2d}"));
+        assert_eq!(read.description, "\u{4e2d}");
+        // A stored `DESC` entry goes back as stored while it holds the text.
+        let stream = side_stream("PinWideText").unwrap();
+        assert_eq!(
+            stream.entry(&read),
+            Some(encode_unicode_param_block("|DESC=\u{4e2d}"))
+        );
+    }
+
+    #[test]
+    fn a_long_ascii_name_gets_a_wide_entry() {
+        // §8.6: an entry whenever a name or designator has 254 or more
+        // characters.
+        let mut long = pin();
+        long.name = "N".repeat(254);
+        let entry = wide_text_entry(&long).and_then(|e| decode_unicode_param_block(&e));
+        assert_eq!(entry, Some(format!("|NAME={}", long.name)));
+        long.name = "N".repeat(253);
+        assert!(wide_text_entry(&long).is_none());
+    }
+
+    #[test]
+    fn side_data_follows_its_pin_when_pins_are_removed() {
+        // §14.5: renumber pin indices of side streams on insert or delete.
+        let mut pins: Vec<Pin> = (0..3).map(|_| pin()).collect();
+        pins[2].package_length = 1_000_000;
+        pins[2].name_text.conglomerate = 0x01;
+        pins[2].name_text.margin = 500_000;
+        pins[2]
+            .side_entries
+            .push(("PinFutureData".to_string(), b"future".to_vec()));
+        pins.remove(0);
+        let streams = encode_side_streams(&pins, "Weight").expect("encode");
+        let names: Vec<&str> = streams.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["PinPackageLength", "PinTextData", "PinFutureData"]);
+        for (name, raw) in &streams {
+            let mut keys = Vec::new();
+            storage::for_each_entry(
+                raw,
+                MAX_ENTRY_DECOMPRESSED,
+                &mut Budget::default(),
+                |_, k, _, _| {
+                    keys.push(k.to_string());
+                },
+            )
+            .expect("within budget");
+            assert_eq!(keys, ["1"], "{name}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_pin_stream_in_the_side_framing_is_adopted_per_pin() {
+        let mut pins = vec![pin(), pin()];
+        let mut raw = storage::start_stream("PinFutureData", 1);
+        storage::write_entry(&mut raw, "1", b"x").unwrap();
+        assert!(adopt_unknown_side_stream(
+            "PinFutureData",
+            &mut pins,
+            &[],
+            &raw,
+            &mut Budget::default()
+        )
+        .unwrap());
+        assert_eq!(
+            pins[1].side_entries,
+            [("PinFutureData".to_string(), b"x".to_vec())]
+        );
+        // A stream whose header names another stream, or an entry naming no
+        // pin, is left for the caller to carry whole.
+        let mut pins = vec![pin()];
+        assert!(!adopt_unknown_side_stream(
+            "PinOther",
+            &mut pins,
+            &[],
+            &raw,
+            &mut Budget::default()
+        )
+        .unwrap());
+        assert!(!adopt_unknown_side_stream(
+            "PinFutureData",
+            &mut pins,
+            &[],
+            &raw,
+            &mut Budget::default()
+        )
+        .unwrap());
+        assert!(pins[0].side_entries.is_empty());
+    }
+
+    #[test]
+    fn the_weight_key_follows_the_library_key_case() {
+        // §8.1: `WEIGHT` in E0 and E1 files.
+        let mut wide = pin();
+        wide.package_length = 5;
+        let streams = encode_side_streams(&[wide], "WEIGHT").unwrap();
+        let header = crate::altium::framing::read_block(&streams[0].1, 0)
+            .unwrap()
+            .0;
+        assert!(header.starts_with(b"|HEADER=PinPackageLength|WEIGHT=1"));
     }
 }

@@ -1060,8 +1060,11 @@ mod tests {
 
         let dir = test_temp_dir();
         let server = create_test_server(dir.path());
-        let mut region = Region::rectangle(-1.0, -1.0, 1.0, 1.0, Layer::TopOverlay);
-        region.v7_layer = Some("MECHANICAL4".to_string()); // disagrees with Top Overlay
+        // A keep-out region as Altium stores one in `footprints.PcbLib`:
+        // byte 56 with `V7_LAYER=TOP`. A mechanical token would decide the
+        // layer itself (`PCBDOC-FORMAT.md` §5.7.1) and not be carried.
+        let mut region = Region::rectangle(-1.0, -1.0, 1.0, 1.0, Layer::KeepOut);
+        region.v7_layer = Some("TOP".to_string()); // disagrees with Keep-Out
         let mut fp = Footprint::new("RGN");
         fp.add_pad(Pad::smd("1", 0.0, 0.0, 0.6, 0.5));
         fp.add_region(region);
@@ -1073,13 +1076,13 @@ mod tests {
         let before = PcbLib::open(&path).unwrap();
         assert_eq!(
             before.get("RGN").unwrap().regions[0].v7_layer.as_deref(),
-            Some("MECHANICAL4")
+            Some("TOP")
         );
 
         let r = server.call_batch_update(&json!({
             "filepath": path.to_string_lossy(),
             "operation": "rename_layer",
-            "parameters": { "from_layer": "Top Overlay", "to_layer": "Bottom Overlay" },
+            "parameters": { "from_layer": "Keep-Out Layer", "to_layer": "Bottom Overlay" },
         }));
         assert!(!r.is_error, "{}", get_result_text(&r));
 
@@ -1438,7 +1441,9 @@ mod tests {
     /// A batch parameter value the record cannot hold is refused by field,
     /// with the file untouched and no backup made.
     #[test]
-    fn update_parameters_refuses_a_pipe_in_the_value_before_any_backup() {
+    fn update_parameters_stores_a_pipe_in_the_value() {
+        // A pipe in a parameter value is written with the stand-ins of
+        // `SCHDOC-FORMAT.md` §4.7 and reads back as the pipe.
         let dir = test_temp_dir();
         let server = create_test_server(dir.path());
         let path = dir.path().join("Pipe.SchLib");
@@ -1449,14 +1454,17 @@ mod tests {
             "operation": "update_parameters",
             "parameters": { "param_name": "Value", "param_value": "1|2", "add_if_missing": true },
         }));
-        assert!(result.is_error);
-        let text = get_result_text(&result);
-        assert!(text.contains("parameters[].value contains '|'"), "{text}");
-        let backups = std::fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|e| e.path().extension().is_some_and(|x| x == "bak"))
-            .count();
-        assert_eq!(backups, 0, "no backup for a save that never happens");
+        assert!(!result.is_error, "{}", get_result_text(&result));
+        let lib = crate::altium::SchLib::open(&path).expect("reopen");
+        for symbol in lib.iter() {
+            assert!(
+                symbol
+                    .parameters
+                    .iter()
+                    .any(|p| p.name == "Value" && p.value == "1|2"),
+                "{}",
+                symbol.name
+            );
+        }
     }
 }

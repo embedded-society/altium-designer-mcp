@@ -117,9 +117,23 @@ order once a name changes.
 
 ## PinWideText Stream
 
-Each pin with non-ASCII text has one compressed entry keyed by its zero-based position.
-The payload is a little-endian 32-bit byte count followed by a UTF-16LE parameter
-block. `NAME` holds the pin name, `DESIG` its designator and `DESC` its description.
+Each pin with non-ASCII text, or with a name or designator of 254 characters or more (a
+description or swap id part of more than 254), has one compressed entry keyed by its
+zero-based position. The payload is a little-endian 32-bit byte count followed by a UTF-16LE
+parameter block. `NAME` holds the pin name, `DESIG` its designator, `DESCRIPTION` its
+description and `SWAPIDPART` its swap id part (SCHLIB-FORMAT.md §8.6); the reader also takes
+a description stored under `DESC`. The binary record then holds the first 254 characters.
+
+## Other pin side streams
+
+`PinPackageLength` (`PINPACKAGELENGTH`), `PinTextData` (the custom name and designator
+position, font and colour, two binary blocks), `PinMiscData` (`PAIRSWAPID`) and
+`PinVerticalMarginData` (`PINDESIGNATORVERTICALMARGIN`, `PINNAMEVERTICALMARGIN`) are decoded
+per SCHLIB-FORMAT.md §8.4, §8.5, §8.8 and §8.9 into the pin's `package_length`, `name_text`,
+`designator_text` and `pair_swap_id`. Every side stream is written from the pins in their
+current order, so a pin inserted or deleted takes its entries with it. An entry the pin's fields
+do not reproduce byte for byte, and every entry of an unknown `Pin…` stream in the same framing,
+travels with the pin in `side_entries` and goes back as stored.
 AD24 wrote both `DESIG` alone and `NAME` followed by `DESIG` in the
 `WIDEDESIG` symbol in `scripts/samples/extended/symbols.SchLib`.
 
@@ -342,9 +356,9 @@ appears in JSON as the bare number.
 
 | Field | Limit |
 |-------|-------|
-| Name / Designator / Description / SwapIdGroup / PartAndSequence / DefaultValue | 255 **encoded** bytes max per string |
-| Location.X, Location.Y | i16 range (±32767) |
-| Length | i16 range (±32767) |
+| Name / Designator / Description / PartAndSequence | cut to 254 characters (and 254 encoded bytes) in the record; the whole text goes to `PinWideText` |
+| SwapIdGroup / DefaultValue | 254 **encoded** bytes max per string (no wide form) |
+| Location.X, Location.Y, Length | ±21474 units with their `PinFrac` fractions (Altium's 32-bit 1/100 000 units, SCHLIB-FORMAT.md §14.2) |
 
 ### Pin Defaults
 
@@ -574,7 +588,7 @@ The first record of each component's Data stream. Keys as written (in order):
 | `SourceLibraryName` | string | `*` sentinel |
 | `SheetPartFileName` | string | `*` sentinel — scripted headers carry it, UI-authored ones omit it |
 | `TargetFileName` | string | `*` sentinel |
-| `AllPinCount` | int | A **stale** count Altium does not maintain (a UI-drawn 32-pin MCU stores `1`, a one-pin header `2`); carried verbatim on a read-modify-write, the pin count for a symbol built from scratch |
+| `AllPinCount` | int | The number of distinct pin designators among the pins of display mode 0 (SCHLIB-FORMAT.md §6), but a **stale** count Altium does not maintain (a UI-drawn 32-pin MCU stores `1`, a one-pin header `2`); carried verbatim on a read-modify-write, computed by `schlib::all_pin_count` for a symbol built from scratch. Written after `PartIDLocked` |
 | `AreaColor` | int | Fill colour (BGR, 11599871 = light yellow) |
 | `Color` | int | Border colour (BGR, 128 = dark red) |
 | `PartIDLocked` | bool | `T`/`F` |

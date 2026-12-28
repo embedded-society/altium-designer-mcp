@@ -396,6 +396,67 @@ pub struct PrimitiveGuid {
 pub const MAX_REPORTED_PAD_OVERLAPS: usize = 20;
 
 impl Footprint {
+    /// Whether this footprint was built in memory with no identity at all: no
+    /// footprint or primitive GUID, no pad unique id and no pad read from a
+    /// file.
+    fn has_no_identity(&self) -> bool {
+        self.guid.is_none()
+            && self
+                .pads
+                .iter()
+                .all(|p| p.guid.is_none() && p.unique_id.is_none() && p.raw_tail.is_none())
+            && self.arcs.iter().all(|p| p.guid.is_none())
+            && self.vias.iter().all(|p| p.guid.is_none())
+            && self.tracks.iter().all(|p| p.guid.is_none())
+            && self.text.iter().all(|p| p.guid.is_none())
+            && self.regions.iter().all(|p| p.guid.is_none())
+            && self.fills.iter().all(|p| p.guid.is_none())
+            && self.component_bodies.iter().all(|p| p.guid.is_none())
+    }
+
+    /// Gives a footprint with no identity a fresh GUID for itself and for each
+    /// primitive (`PrimitiveGuids`, `PCBLIB-FORMAT.md` §7.5) and a fresh unique
+    /// id for each pad (`UniqueIDPrimitiveInformation`, §7.5.1: 8 characters
+    /// from `A-Z` and `0-9`). A footprint with any identity is left alone.
+    pub(crate) fn assign_new_identities(&mut self) {
+        const ALPHABET: &[u8; 36] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        fn new_guid() -> String {
+            format!(
+                "{{{}}}",
+                uuid::Uuid::new_v4().hyphenated().to_string().to_uppercase()
+            )
+        }
+        if !self.has_no_identity() {
+            return;
+        }
+        self.guid = Some(new_guid());
+        for pad in &mut self.pads {
+            pad.guid = Some(new_guid());
+            let id = uuid::Uuid::new_v4()
+                .as_bytes()
+                .iter()
+                .take(8)
+                .map(|b| char::from(ALPHABET[usize::from(*b) % ALPHABET.len()]))
+                .collect();
+            pad.unique_id = Some(id);
+        }
+        self.arcs.iter_mut().for_each(|p| p.guid = Some(new_guid()));
+        self.vias.iter_mut().for_each(|p| p.guid = Some(new_guid()));
+        self.tracks
+            .iter_mut()
+            .for_each(|p| p.guid = Some(new_guid()));
+        self.text.iter_mut().for_each(|p| p.guid = Some(new_guid()));
+        self.regions
+            .iter_mut()
+            .for_each(|p| p.guid = Some(new_guid()));
+        self.fills
+            .iter_mut()
+            .for_each(|p| p.guid = Some(new_guid()));
+        self.component_bodies
+            .iter_mut()
+            .for_each(|p| p.guid = Some(new_guid()));
+    }
+
     /// Finds pairs of pads whose copper overlaps on a shared layer.
     ///
     /// Overlapping copper merges into a single net, so a footprint can pass every
@@ -1236,6 +1297,24 @@ impl PcbLib {
         crate::altium::save_atomic(path, "pcblib.tmp", |image| self.write(image))
     }
 
+    /// Gives each footprint built in memory the identities the current era
+    /// writes: a library with the 202-byte pad block (era A6) has
+    /// `PrimitiveGuids` for every footprint and `UniqueIDPrimitiveInformation`
+    /// for every footprint with pads (`PCBLIB-FORMAT.md` §1.4, §7.5, §7.5.1,
+    /// §10 item 7). The identities are stored in the footprint, so saving the
+    /// same library again writes the same ones.
+    ///
+    /// A footprint read from a file, or one that already carries any identity,
+    /// keeps what it has; so does every footprint of an older-era library.
+    pub(super) fn assign_new_identities(&mut self) {
+        if writer::library_pad_extension(&self.footprints) != 26 {
+            return;
+        }
+        for footprint in &mut self.footprints {
+            footprint.assign_new_identities();
+        }
+    }
+
     /// Returns the number of footprints in the library.
     #[must_use]
     pub const fn len(&self) -> usize {
@@ -1515,6 +1594,14 @@ impl PcbLib {
     /// The mechanical layers the library's layer stack declares (see
     /// [`MechanicalLayer`]), by number. Empty for a library built in memory,
     /// which has no stack of its own.
+    ///
+    /// A layer's kind comes from `Library/LayerKindMapping` whenever that
+    /// table holds entries: Altium Designer takes each layer's kind from it,
+    /// also for a layer without a `MECHKIND` key, and ignores `MECHKIND` keys
+    /// that differ (`PCBLIB-FORMAT.md` §9.2). With an empty or missing table
+    /// the `V9_CACHE` `MECHKIND` keys give the kinds, as Altium Designer
+    /// rebuilds the table from them. Only Mechanical 1-32 are listed: this
+    /// crate models no higher layer.
     #[must_use]
     pub fn mechanical_layers(&self) -> Vec<MechanicalLayer> {
         let Some(block) = self.metadata.library_params.as_deref() else {
@@ -1524,6 +1611,27 @@ impl PcbLib {
             block,
             self.ansi_encoding(),
         ));
+        let mapping: std::collections::HashMap<u32, u8> = self
+            .metadata
+            .layer_kind_mapping
+            .as_deref()
+            .map(layer_stack::decode_layer_kind_mapping)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let kind_of = |number: u8, key: Option<&String>| -> Option<String> {
+            let key = key.filter(|k| !k.is_empty()).cloned();
+            if mapping.is_empty() {
+                return key;
+            }
+            match mapping.get(&layer_kind::layer_kind_id(number)) {
+                // A number this crate does not know keeps the key's name.
+                Some(&kind) => layer_kind::mechkind_from_numeric(kind)
+                    .map(str::to_string)
+                    .or(key),
+                None => None,
+            }
+        };
         let mut layers: Vec<MechanicalLayer> = params
             .iter()
             .filter_map(|(key, id)| {
@@ -1541,7 +1649,7 @@ impl PcbLib {
                 Some(MechanicalLayer {
                     number,
                     name: field("NAME").cloned().unwrap_or_default(),
-                    kind: field("MECHKIND").filter(|k| !k.is_empty()).cloned(),
+                    kind: kind_of(number, field("MECHKIND")),
                     enabled: field("MECHENABLED").is_some_and(|v| v.eq_ignore_ascii_case("TRUE")),
                 })
             })
@@ -1644,6 +1752,47 @@ fn pair_name(top: Option<&MechanicalLayer>, bottom: Option<&MechanicalLayer>) ->
 
 #[cfg(test)]
 mod tests {
+    /// Layer kinds come from `LayerKindMapping` when it holds entries
+    /// (`PCBLIB-FORMAT.md` §9.2): a kind the `MECHKIND` key contradicts is
+    /// the mapping's, a layer the mapping leaves out has none, and with an
+    /// empty mapping the keys give the kinds. `layer_kinds.PcbLib` (Altium-
+    /// saved) carries mapping and keys that agree.
+    #[test]
+    fn layer_kinds_follow_the_layer_kind_mapping() {
+        use super::layer_kind::{encode_layer_kind_mapping, layer_kind_id};
+        let kinds = |lib: &super::PcbLib| -> Vec<(u8, Option<String>)> {
+            lib.mechanical_layers()
+                .into_iter()
+                .filter(|l| [3, 13, 15].contains(&l.number))
+                .map(|l| (l.number, l.kind))
+                .collect()
+        };
+        let mut lib = super::PcbLib::open("scripts/samples/manual/layer_kinds.PcbLib").unwrap();
+        assert_eq!(
+            kinds(&lib),
+            [
+                (3, Some("3DBodyBottom".into())),
+                (13, Some("AssemblyTop".into())),
+                (15, Some("CourtyardTop".into())),
+            ]
+        );
+        // M15 declared Assembly Top (1) in the mapping, M13 left out of it.
+        lib.metadata.layer_kind_mapping = Some(encode_layer_kind_mapping(&[
+            (layer_kind_id(3), 27),
+            (layer_kind_id(15), 1),
+        ]));
+        assert_eq!(
+            kinds(&lib),
+            [
+                (3, Some("3DBodyBottom".into())),
+                (13, None),
+                (15, Some("AssemblyTop".into())),
+            ]
+        );
+        lib.metadata.layer_kind_mapping = Some(encode_layer_kind_mapping(&[]));
+        assert_eq!(kinds(&lib)[2], (15, Some("CourtyardTop".into())));
+    }
+
     #[test]
     fn a_nested_texture_storage_survives_an_unrelated_edit() {
         use std::io::{Read as _, Write as _};
@@ -2275,8 +2424,9 @@ mod tests {
         assert!(got.min_distance_enabled);
         assert_eq!(
             with.raw_tail.as_ref().map(Vec::len),
-            Some(228 - 61),
-            "194-byte block plus the 34-byte override"
+            Some(236 - 61),
+            "the 202-byte block (N = 26) plus the 34-byte override: 236, as Altium \
+             Designer 26 writes it (PCBDOC-FORMAT.md §6.16.5); the entry size follows N"
         );
         let tail = with.raw_tail.as_ref().expect("raw tail");
         assert_eq!(tail[176 - 61..180 - 61], [1, 0, 0, 0], "entry count @176");
@@ -3373,11 +3523,10 @@ mod tests {
     }
 
     #[test]
-    fn binary_roundtrip_common_indices() {
-        // A board-context Track and Text carrying a net/component association must
-        // survive encode -> decode via the common-header indices (@3 net, @5
-        // polygon, @7 component). Dropping them on read and hard-coding 0xFF
-        // on write loses the association.
+    fn library_primitives_store_no_common_indices() {
+        // `PCBLIB-FORMAT.md` §5: in a library the net, polygon and component
+        // indices of the common header (@3, @5, @7) are always 0xFFFF, so a
+        // Track or Text carrying board-context indices is written without them.
         let mut original = Footprint::new("ROUNDTRIP_INDICES");
 
         let mut track = Track::new(-1.0, 0.0, 1.0, 0.0, 0.25, Layer::TopLayer);
@@ -3432,20 +3581,20 @@ mod tests {
         reader::parse_data_stream(&mut decoded, &data, None);
 
         assert_eq!(decoded.tracks.len(), 1);
-        assert_eq!(decoded.tracks[0].net_index, 5, "track net index");
-        assert_eq!(decoded.tracks[0].polygon_index, 2, "track polygon index");
+        assert_eq!(decoded.tracks[0].net_index, 0xFFFF, "track net index");
         assert_eq!(
-            decoded.tracks[0].component_index, 3,
+            decoded.tracks[0].polygon_index, 0xFFFF,
+            "track polygon index"
+        );
+        assert_eq!(
+            decoded.tracks[0].component_index, -1,
             "track component index"
         );
 
         assert_eq!(decoded.text.len(), 1);
-        assert_eq!(decoded.text[0].net_index, 9, "text net index");
-        assert_eq!(
-            decoded.text[0].polygon_index, 0xFFFF,
-            "text polygon stays none"
-        );
-        assert_eq!(decoded.text[0].component_index, 4, "text component index");
+        assert_eq!(decoded.text[0].net_index, 0xFFFF, "text net index");
+        assert_eq!(decoded.text[0].polygon_index, 0xFFFF, "text polygon index");
+        assert_eq!(decoded.text[0].component_index, -1, "text component index");
     }
 
     #[test]
@@ -3980,7 +4129,8 @@ mod tests {
         use super::primitives::PowerPlaneConnectStyle;
 
         // PR-7: the via flag word (tenting/keepout/locked), power-plane connection,
-        // paste-mask expansion and net index all survive encode -> decode.
+        // and paste-mask expansion survive encode -> decode; the net index is
+        // not stored in a library (`PCBLIB-FORMAT.md` §5).
         let mut original = Footprint::new("VIA_PP");
         let mut via = Via::new(1.0, 2.0, 0.8, 0.4);
         via.flags =
@@ -4006,7 +4156,7 @@ mod tests {
         assert!(approx_eq(d.power_plane_relief_expansion, 0.6, 0.001));
         assert!(approx_eq(d.power_plane_clearance, 0.7, 0.001));
         assert!(approx_eq(d.paste_mask_expansion, 0.05, 0.001));
-        assert_eq!(d.net_index, 42);
+        assert_eq!(d.net_index, 0xFFFF);
     }
 
     #[test]
@@ -4496,7 +4646,8 @@ mod tests {
         // Parse it back
         let entries = reader::parse_unique_id_stream(&uid_data.unwrap());
 
-        assert_eq!(entries.len(), 3);
+        // Only pads have an entry (`PCBLIB-FORMAT.md` §7.5.1).
+        assert_eq!(entries.len(), 2);
 
         // Find Pad entries
         let pad_entries: Vec<_> = entries
@@ -4507,13 +4658,7 @@ mod tests {
         assert_eq!(pad_entries[0].unique_id, "UID00001");
         assert_eq!(pad_entries[1].unique_id, "UID00002");
 
-        // Find Track entry
-        let track_entries: Vec<_> = entries
-            .iter()
-            .filter(|e| e.primitive_type == "Track")
-            .collect();
-        assert_eq!(track_entries.len(), 1);
-        assert_eq!(track_entries[0].unique_id, "TRACK001");
+        assert!(entries.iter().all(|e| e.primitive_type == "Pad"));
     }
 
     #[test]
@@ -4558,6 +4703,8 @@ mod tests {
         // A real footprint often has a silkscreen arc before the pads, so the first
         // pad is PRIMITIVEINDEX=1 (a single global, 0-based, Data-stream ordinal),
         // never 0 — the arc occupies ordinal 0. This locks the writer/reader contract.
+        // The arc's own unique id is not written: only pads have an entry
+        // (`PCBLIB-FORMAT.md` §7.5.1).
         let mut fp = Footprint::new("RT_UID");
         let mut arc = Arc::circle(0.0, 0.0, 0.5, 0.1, Layer::TopOverlay);
         arc.unique_id = Some("ARCUID01".to_string());
@@ -4572,9 +4719,8 @@ mod tests {
         let entries =
             reader::parse_unique_id_stream(&writer::encode_unique_id_stream(&fp).unwrap());
 
-        // Arc=0, then the two pads at 1 and 2 (never 0).
-        let arc_e = entries.iter().find(|e| e.primitive_type == "Arc").unwrap();
-        assert_eq!(arc_e.primitive_index, 0);
+        // Arc=0 (no entry), then the two pads at 1 and 2 (never 0).
+        assert!(entries.iter().all(|e| e.primitive_type == "Pad"));
         let mut pad_idx: Vec<usize> = entries
             .iter()
             .filter(|e| e.primitive_type == "Pad")
@@ -4589,28 +4735,22 @@ mod tests {
         fresh.add_pad(Pad::smd("1", -0.5, 0.0, 0.6, 0.5));
         fresh.add_pad(Pad::smd("2", 0.5, 0.0, 0.6, 0.5));
         reader::apply_unique_ids(&mut fresh, &entries);
-        assert_eq!(fresh.arcs[0].unique_id.as_deref(), Some("ARCUID01"));
+        assert_eq!(fresh.arcs[0].unique_id, None);
         assert_eq!(fresh.pads[0].unique_id.as_deref(), Some("PADUID01"));
         assert_eq!(fresh.pads[1].unique_id.as_deref(), Some("PADUID02"));
     }
 
     #[test]
-    fn unique_id_via_survives_stream_round_trip() {
-        // PR-R1: a Via's identity GUID survives the UniqueIDs stream encode ->
-        // decode -> apply round-trip (the write-tool path now passes it through).
+    fn a_via_unique_id_is_not_written() {
+        // Only pads have a `UniqueIDPrimitiveInformation` entry
+        // (`PCBLIB-FORMAT.md` §7.5.1), so a via's unique id writes no stream.
         use crate::altium::pcblib::Via;
         let mut fp = Footprint::new("RT_VIA_UID");
         let mut via = Via::new(0.0, 0.0, 0.6, 0.3);
         via.unique_id = Some("VIAUID42".to_string());
         fp.add_via(via);
-
-        let entries =
-            reader::parse_unique_id_stream(&writer::encode_unique_id_stream(&fp).unwrap());
-        // Apply onto a fresh, id-less footprint of identical shape.
-        let mut fresh = Footprint::new("RT_VIA_UID");
-        fresh.add_via(Via::new(0.0, 0.0, 0.6, 0.3));
-        reader::apply_unique_ids(&mut fresh, &entries);
-        assert_eq!(fresh.vias[0].unique_id.as_deref(), Some("VIAUID42"));
+        assert!(writer::encode_unique_id_stream(&fp).is_none());
+        assert_eq!(writer::encode_unique_id_header(&fp), 0u32.to_le_bytes());
     }
 
     #[test]
@@ -4829,10 +4969,87 @@ mod tests {
         assert_eq!(radii[5], 40);
     }
 
-    /// A unique id on a region, fill or component body travels through the
-    /// `UniqueIdPrimitiveInformation` streams and is re-attached on read.
+    fn written_stream(path: &std::path::Path, stream: &str) -> Vec<u8> {
+        use std::io::Read as _;
+        let mut cfb = cfb::open(path).expect("open");
+        let mut data = Vec::new();
+        cfb.open_stream(stream)
+            .expect("stream")
+            .read_to_end(&mut data)
+            .expect("read");
+        data
+    }
+
+    /// `PCBLIB-FORMAT.md` §1.4, §7.5, §7.5.1, §10 item 7: a footprint built in
+    /// memory and saved in a current-era library (202-byte pads) gets
+    /// `PrimitiveGuids` (one entry per record plus the footprint's own) and a
+    /// `UniqueIDPrimitiveInformation` entry per pad, at its record index; a
+    /// second save writes the same identities.
     #[test]
-    fn unique_ids_on_region_fill_and_body_survive_the_roundtrip() {
+    fn a_new_footprint_is_saved_with_the_identities_of_the_current_era() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("Ids.PcbLib");
+        let mut lib = PcbLib::new();
+        let mut footprint = Footprint::new("IDS");
+        footprint.add_track(Track::new(-1.0, 1.0, 1.0, 1.0, 0.15, Layer::TopOverlay));
+        footprint.add_pad(Pad::smd("1", -0.5, 0.0, 0.6, 0.5));
+        footprint.add_pad(Pad::smd("2", 0.5, 0.0, 0.6, 0.5));
+        footprint.primitive_order =
+            vec![PrimitiveKind::Track, PrimitiveKind::Pad, PrimitiveKind::Pad];
+        lib.add(footprint);
+        lib.save(&path).expect("save");
+        let first = lib.get("IDS").expect("footprint").clone();
+
+        let read = PcbLib::open(&path).expect("read");
+        let back = read.get("IDS").expect("footprint");
+        assert!(back.guid.is_some(), "the footprint's own entry (0x55)");
+        assert!(back.tracks[0].guid.is_some());
+        assert!(back.pads.iter().all(|p| p.guid.is_some()));
+        let uids = reader::parse_unique_id_stream(&written_stream(
+            &path,
+            "/IDS/UniqueIDPrimitiveInformation/Data",
+        ));
+        let indexed: Vec<(usize, &str)> = uids
+            .iter()
+            .map(|e| (e.primitive_index, e.primitive_type.as_str()))
+            .collect();
+        assert_eq!(indexed, [(1, "Pad"), (2, "Pad")]);
+        for entry in &uids {
+            assert_eq!(entry.unique_id.len(), 8);
+            assert!(entry
+                .unique_id
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()));
+        }
+        let guids = written_stream(&path, "/IDS/PrimitiveGuids/Data");
+        assert_eq!(guids.len(), 4 * 24);
+
+        lib.save(&path).expect("save again");
+        let again = lib.get("IDS").expect("footprint");
+        assert_eq!(again.guid, first.guid);
+        assert_eq!(again.pads[0].unique_id, first.pads[0].unique_id);
+    }
+
+    /// A footprint added to an older-era library (194-byte pads) gets no
+    /// identities: that era does not require them.
+    #[test]
+    fn a_new_footprint_in_an_older_era_library_gets_no_identities() {
+        let mut lib = PcbLib::open("scripts/samples/manual/pipe.PcbLib").expect("read");
+        let mut footprint = Footprint::new("OLD_ERA");
+        footprint.add_pad(Pad::smd("1", 0.0, 0.0, 0.6, 0.5));
+        lib.add(footprint);
+        let dir = tempfile::tempdir().expect("temp dir");
+        lib.save(dir.path().join("Old.PcbLib")).expect("save");
+        let footprint = lib.get("OLD_ERA").expect("footprint");
+        assert!(footprint.guid.is_none());
+        assert!(footprint.pads[0].unique_id.is_none());
+    }
+
+    /// A unique id on a region, fill or component body is not written: only
+    /// pads have a `UniqueIDPrimitiveInformation` entry (`PCBLIB-FORMAT.md`
+    /// §7.5.1).
+    #[test]
+    fn unique_ids_on_region_fill_and_body_are_not_written() {
         let mut lib = PcbLib::new();
         let mut footprint = Footprint::new("UIDS");
         let mut region = Region::rectangle(0.0, 0.0, 2.0, 1.0, Layer::TopLayer);
@@ -4851,12 +5068,9 @@ mod tests {
         buffer.set_position(0);
         let read_lib = PcbLib::read(buffer).expect("read");
         let footprint = read_lib.get("UIDS").expect("footprint");
-        assert_eq!(footprint.regions[0].unique_id.as_deref(), Some("REGIONID"));
-        assert_eq!(footprint.fills[0].unique_id.as_deref(), Some("FILLIDAA"));
-        assert_eq!(
-            footprint.component_bodies[0].unique_id.as_deref(),
-            Some("BODYIDAA")
-        );
+        assert_eq!(footprint.regions[0].unique_id, None);
+        assert_eq!(footprint.fills[0].unique_id, None);
+        assert_eq!(footprint.component_bodies[0].unique_id, None);
     }
 
     /// Coincident pads on a non-copper layer never short: copper merging is a

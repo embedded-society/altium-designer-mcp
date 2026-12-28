@@ -189,7 +189,13 @@ pub(super) fn for_each_entry<F: FnMut(usize, &str, &[u8], &[u8])>(
 /// Encodes the shared header block (`|HEADER=<name>|Weight=<count>`), matching
 /// Altium's mixed-case keys, then returns the buffer ready for entries.
 pub(super) fn start_stream(header_name: &str, count: usize) -> Vec<u8> {
-    let text = format!("|HEADER={header_name}|Weight={count}");
+    start_stream_with(header_name, count, "Weight")
+}
+
+/// [`start_stream`] with the count under `weight_key`: `Weight`, or `WEIGHT`
+/// in a library whose keys are upper case (`SCHLIB-FORMAT.md` §8.1).
+pub(super) fn start_stream_with(header_name: &str, count: usize, weight_key: &str) -> Vec<u8> {
+    let text = format!("|HEADER={header_name}|{weight_key}={count}");
     let mut out = Vec::new();
     write_cstring_param_block(&mut out, &crate::altium::encode_windows1252(&text));
     out

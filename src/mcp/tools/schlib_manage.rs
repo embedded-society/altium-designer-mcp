@@ -1454,10 +1454,11 @@ mod tests {
         }
     }
 
-    /// A parameter value the record cannot hold is refused by field, with
-    /// the file untouched and no backup made.
+    /// A pipe in a parameter value is stored as Altium stores it, `¦` in
+    /// the `%UTF8%` twin and byte 0x8E in the plain key (`SCHDOC-FORMAT.md`
+    /// §4.7), and reads back as the pipe.
     #[test]
-    fn set_refuses_a_pipe_in_the_value_before_any_backup() {
+    fn a_pipe_in_the_value_is_stored_with_its_stand_ins() {
         let dir = test_temp_dir();
         let server = create_test_server(dir.path());
         let path = dir.path().join("Pipe.SchLib");
@@ -1470,17 +1471,19 @@ mod tests {
             "parameter_name": "Tolerance",
             "value": "1|2",
         }));
-        assert!(result.is_error);
-        let text = get_result_text(&result);
-        assert!(
-            text.contains("Symbol 'RESISTOR' parameters[].value contains '|'"),
-            "{text}"
-        );
-        let backups = std::fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|e| e.path().extension().is_some_and(|x| x == "bak"))
-            .count();
-        assert_eq!(backups, 0, "no backup for a save that never happens");
+        assert!(!result.is_error, "{}", get_result_text(&result));
+        let lib = crate::altium::SchLib::open(&path).expect("reopen");
+        let symbol = lib.get("RESISTOR").expect("symbol");
+        assert!(symbol
+            .parameters
+            .iter()
+            .any(|p| p.name == "Tolerance" && p.value == "1|2"));
+        let mut cfb = cfb::open(&path).unwrap();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut cfb.open_stream("/RESISTOR/Data").unwrap(), &mut bytes)
+            .unwrap();
+        let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        assert!(has(b"|%UTF8%Text=1\xC2\xA62|"), "twin with the broken bar");
+        assert!(has(b"|Text=1\x8E2"), "plain key with byte 0x8E");
     }
 }

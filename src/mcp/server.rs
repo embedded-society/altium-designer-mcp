@@ -1530,10 +1530,10 @@ mod tests {
 
     #[test]
     fn validate_schlib_coordinate_boundary() {
-        assert!(McpServer::validate_schlib_coordinate(32000.0, "x").is_ok());
-        assert!(McpServer::validate_schlib_coordinate(-32000.0, "x").is_ok());
-        assert!(McpServer::validate_schlib_coordinate(32001.0, "x").is_err());
-        assert!(McpServer::validate_schlib_coordinate(-32001.0, "x").is_err());
+        assert!(McpServer::validate_schlib_coordinate(21474.0, "x").is_ok());
+        assert!(McpServer::validate_schlib_coordinate(-21474.0, "x").is_ok());
+        assert!(McpServer::validate_schlib_coordinate(21474.5, "x").is_err());
+        assert!(McpServer::validate_schlib_coordinate(-21475.0, "x").is_err());
         // Fractional in-range coordinate is accepted.
         assert!(McpServer::validate_schlib_coordinate(-28.995, "x").is_ok());
         // Non-finite coordinates must be rejected.
@@ -1652,12 +1652,12 @@ mod tests {
             }
 
             #[test]
-            fn schlib_coordinate_in_range_always_accepts(v in -32000i32..=32000) {
+            fn schlib_coordinate_in_range_always_accepts(v in -21474i32..=21474) {
                 prop_assert!(McpServer::validate_schlib_coordinate(f64::from(v), "x").is_ok());
             }
 
             #[test]
-            fn schlib_coordinate_out_of_range_always_rejects(v in 32001i32..i32::MAX) {
+            fn schlib_coordinate_out_of_range_always_rejects(v in 21475i32..i32::MAX) {
                 prop_assert!(McpServer::validate_schlib_coordinate(f64::from(v), "x").is_err());
                 prop_assert!(McpServer::validate_schlib_coordinate(f64::from(-v), "x").is_err());
             }
@@ -1906,7 +1906,7 @@ mod tests {
     fn symbol_validation_rejects_out_of_range_pie_and_image() {
         use crate::altium::schlib::{Image, Pie};
 
-        // Pies and images must go through the same ±32000-unit coordinate
+        // Pies and images must go through the same ±21474-unit coordinate
         // guard as every other family before a write.
         let mut with_pie = Symbol::new("BAD_PIE");
         with_pie.pies.push(Pie::new(100_000, 0, 5, 0.0, 90.0));
@@ -4271,13 +4271,15 @@ mod tests {
             let lib = dir.path().join("Lib.SchLib");
             create_test_schlib(&lib);
             let mut library = SchLib::open(&lib).unwrap();
-            library.get_mut("RESISTOR").unwrap().description = "A|B".to_string();
+            // An alias name is written raw in the header (a description
+            // would take the pipe stand-ins of `SCHDOC-FORMAT.md` §4.7).
+            library.get_mut("RESISTOR").unwrap().aliases = vec!["A|B".to_string()];
 
             let err = McpServer::backup_then_save(&lib.to_string_lossy(), &mut library)
                 .expect_err("record text the format cannot hold must be refused");
             let text = get_result_text(&err);
             assert!(
-                text.contains("Symbol 'RESISTOR' description contains '|'"),
+                text.contains("Symbol 'RESISTOR' aliases[] contains '|'"),
                 "{text}"
             );
             let backups = std::fs::read_dir(dir.path())

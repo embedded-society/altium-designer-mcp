@@ -116,7 +116,7 @@ pub(super) fn parse_pad(data: &[u8], offset: usize) -> ParseResult<Pad> {
     let layer_id = *geometry
         .first()
         .ok_or_else(|| AltiumError::parse_error(offset, "failed to read Pad layer"))?;
-    let (layer, raw_layer_id) = resolve_layer(layer_id, geometry, 114);
+    let (layer, raw_layer_id) = resolve_layer(layer_id, geometry, 114)?;
     let flags = read_flags(geometry);
     // Common-header connectivity indices @3-8 (net/polygon/component).
     let (net_index, polygon_index, component_index) = read_common_indices(geometry);
@@ -673,7 +673,7 @@ pub(super) fn parse_track(data: &[u8], offset: usize) -> ParseResult<Track> {
     let layer_id = *block
         .first()
         .ok_or_else(|| AltiumError::parse_error(offset, "failed to read Track layer"))?;
-    let (layer, raw_layer_id) = resolve_layer(layer_id, block, 41);
+    let (layer, raw_layer_id) = resolve_layer(layer_id, block, 41)?;
     let flags = read_flags(block);
     // Common-header connectivity indices @3-8 (net/polygon/component).
     let (net_index, polygon_index, component_index) = read_common_indices(block);
@@ -739,7 +739,7 @@ pub(super) fn parse_arc(data: &[u8], offset: usize) -> ParseResult<Arc> {
     let layer_id = *block
         .first()
         .ok_or_else(|| AltiumError::parse_error(offset, "failed to read Arc layer"))?;
-    let (layer, raw_layer_id) = resolve_layer(layer_id, block, 52);
+    let (layer, raw_layer_id) = resolve_layer(layer_id, block, 52)?;
     let flags = read_flags(block);
     // Common-header connectivity indices @3-8 (net/polygon/component).
     let (net_index, polygon_index, component_index) = read_common_indices(block);
@@ -834,7 +834,7 @@ pub(super) fn parse_text(
     let layer_id = *geometry_block
         .first()
         .ok_or_else(|| AltiumError::parse_error(offset, "failed to read Text layer"))?;
-    let (layer, raw_layer_id) = resolve_layer(layer_id, geometry_block, 226);
+    let (layer, raw_layer_id) = resolve_layer(layer_id, geometry_block, 226)?;
     // Decode the lock/tenting/keepout flag word like every other primitive does,
     // rather than discarding it (the write side already encodes these correctly).
     let flags = read_flags(geometry_block);
@@ -1235,10 +1235,10 @@ pub(super) fn parse_region(data: &[u8], offset: usize) -> ParseResult<Region> {
     );
     let params = crate::altium::parse_pipe_params_raw(&params_str);
 
-    // The header byte names the layer, except that a mechanical byte defers
-    // to a `V7_LAYER` token past the sixteen it can hold (see `resolve_layer`).
-    let layer = mechanical_past_sixteen(layer_id, v7_token_mechanical(params.get("V7_LAYER")))
-        .unwrap_or_else(|| layer_from_id(layer_id));
+    // A mechanical or CONNECT `V7_LAYER` token decides the layer over the
+    // header byte (`PCBDOC-FORMAT.md` §5.7.1; see `layer_from_v7_token`).
+    let layer = choose_layer(layer_id, Some(layer_from_v7_token(params.get("V7_LAYER"))))
+        .map_err(|name| unmodelled_layer(offset, &name))?;
 
     // Capture every key the typed model does NOT consume, in read order, so a
     // read-modify-write round-trips the board-region keys (LAYER, KEEPOUT, ...)
@@ -1378,38 +1378,121 @@ fn capture_additional_params(params_str: &str, modelled: &[&str]) -> Vec<(String
         .collect()
 }
 
-/// Resolves a record's layer from its header byte and the V7 layer id at
-/// `v7_at`, and returns the byte to carry when the layer cannot reproduce it.
+/// The layer of a binary primitive (`PCBDOC-FORMAT.md` §5.7.1, cited by
+/// `PCBLIB-FORMAT.md` §8.2): the V7 id at `v7_at` in `block` wins over the
+/// V6 header `byte` whenever the block is long enough to hold it, except
+/// that a CONNECT V7 id (a polygon child) and an id this reader does not
+/// recognise defer to the byte. A block too short for a V7 id (the V6-only
+/// eras) has the byte alone. Returns the layer and the unmapped header byte
+/// to carry (see [`unmapped_layer_byte`]).
 ///
-/// The header byte holds sixteen mechanical layers; Altium stores a
-/// primitive on Mechanical 17-32 under byte 72 (the last the byte can hold)
-/// and names the real layer in the V7 id (`0x0102_0014` is Mechanical 20),
-/// so a mechanical byte defers to a V7 id past sixteen. A byte the table does
-/// not map lands on the `MultiLayer` catch-all and is carried as is, so the
-/// rewrite puts the byte back rather than `74` (see `raw_layer_id`).
-fn resolve_layer(byte: u8, block: &[u8], v7_at: usize) -> (Layer, Option<u8>) {
-    let v7_mechanical = read_u32(block, v7_at)
-        .filter(|v7| v7 >> 16 == 0x0102)
-        .map(|v7| v7 & 0xFFFF);
-    let layer = mechanical_past_sixteen(byte, v7_mechanical).unwrap_or_else(|| layer_from_id(byte));
-    (layer, unmapped_layer_byte(byte, layer))
+/// # Errors
+///
+/// A V7 id naming a mechanical layer above 32 (or another layer this crate
+/// cannot model, such as the route guide): the layer would otherwise read
+/// as Mechanical 16, the layer the byte 72 stands for, and the next write
+/// would move the primitive there.
+fn resolve_layer(byte: u8, block: &[u8], v7_at: usize) -> Result<(Layer, Option<u8>), AltiumError> {
+    let v7 = read_u32(block, v7_at).map(layer_from_v7_id);
+    let layer = choose_layer(byte, v7).map_err(|name| unmodelled_layer(v7_at, &name))?;
+    Ok((layer, unmapped_layer_byte(byte, layer)))
 }
 
-/// The layer a mechanical header byte and a V7 mechanical index past
-/// sixteen name together, when they do.
-fn mechanical_past_sixteen(byte: u8, v7_mechanical: Option<u32>) -> Option<Layer> {
-    let index = v7_mechanical.filter(|index| (17..=32).contains(index))?;
-    (57..=72).contains(&byte).then(|| {
-        // Mechanical 17-32 sit at 186-201 in the layer table.
-        #[allow(clippy::cast_possible_truncation)]
-        let id = (169 + index) as u8;
-        layer_from_id(id)
-    })
+/// The error for a primitive on a layer this reader cannot model.
+fn unmodelled_layer(offset: usize, name: &str) -> AltiumError {
+    AltiumError::parse_error(
+        offset,
+        format!(
+            "the primitive is on {name}, a layer this reader cannot model (only Mechanical \
+             1-32); reading it as Mechanical 16 would move it there on the next write"
+        ),
+    )
 }
 
-/// The V7 mechanical index a `V7_LAYER` token names (`MECHANICAL20` is 20).
-fn v7_token_mechanical(token: Option<&String>) -> Option<u32> {
-    token?.strip_prefix("MECHANICAL")?.parse().ok()
+/// What a V7 layer id or `V7_LAYER` token names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum V7Layer {
+    /// A layer the [`Layer`] enum holds.
+    Known(Layer),
+    /// CONNECT, which on a polygon child defers to the V6 byte.
+    Connect,
+    /// A real layer the enum cannot hold (Mechanical 33-1024, route guide,
+    /// coverlay layers), by name.
+    Unmodelled(String),
+    /// Not a V7 layer id this reader recognises; the V6 byte decides.
+    Unknown,
+}
+
+/// The V7 layer id `id = 0x01 << 24 | family << 16 | index`
+/// (`PCBDOC-FORMAT.md` §5.7.2, Appendix A.2).
+fn layer_from_v7_id(id: u32) -> V7Layer {
+    if id >> 24 != 0x01 {
+        return V7Layer::Unknown;
+    }
+    let index = id & 0xFFFF;
+    // Every value passed is below 256.
+    #[allow(clippy::cast_possible_truncation)]
+    let byte = |value: u32| V7Layer::Known(layer_from_id(value as u8));
+    match (id >> 16) & 0xFF {
+        0x00 => match index {
+            1..=31 => byte(index),
+            0xFFFF => V7Layer::Known(Layer::BottomLayer),
+            _ => V7Layer::Unknown,
+        },
+        0x01 if (1..=16).contains(&index) => byte(38 + index),
+        0x02 => match index {
+            1..=16 => byte(56 + index),
+            17..=32 => byte(169 + index),
+            33..=1024 => V7Layer::Unmodelled(format!("Mechanical {index}")),
+            0x7FFF => V7Layer::Unmodelled("the Route Guide layer".into()),
+            0xFC12..=0xFC1F => V7Layer::Unmodelled(format!("the coverlay layer {index}")),
+            _ => V7Layer::Unknown,
+        },
+        0x03 => match index {
+            6..=11 => byte(27 + index),
+            12 => byte(55),
+            13 => byte(56),
+            14 => byte(73),
+            15 => byte(74),
+            16 => V7Layer::Connect,
+            17..=26 => byte(59 + index),
+            _ => V7Layer::Unknown,
+        },
+        _ => V7Layer::Unknown,
+    }
+}
+
+/// The layer a `V7_LAYER` token names (`PCBDOC-FORMAT.md` §5.7.3), as far
+/// as the rule of §5.7.1 is applied to regions and bodies here: `CONNECT`
+/// and the mechanical layers. Other tokens are left to the V6 byte: a
+/// keep-out region of `footprints.PcbLib` (Altium-saved) stores byte 56 with
+/// `V7_LAYER=TOP`, and taking the token there would make the writer store
+/// byte 1; the token itself goes back from `Region::v7_layer`.
+fn layer_from_v7_token(token: Option<&String>) -> V7Layer {
+    let Some(token) = token else {
+        return V7Layer::Unknown;
+    };
+    if token == "CONNECT" {
+        return V7Layer::Connect;
+    }
+    match token
+        .strip_prefix("MECHANICAL")
+        .and_then(|n| n.parse::<u32>().ok())
+    {
+        Some(index @ 1..=0xFFFF) => layer_from_v7_id(0x0102_0000 | index),
+        _ => V7Layer::Unknown,
+    }
+}
+
+/// The rule of `PCBDOC-FORMAT.md` §5.7.1: the V7 layer when present, except
+/// for a CONNECT V7 id or one not recognised, where the byte decides. An
+/// unmodelled V7 layer is returned as `Err(name)`.
+fn choose_layer(byte: u8, v7: Option<V7Layer>) -> Result<Layer, String> {
+    match v7 {
+        Some(V7Layer::Known(layer)) => Ok(layer),
+        Some(V7Layer::Unmodelled(name)) => Err(name),
+        Some(V7Layer::Connect | V7Layer::Unknown) | None => Ok(layer_from_id(byte)),
+    }
 }
 
 /// The header byte to carry: the byte as read when the table does not map
@@ -1446,7 +1529,7 @@ pub(super) fn parse_fill(data: &[u8], offset: usize) -> ParseResult<Fill> {
     let layer_id = *block
         .first()
         .ok_or_else(|| AltiumError::parse_error(offset, "failed to read Fill layer"))?;
-    let (layer, raw_layer_id) = resolve_layer(layer_id, block, 42);
+    let (layer, raw_layer_id) = resolve_layer(layer_id, block, 42)?;
     let flags = read_flags(block);
     // Common-header connectivity indices @3-8 (net/polygon/component).
     let (net_index, polygon_index, component_index) = read_common_indices(block);
@@ -1643,10 +1726,9 @@ pub(super) fn parse_component_body(data: &[u8], offset: usize) -> ParseResult<Co
     // (0 = default/valid) — it is not recomputed from the model bytes here.
     let model_checksum = parse_model_checksum(&params);
 
-    // The body's layer is the CommonPrimitiveData layer byte at block offset 0 — the
-    // authoritative source, exactly as AltiumSharp does (`result.Layer = layer`,
-    // PcbLibReader.ReadComponentBody) — except that a mechanical byte defers to
-    // a `V7_LAYER` token past the sixteen it can hold (see `resolve_layer`).
+    // The body's layer is the common-header layer byte at block offset 0,
+    // except that a mechanical or CONNECT `V7_LAYER` token decides over it
+    // (`PCBDOC-FORMAT.md` §5.7.1; see `layer_from_v7_token`).
     // Decoding only the `V7_LAYER` parameter string and falling back to
     // `Top3DBody` would collapse every mechanical layer that fallback does not
     // cover (e.g. MECHANICAL13 / id 69) to the top 3D-body layer on read.
@@ -1654,10 +1736,11 @@ pub(super) fn parse_component_body(data: &[u8], offset: usize) -> ParseResult<Co
     // There is deliberately no `V7_LAYER` fallback for a missing header byte:
     // `params` is decoded from this same block, so the only block that lacks the
     // byte — an empty one — has no parameter string to fall back to either.
-    let layer = block0.first().map_or(Layer::Top3DBody, |&id| {
-        mechanical_past_sixteen(id, v7_token_mechanical(params.get("V7_LAYER")))
-            .unwrap_or_else(|| layer_from_id(id))
-    });
+    let layer = match block0.first() {
+        Some(&id) => choose_layer(id, Some(layer_from_v7_token(params.get("V7_LAYER"))))
+            .map_err(|name| unmodelled_layer(offset, &name))?,
+        None => Layer::Top3DBody,
+    };
 
     // #391's one-byte replay base: when the byte is an id `layer_from_id`
     // does not map, the decode above collapses it to the `MultiLayer`
@@ -3336,12 +3419,36 @@ mod tests {
         let (track, _) = parse_track(&block(&b[..33]), 0).expect("a whole track");
         assert_eq!(track.layer, Layer::Mechanical16);
 
-        // The deferral is for mechanical bytes only: a copper byte with a
-        // stray mechanical V7 id stays copper.
+        // The V7 id wins over any byte (`PCBDOC-FORMAT.md` §5.7.1, Altium
+        // Designer rewrites the byte from it): a copper byte with a
+        // mechanical V7 id is on the mechanical layer, and a mechanical byte
+        // with a copper id is copper.
         write_common_header(&mut b, 1);
         b[41..45].copy_from_slice(&0x0102_0014_u32.to_le_bytes());
         let (track, _) = parse_track(&block(&b), 0).expect("a whole track");
-        assert_eq!(track.layer, Layer::TopLayer);
+        assert_eq!(track.layer, Layer::Mechanical20);
+        write_common_header(&mut b, 57);
+        for (v7, layer) in [
+            (0x0100_FFFF_u32, Layer::BottomLayer),
+            (0x0100_0003, Layer::MidLayer2),
+            (0x0101_0002, Layer::InternalPlane2),
+            (0x0103_0007, Layer::BottomOverlay),
+            (0x0103_000D, Layer::KeepOut),
+            (0x0103_000F, Layer::MultiLayer),
+        ] {
+            b[41..45].copy_from_slice(&v7.to_le_bytes());
+            let (track, _) = parse_track(&block(&b), 0).expect("a whole track");
+            assert_eq!(track.layer, layer, "{v7:#x}");
+        }
+        // CONNECT and an id that is not a V7 layer id leave the byte in
+        // charge.
+        for v7 in [0x0103_0010_u32, 0, 0x0400_0014] {
+            b[41..45].copy_from_slice(&v7.to_le_bytes());
+            let (track, _) = parse_track(&block(&b), 0).expect("a whole track");
+            assert_eq!(track.layer, Layer::Mechanical1, "{v7:#x}");
+        }
+        // No V7 layer id for the byte checks below.
+        b[41..45].fill(0);
 
         // A byte the table does not map is carried for the rewrite; the
         // Multi-Layer byte itself is not.
@@ -3379,6 +3486,28 @@ mod tests {
         assert_eq!(body.layer, Layer::Mechanical20);
         assert_eq!(body.v7_layer, None);
         assert_eq!(body.raw_layer_id, None);
+    }
+
+    /// A primitive on Mechanical 33 or above has byte 72 and its real layer
+    /// in the V7 id or token, which this crate cannot model. Reading it as
+    /// Mechanical 16 would move it there on the next write, so the record is
+    /// refused instead (`PCBDOC-FORMAT.md` §5.7.1, §5.7.2).
+    #[test]
+    fn a_mechanical_layer_above_32_is_refused_not_read_as_mechanical_16() {
+        let mut b = vec![0_u8; 46];
+        write_common_header(&mut b, 72);
+        b[41..45].copy_from_slice(&0x0102_0028_u32.to_le_bytes());
+        let err = parse_track(&block(&b), 0).expect_err("Mechanical 40 is refused");
+        assert!(err.to_string().contains("Mechanical 40"), "{err}");
+
+        let mut r = vec![0_u8; 22];
+        write_common_header(&mut r, 72);
+        let params = b"V7_LAYER=MECHANICAL40|NAME=\0";
+        r[18..22].copy_from_slice(&u32::try_from(params.len()).expect("len").to_le_bytes());
+        r.extend_from_slice(params);
+        r.extend_from_slice(&0_u32.to_le_bytes());
+        let err = parse_region(&block(&r), 0).expect_err("Mechanical 40 is refused");
+        assert!(err.to_string().contains("Mechanical 40"), "{err}");
     }
 
     /// Identifiers decode from UTF-16 code units, surrogate pairs included, and

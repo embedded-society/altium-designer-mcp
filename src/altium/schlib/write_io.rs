@@ -13,6 +13,21 @@ impl SchLib {
     ///
     /// Returns an error if the read was incomplete or the library cannot be written.
     pub fn write<W: Read + Write + Seek>(&self, writer: W) -> AltiumResult<()> {
+        // ANSI text goes back in the code page the library was read in
+        // (`SCHLIB-FORMAT.md` §3.3).
+        match self
+            .ansi_code_page
+            .and_then(crate::altium::ansi_encoding_for)
+        {
+            Some(encoding) => {
+                crate::altium::with_ansi_encoding(encoding, || self.write_scoped(writer))
+            }
+            None => self.write_scoped(writer),
+        }
+    }
+
+    /// [`Self::write`] inside the library's ANSI scope.
+    fn write_scoped<W: Read + Write + Seek>(&self, writer: W) -> AltiumResult<()> {
         self.ensure_complete()?;
         let mut cfb = crate::altium::create_ole(writer)?;
 
@@ -88,38 +103,20 @@ impl SchLib {
         } else {
             built
         };
-        if let Some(section_keys) = section_keys {
-            crate::altium::write_stream(&mut cfb, "/SectionKeys", &section_keys)?;
-        }
 
         // One Data stream per symbol, under its own storage.
+        let weight_key = self.side_stream_weight_key();
         for ((symbol, ole_name), data) in symbols.iter().zip(ole_names.iter()).zip(&datas) {
             crate::altium::create_storage(&mut cfb, &format!("/{ole_name}"))?;
             crate::altium::write_stream(&mut cfb, &format!("/{ole_name}/Data"), data)?;
 
-            // Optional per-component pin auxiliary streams, written into the same
-            // storage. Each is emitted ONLY when at least one pin carries a
-            // non-default value; an all-default symbol (the common case, incl.
-            // the golden) writes neither, keeping its storage byte-identical.
-            if let Some(frac) = pin_aux::encode_pin_frac(&symbol.pins)? {
-                crate::altium::write_stream(&mut cfb, &format!("/{ole_name}/PinFrac"), &frac)?;
-            }
-            if let Some(widths) = pin_aux::encode_pin_symbol_line_widths(&symbol.pins)? {
-                crate::altium::write_stream(
-                    &mut cfb,
-                    &format!("/{ole_name}/PinSymbolLineWidth"),
-                    &widths,
-                )?;
-            }
-            if let Some(wide) = pin_aux::encode_pin_wide_text(&symbol.pins)? {
-                crate::altium::write_stream(&mut cfb, &format!("/{ole_name}/PinWideText"), &wide)?;
-            }
-            if let Some(functions) = pin_aux::encode_pin_functions(&symbol.pins)? {
-                crate::altium::write_stream(
-                    &mut cfb,
-                    &format!("/{ole_name}/PinFunctionData"),
-                    &functions,
-                )?;
+            // The pin side streams (`SCHLIB-FORMAT.md` §8), in the order
+            // Altium creates them (§2.2). Each is emitted ONLY when at least
+            // one pin has an entry; an all-default symbol (the common case,
+            // incl. the golden) writes none, keeping its storage
+            // byte-identical.
+            for (name, bytes) in pin_aux::encode_side_streams(&symbol.pins, weight_key)? {
+                crate::altium::write_stream(&mut cfb, &format!("/{ole_name}/{name}"), &bytes)?;
             }
             // Streams read but not understood go back as they were: each a
             // plain name beside the symbol's own, never one already written.
@@ -140,13 +137,45 @@ impl SchLib {
 
         self.write_aliases(&mut cfb, &symbols, &ole_names)?;
 
+        // Root SectionKeys stream, after the component storages and before
+        // `Storage`, as Altium orders the root (`SCHLIB-FORMAT.md` §2.1).
+        if let Some(section_keys) = section_keys {
+            crate::altium::write_stream(&mut cfb, "/SectionKeys", &section_keys)?;
+        }
+
         // Root Storage stream (Altium's icon storage).
         crate::altium::write_stream(&mut cfb, "/Storage", &Self::storage_stream(&symbols)?)?;
+
+        // Root streams read but not understood go back as they were
+        // (`SCHLIB-FORMAT.md` §14.5), never over one written above.
+        for (name, bytes) in &self.root_streams {
+            let path = format!("/{name}");
+            if name.is_empty() || name.contains(['/', '\\']) || cfb.exists(&path) {
+                tracing::warn!(stream = %name, "carried root stream skipped");
+                continue;
+            }
+            crate::altium::write_stream(&mut cfb, &path, bytes)?;
+        }
 
         cfb.flush()
             .map_err(|e| AltiumError::invalid_ole(format!("Failed to flush OLE file: {e}")))?;
 
         Ok(())
+    }
+
+    /// The key a pin side stream's header gives its entry count under:
+    /// `WEIGHT` in a library whose `FileHeader` keys are upper case, as
+    /// Altium writes both together, else `Weight` (`SCHLIB-FORMAT.md` §8.1).
+    fn side_stream_weight_key(&self) -> &'static str {
+        if self.file_header.iter().any(|segment| {
+            segment
+                .split_once('=')
+                .is_some_and(|(key, _)| key == "WEIGHT")
+        }) {
+            "WEIGHT"
+        } else {
+            "Weight"
+        }
     }
 
     /// Writes the storages that hold no symbol (`SchLib::aliases`) back as
@@ -204,37 +233,93 @@ impl SchLib {
 
     /// The storage each symbol is written under.
     ///
-    /// Each symbol keeps the storage it was read from. One built from scratch,
-    /// renamed or copied gets the storage Altium derives from its name: the
-    /// name itself, real Unicode included (`manual/i18n5.SchLib`), within the
-    /// 31-unit cap — Altium finds a symbol's `PinWideText` there, under that
-    /// name — and past the cap its ANSI form cut at 31 with every `?` as `_`,
-    /// mapped by `SectionKeys`: AD24 looks for a long Cyrillic name's storage
-    /// as 31 underscores, where a `PcbLib` keeps the `?`s.
+    /// Each symbol keeps the storage it was read from while that is still a
+    /// valid, free name. One built from scratch, renamed or copied gets the
+    /// storage Altium derives from its name ([`Self::derived_storage_name`]):
+    /// the name itself, real Unicode included (`manual/i18n5.SchLib`), with
+    /// the characters of `SCHLIB-FORMAT.md` §2.3.1 replaced by `_` and a
+    /// trailing space removed, within the 31-unit cap — and past the cap its
+    /// ANSI form cut at 31 with every `?` as `_`, mapped by `SectionKeys`:
+    /// AD24 looks for a long Cyrillic name's storage as 31 underscores, where
+    /// a `PcbLib` keeps the `?`s. Names that then collide (ignoring case) are
+    /// told apart as Altium does: the later ones take the first 30 units and
+    /// the counter 1, 2 … (§2.3.1; a counter of more digits takes fewer
+    /// units, to stay within the cap).
     pub(super) fn storage_plan(symbols: &[&Symbol]) -> Vec<String> {
-        let encoding = crate::altium::current_ansi_encoding();
-        crate::altium::resolve_storage_names(
-            &symbols
-                .iter()
-                .map(|s| {
-                    let seed =
-                        if crate::altium::utf16_len(&s.name) <= crate::altium::MAX_OLE_NAME_LEN {
-                            s.name.clone()
-                        } else {
-                            crate::altium::ansi_cut_storage_name(
-                                &crate::altium::to_ansi_wire_text(&s.name, encoding),
-                                encoding,
-                            )
-                            .replace('?', "_")
-                        };
-                    (seed, s.storage_name.clone())
-                })
-                .collect::<Vec<_>>(),
-        )
+        let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut out: Vec<Option<String>> = vec![None; symbols.len()];
+        for (i, symbol) in symbols.iter().enumerate() {
+            let Some(carried) = &symbol.storage_name else {
+                continue;
+            };
+            let fits = crate::altium::utf16_len(carried) <= crate::altium::MAX_OLE_NAME_LEN
+                && !carried.is_empty()
+                && !carried
+                    .chars()
+                    .any(|c| crate::altium::OLE_NAME_FORBIDDEN.contains(&c));
+            if fits && !crate::altium::ole_name_taken(&used, carried) {
+                used.insert(carried.clone());
+                out[i] = Some(carried.clone());
+            } else {
+                tracing::warn!(
+                    component = %symbol.name,
+                    storage = %carried,
+                    "carried storage name cannot be kept; deriving a fresh one"
+                );
+            }
+        }
+        for (i, symbol) in symbols.iter().enumerate() {
+            if out[i].is_some() {
+                continue;
+            }
+            let seed = Self::derived_storage_name(&symbol.name);
+            let mut candidate = seed.clone();
+            let mut counter = 0usize;
+            while candidate.is_empty() || crate::altium::ole_name_taken(&used, &candidate) {
+                counter += 1;
+                let suffix = counter.to_string();
+                candidate = format!(
+                    "{}{suffix}",
+                    crate::altium::truncate_utf16(
+                        &seed,
+                        crate::altium::MAX_OLE_NAME_LEN.saturating_sub(suffix.len())
+                    )
+                );
+            }
+            used.insert(candidate.clone());
+            out[i] = Some(candidate);
+        }
+        out.into_iter().map(Option::unwrap_or_default).collect()
+    }
+
+    /// The storage name `SCHLIB-FORMAT.md` §2.3 derives from a component
+    /// name, before any collision: `/ \ : ? * " < > !` and `|` replaced by
+    /// `_` (§2.3.1), a trailing space removed, and the result cut to 31
+    /// UTF-16 units (a longer name through its ANSI form, see
+    /// [`Self::storage_plan`]).
+    pub(super) fn derived_storage_name(name: &str) -> String {
+        const REPLACED: &[char] = &['/', '\\', ':', '?', '*', '"', '<', '>', '!', '|'];
+        let trimmed = name.trim_end_matches(' ');
+        let seed = if crate::altium::utf16_len(trimmed) <= crate::altium::MAX_OLE_NAME_LEN {
+            trimmed.to_string()
+        } else {
+            let encoding = crate::altium::current_ansi_encoding();
+            crate::altium::ansi_cut_storage_name(
+                &crate::altium::to_ansi_wire_text(trimmed, encoding),
+                encoding,
+            )
+        };
+        seed.chars()
+            .map(|c| if REPLACED.contains(&c) { '_' } else { c })
+            .collect()
     }
 
     /// The root `/SectionKeys` stream this crate builds, or `None` when no
-    /// symbol needs an entry (see `write` for the rule).
+    /// symbol needs an entry: a symbol whose name reaches the storage cap
+    /// (31 units included, `SCHLIB-FORMAT.md` §2.3), or whose storage is not
+    /// the one §2.3 derives from its name (a collision counter, a storage
+    /// carried from another writer). A short name stored under its derived
+    /// name gets no entry, as in Altium's files.
     pub(super) fn section_keys_stream(
         symbols: &[&Symbol],
         ole_names: &[String],
@@ -244,7 +329,7 @@ impl SchLib {
             .zip(ole_names)
             .filter(|(s, ole)| {
                 crate::altium::utf16_len(&s.name) >= crate::altium::MAX_OLE_NAME_LEN
-                    || **ole != s.name
+                    || **ole != Self::derived_storage_name(&s.name)
             })
             .map(|(s, ole)| (s.name.clone(), ole.clone()))
             .collect();

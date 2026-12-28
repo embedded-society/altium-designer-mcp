@@ -161,19 +161,14 @@ impl PcbLib {
 
                 if !component_name.is_empty() && !is_internal {
                     // Read the component data
-                    match Self::read_footprint(&mut cfb, &entry_path, &component_name) {
-                        Ok((footprint, pattern)) => {
-                            pattern_by_ole_name.insert(component_name.clone(), pattern);
-                            footprints_by_ole_name.insert(component_name.clone(), footprint);
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                component = %component_name,
-                                error = %e,
-                                "Failed to read footprint, skipping"
-                            );
-                        }
-                    }
+                    // A footprint that cannot be read completely fails the
+                    // whole read: skipping it, or keeping the records before
+                    // the one refused, would let the next write save the
+                    // library without them.
+                    let (footprint, pattern) =
+                        Self::read_footprint(&mut cfb, &entry_path, &component_name)?;
+                    pattern_by_ole_name.insert(component_name.clone(), pattern);
+                    footprints_by_ole_name.insert(component_name.clone(), footprint);
                 }
             }
         }
@@ -317,13 +312,23 @@ impl PcbLib {
     /// # Errors
     ///
     /// Returns an error if the file is not a valid `PcbLib` (wrong file type).
+    #[allow(clippy::too_many_lines)] // the FileHeader forms one after another
     fn read_file_header<F: std::io::Read + std::io::Seek>(
         cfb: &mut cfb::CompoundFile<F>,
     ) -> AltiumResult<LibraryMetadata> {
         let mut metadata = LibraryMetadata::default();
 
+        // Altium Designer identifies a library by the `FileHeader` text alone
+        // (`PCBLIB-FORMAT.md` §2.3, §11 item 1). A file without one, or with
+        // a text this reader does not take for a PCB library, is refused:
+        // reading it as a library would show primitives Altium Designer may
+        // not load, and the next write would put the library text back,
+        // changing how Altium Designer loads the file.
         let Some(data) = crate::altium::read_stream_opt(cfb, "/FileHeader") else {
-            return Ok(metadata);
+            return Err(AltiumError::wrong_file_type(
+                "PcbLib",
+                "a compound file without a FileHeader stream",
+            ));
         };
 
         // Try binary version string format first:
@@ -363,6 +368,18 @@ impl PcbLib {
                             "Parsed FileHeader (binary version string)"
                         );
                         return Ok(metadata);
+                    }
+                    if version.contains("Binary File") {
+                        // `PCB 6.0 Binary File` is the `.PcbDoc` text; with it
+                        // Altium Designer lists the footprints but loads none
+                        // of their primitives (§2.3).
+                        return Err(AltiumError::wrong_file_type(
+                            "PcbLib",
+                            format!(
+                                "FileHeader text '{version}' (a .PcbDoc text: Altium Designer \
+                                 loads no primitives from a library carrying it)"
+                            ),
+                        ));
                     }
                 }
             }
@@ -407,10 +424,13 @@ impl PcbLib {
         }
 
         // Validate file type - must be a PCB library
-        if !metadata.header.is_empty()
-            && !metadata.header.contains("PCB Library")
-            && !metadata.header.contains("PCB")
-        {
+        if metadata.header.is_empty() {
+            return Err(AltiumError::wrong_file_type(
+                "PcbLib",
+                "a FileHeader without the library text 'PCB 6.0 Binary Library File'",
+            ));
+        }
+        if !metadata.header.contains("PCB Library") && !metadata.header.contains("PCB") {
             let actual_type = if metadata.header.contains("Schematic Library") {
                 "SchLib (Schematic Library)"
             } else {
@@ -665,9 +685,15 @@ impl PcbLib {
 
         // Read parameters if present
         let params_path = storage_path.join("Parameters");
-        let pattern = crate::altium::read_stream_opt(cfb, &params_path)
+        let mut pattern = crate::altium::read_stream_opt(cfb, &params_path)
             .map(|params_data| Self::parse_parameters(&mut footprint, &params_data))
             .unwrap_or_default();
+
+        // The footprint `Header` count: Altium Designer reads at most this
+        // many records (`PCBLIB-FORMAT.md` §7.2, §11 item 3).
+        let record_limit = crate::altium::read_stream_opt(cfb, storage_path.join("Header"))
+            .and_then(|header| crate::altium::bytes::read_u32_le(&header, 0))
+            .map(|count| count as usize);
 
         // Read Data stream (contains primitives)
         let data_path = storage_path.join("Data");
@@ -680,7 +706,24 @@ impl PcbLib {
                 AltiumError::invalid_ole(format!("Failed to read Data stream: {e}"))
             })?;
 
-            Self::parse_primitives(&mut footprint, &data, &wide_strings);
+            let name_block =
+                reader::parse_records(&mut footprint, &data, Some(&wide_strings), record_limit)
+                    .map_err(|message| AltiumError::parse_error(0, message))?;
+            // The footprint's name is its `Data` name block; a `PATTERN` that
+            // differs from it is ignored (`PCBLIB-FORMAT.md` §2.6). While the
+            // two agree the name stays as `Parameters` gives it, with its
+            // `UNICODE__PATTERN` twin (§4.2, §11 item 4).
+            let block = crate::altium::decode_windows1252(&name_block);
+            if !block.is_empty() && block != pattern {
+                tracing::warn!(
+                    storage = %name,
+                    name_block = %block,
+                    pattern = %pattern,
+                    "PATTERN differs from the Data name block; the name block names the footprint"
+                );
+                footprint.name = crate::altium::unicode_field_text(None, &block);
+                pattern = block;
+            }
         }
 
         // PrimitiveGuids holds Altium's stable per-primitive identity, keyed
@@ -795,18 +838,6 @@ impl PcbLib {
                 .collect();
         }
         pattern
-    }
-
-    /// Parses primitives from the Data stream.
-    ///
-    /// The Data stream contains binary records for each primitive (pads, tracks, arcs, etc.).
-    /// See the [`reader`] module for format details.
-    fn parse_primitives(
-        footprint: &mut Footprint,
-        data: &[u8],
-        wide_strings: &reader::WideStrings,
-    ) {
-        reader::parse_data_stream(footprint, data, Some(wide_strings));
     }
 }
 
@@ -980,12 +1011,20 @@ mod tests {
             let mut stream = compound
                 .create_stream(format!("/{ole_name}/Data"))
                 .expect("create Data");
-            let mut data = u32::try_from(ole_name.len() + 1)
+            // The name block holds the footprint name, as PATTERN does
+            // (`PCBLIB-FORMAT.md` §2.6); with no PATTERN, the storage name.
+            let text = String::from_utf8_lossy(parameters);
+            let name = text
+                .split(['|', '\0'])
+                .find_map(|pair| pair.strip_prefix("PATTERN="))
+                .filter(|pattern| !pattern.is_empty())
+                .unwrap_or(ole_name);
+            let mut data = u32::try_from(name.len() + 1)
                 .unwrap()
                 .to_le_bytes()
                 .to_vec();
-            data.push(u8::try_from(ole_name.len()).unwrap());
-            data.extend_from_slice(ole_name.as_bytes());
+            data.push(u8::try_from(name.len()).unwrap());
+            data.extend_from_slice(name.as_bytes());
             stream.write_all(&data).expect("write Data");
         }
         {
@@ -1191,7 +1230,8 @@ mod tests {
                     .create_stream(format!("/{storage}/Data"))
                     .expect("create Data");
                 let mut data = Vec::new();
-                crate::altium::framing::write_string_block(&mut data, storage.as_bytes());
+                // The name block holds the full name (`PCBLIB-FORMAT.md` §2.6).
+                crate::altium::framing::write_string_block(&mut data, real.as_bytes());
                 stream.write_all(&data).expect("write Data");
             }
         }
@@ -1216,6 +1256,213 @@ mod tests {
         let fp = library.iter().next().expect("one footprint");
         assert_eq!(fp.name, "A_MUCH_LONGER_FOOTPRINT_NAME_THAN_OLE_ALLOWS");
         assert_eq!(fp.description, "a described part");
+    }
+
+    /// Writes `lib` to memory and returns the compound file bytes.
+    fn written(lib: &mut PcbLib) -> Vec<u8> {
+        let mut buffer = std::io::Cursor::new(Vec::new());
+        lib.write(&mut buffer).expect("write");
+        buffer.into_inner()
+    }
+
+    /// `bytes` with the stream at `path` replaced by `content`.
+    fn with_stream(bytes: Vec<u8>, path: &str, content: &[u8]) -> Vec<u8> {
+        let mut compound = cfb::CompoundFile::open(std::io::Cursor::new(bytes)).expect("open");
+        compound.remove_stream(path).expect("drop stream");
+        compound
+            .create_stream(path)
+            .expect("recreate stream")
+            .write_all(content)
+            .expect("write stream");
+        compound.flush().expect("flush");
+        compound.into_inner().into_inner()
+    }
+
+    /// The bytes of the stream at `path`.
+    fn stream_of(bytes: &[u8], path: &str) -> Vec<u8> {
+        let mut compound =
+            cfb::CompoundFile::open(std::io::Cursor::new(bytes.to_vec())).expect("open");
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(&mut compound.open_stream(path).expect("stream"), &mut data)
+            .expect("read");
+        data
+    }
+
+    /// A region of 8 000 vertices has a block of about 128 000 bytes. Every
+    /// block is sized from its own prefix (`PCBLIB-FORMAT.md` §1.4, §8.1), so
+    /// the region and the track after it read back whole.
+    #[test]
+    fn a_region_block_over_100_kb_reads_back_whole() {
+        use crate::altium::pcblib::{Footprint, Layer, Region, Track, Vertex};
+        let mut fp = Footprint::new("LOGO");
+        let mut region = Region::rectangle(0.0, 0.0, 1.0, 1.0, Layer::TopOverlay);
+        region.vertices = (0..8000)
+            .map(|i| {
+                let a = f64::from(i) * std::f64::consts::TAU / 8000.0;
+                Vertex {
+                    x: 5.0 * a.cos(),
+                    y: 5.0 * a.sin(),
+                }
+            })
+            .collect();
+        fp.add_region(region);
+        fp.add_track(Track::new(0.0, 0.0, 1.0, 0.0, 0.1, Layer::TopOverlay));
+        let mut lib = PcbLib::new();
+        lib.add(fp);
+        let bytes = written(&mut lib);
+        assert!(stream_of(&bytes, "/LOGO/Data").len() > 100_000);
+
+        let back = PcbLib::read(std::io::Cursor::new(bytes)).expect("reads");
+        let fp = back.get("LOGO").unwrap();
+        assert_eq!(fp.regions[0].vertices.len(), 8000);
+        assert_eq!(fp.tracks.len(), 1, "the record after the large one is kept");
+    }
+
+    /// A record that lies inside the stream but cannot be read fails the
+    /// whole read, so no write can save the footprint without it; trailing
+    /// bytes too short for a record and a last record cut short by the end
+    /// of the stream end the records quietly, as in Altium Designer
+    /// (`PCBLIB-FORMAT.md` §7.1).
+    #[test]
+    fn an_unreadable_record_fails_the_read_but_a_cut_one_does_not() {
+        use crate::altium::pcblib::{Footprint, Pad};
+        let mut fp = Footprint::new("P");
+        fp.add_pad(Pad::smd("1", 0.0, 0.0, 1.0, 1.0));
+        fp.add_pad(Pad::smd("2", 2.0, 0.0, 1.0, 1.0));
+        let mut lib = PcbLib::new();
+        lib.add(fp);
+        let bytes = written(&mut lib);
+        let data = stream_of(&bytes, "/P/Data");
+        // Lift the `Header` count out of the way of these checks.
+        let bytes = with_stream(bytes, "/P/Header", &99u32.to_le_bytes());
+
+        // An unknown record type followed by a whole record's worth of bytes.
+        let mut unknown = data.clone();
+        unknown.extend_from_slice(&[0x07, 4, 0, 0, 0, 1, 2, 3, 4]);
+        let err = PcbLib::read(std::io::Cursor::new(with_stream(
+            bytes.clone(),
+            "/P/Data",
+            &unknown,
+        )))
+        .expect_err("an unreadable record must fail the read");
+        assert!(err.to_string().contains("unknown type"), "{err}");
+
+        // A track record whose block is too short for a track.
+        let mut short = data.clone();
+        short.extend_from_slice(&[0x04, 3, 0, 0, 0, 1, 2, 3]);
+        let err = PcbLib::read(std::io::Cursor::new(with_stream(
+            bytes.clone(),
+            "/P/Data",
+            &short,
+        )))
+        .expect_err("a refused record must fail the read");
+        assert!(err.to_string().contains("record 2"), "{err}");
+
+        // Trailing bytes too short for a record, then a cut last record.
+        let mut trailing = data.clone();
+        trailing.extend_from_slice(&[0, 1, 2, 3]);
+        let mut cut = data.clone();
+        cut.extend_from_slice(&data[data.len() - 40..]);
+        cut.truncate(data.len() + 20);
+        cut[data.len()] = 0x02;
+        for (label, stream) in [("trailing", trailing), ("cut", cut)] {
+            let lib = PcbLib::read(std::io::Cursor::new(with_stream(
+                bytes.clone(),
+                "/P/Data",
+                &stream,
+            )))
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(lib.get("P").unwrap().pads.len(), 2, "{label}");
+        }
+    }
+
+    /// Altium Designer reads at most the footprint `Header` count of records
+    /// and stops at the end of `Data` if it comes first
+    /// (`PCBLIB-FORMAT.md` §7.2, §2.6, §11 item 3).
+    #[test]
+    fn the_header_count_limits_the_records_read() {
+        use crate::altium::pcblib::{Footprint, Pad};
+        let mut fp = Footprint::new("H");
+        for i in 0..3 {
+            fp.add_pad(Pad::smd(
+                (i + 1).to_string(),
+                f64::from(i) * 2.0,
+                0.0,
+                1.0,
+                1.0,
+            ));
+        }
+        let mut lib = PcbLib::new();
+        lib.add(fp);
+        let bytes = written(&mut lib);
+        assert_eq!(stream_of(&bytes, "/H/Header"), 3u32.to_le_bytes());
+        for (count, pads) in [(0u32, 0usize), (2, 2), (3, 3), (99, 3)] {
+            let lib = PcbLib::read(std::io::Cursor::new(with_stream(
+                bytes.clone(),
+                "/H/Header",
+                &count.to_le_bytes(),
+            )))
+            .expect("reads");
+            assert_eq!(lib.get("H").unwrap().pads.len(), pads, "Header {count}");
+        }
+    }
+
+    /// The footprint's name is its `Data` name block: a `PATTERN` (and its
+    /// twin) that differs from it is ignored (`PCBLIB-FORMAT.md` §2.6, the
+    /// storage `PCBComponent_1` with name block `Zed` shows as `Zed`), and a
+    /// write puts the name block's name back into `PATTERN`.
+    #[test]
+    fn the_name_block_names_the_footprint_over_a_stale_pattern() {
+        let dir = temp_dir();
+        let path = dir.path().join("Renamed.PcbLib");
+        let mut compound = cfb::create(&path).expect("create compound document");
+        compound
+            .create_stream("/FileHeader")
+            .unwrap()
+            .write_all(&file_header(b"PCB 6.0 Binary Library File"))
+            .unwrap();
+        compound.create_storage("/PCBComponent_1").unwrap();
+        compound
+            .create_stream("/PCBComponent_1/Parameters")
+            .unwrap()
+            .write_all(b"|PATTERN=Old|DESCRIPTION=kept")
+            .unwrap();
+        let mut data = Vec::new();
+        crate::altium::framing::write_string_block(&mut data, b"Zed");
+        compound
+            .create_stream("/PCBComponent_1/Data")
+            .unwrap()
+            .write_all(&data)
+            .unwrap();
+        compound.flush().unwrap();
+        drop(compound);
+
+        let mut library = PcbLib::open(&path).expect("the library should open");
+        assert_eq!(library.names(), vec!["Zed".to_string()]);
+        let fp = library.get("Zed").expect("found by its name block");
+        assert_eq!(fp.description, "kept");
+        let out = dir.path().join("Rewritten.PcbLib");
+        library.save(&out).unwrap();
+        let mut compound = cfb::open(&out).unwrap();
+        let storage = compound
+            .walk()
+            .find(|e| {
+                e.is_storage()
+                    && e.name() != "Library"
+                    && e.path().parent() == Some(std::path::Path::new("/"))
+                    && e.name() != "FileVersionInfo"
+            })
+            .map(|e| e.path().to_path_buf())
+            .unwrap();
+        let mut params = Vec::new();
+        std::io::Read::read_to_end(
+            &mut compound.open_stream(storage.join("Parameters")).unwrap(),
+            &mut params,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&params);
+        assert!(text.contains("|PATTERN=Zed|"), "{text}");
+        assert!(!text.contains("Old"), "{text}");
     }
 
     #[test]
@@ -1260,16 +1507,63 @@ mod tests {
     }
 
     #[test]
-    fn a_header_stream_too_short_to_hold_a_version_string_is_not_fatal() {
+    fn a_header_stream_too_short_to_hold_a_version_string_is_refused() {
         // The binary form is length-prefixed; a truncated one must fall
-        // through to the key=value reader rather than slicing out of bounds.
+        // through to the key=value reader rather than slicing out of bounds,
+        // and, holding no library text, is refused (`PCBLIB-FORMAT.md` §11
+        // item 1: check the `FileHeader` text).
         let dir = temp_dir();
         let path = dir.path().join("Short.PcbLib");
         library_with_header(&path, &[1, 0, 0]);
 
-        let library = PcbLib::open(&path).expect("a short header should read as empty");
-        assert!(library.metadata.header.is_empty());
-        assert_eq!(library.len(), 0);
+        let err = PcbLib::open(&path).expect_err("a header without the text is refused");
+        assert!(err.to_string().contains("library text"), "{err}");
+    }
+
+    /// The 53-byte form, the 40- and 32-byte cuts of it all read (§2.3);
+    /// the `.PcbDoc` text `PCB 6.0 Binary File` and a missing `FileHeader`
+    /// are refused, since Altium Designer would load no primitives from the
+    /// first and a write would silently replace either.
+    #[test]
+    fn the_file_header_text_decides_whether_the_file_is_read() {
+        let dir = temp_dir();
+        let text = b"PCB 6.0 Binary Library File";
+        let mut full = file_header(text);
+        full.extend_from_slice(&5.01f64.to_le_bytes());
+        full.extend_from_slice(&file_header(b"ABCDEFGH"));
+        assert_eq!(full.len(), 53);
+        for (label, header) in [
+            ("53", full.clone()),
+            ("40", full[..40].to_vec()),
+            ("32", full[..32].to_vec()),
+        ] {
+            let path = dir.path().join(format!("Form{label}.PcbLib"));
+            library_with_header(&path, &header);
+            let library = PcbLib::open(&path).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(library.metadata.header, "PCB 6.0 Binary Library File");
+        }
+
+        let path = dir.path().join("Board.PcbLib");
+        library_with_header(&path, &file_header(b"PCB 6.0 Binary File"));
+        let err = PcbLib::open(&path).expect_err("the .PcbDoc text is refused");
+        assert!(err.to_string().contains("PcbDoc"), "{err}");
+
+        let path = dir.path().join("NoHeader.PcbLib");
+        let mut compound = cfb::create(&path).expect("create");
+        compound.create_storage("/Library").expect("storage");
+        compound.flush().expect("flush");
+        drop(compound);
+        let err = PcbLib::open(&path).expect_err("no FileHeader is refused");
+        assert!(err.to_string().contains("without a FileHeader"), "{err}");
+    }
+
+    /// A `FileHeader` field as `PCBLIB-FORMAT.md` §2.3 lays it out: a `u32`
+    /// equal to the text length, then the text as a `ps`.
+    fn file_header(text: &[u8]) -> Vec<u8> {
+        let mut out = u32::try_from(text.len()).unwrap().to_le_bytes().to_vec();
+        out.push(u8::try_from(text.len()).unwrap());
+        out.extend_from_slice(text);
+        out
     }
 
     /// Wraps `payload` in the length-prefixed binary `FileHeader` framing:
@@ -1286,26 +1580,24 @@ mod tests {
     }
 
     #[test]
-    fn a_well_framed_header_that_is_not_a_pcb_version_string_falls_through() {
+    fn a_well_framed_header_that_is_not_a_pcb_version_string_is_refused() {
         // The binary branch only claims a header that actually names itself a
         // PCB binary library. Anything else — including bytes that are not
         // UTF-8 at all — has to reach the key=value reader instead of being
         // taken as the header or panicking on the slice.
         let dir = temp_dir();
 
+        // Neither holds the library text, so both are then refused
+        // (`PCBLIB-FORMAT.md` §11 item 1).
         let path = dir.path().join("NotPcb.PcbLib");
         library_with_header(&path, &binary_header(b"Some Other Binary Library File"));
-        let library = PcbLib::open(&path).expect("a non-PCB version string should read");
-        assert!(
-            library.metadata.header.is_empty(),
-            "{:?}",
-            library.metadata.header
-        );
+        let err = PcbLib::open(&path).expect_err("a non-PCB version string is refused");
+        assert!(err.to_string().contains("library text"), "{err}");
 
         let path = dir.path().join("NotUtf8.PcbLib");
         library_with_header(&path, &binary_header(&[0xFF, 0xFE, 0xFD]));
-        let library = PcbLib::open(&path).expect("a non-UTF-8 header should read");
-        assert!(library.metadata.header.is_empty());
+        let err = PcbLib::open(&path).expect_err("a non-UTF-8 header is refused");
+        assert!(err.to_string().contains("library text"), "{err}");
     }
 
     #[test]

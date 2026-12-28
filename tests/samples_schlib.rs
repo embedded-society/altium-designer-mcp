@@ -2530,9 +2530,11 @@ fn samples_schlib_ieeesym() {
 
 /// `manual/pipe.SchLib` (AD24, scripted 2026-08-30): a symbol whose
 /// description, parameter name and value, and label were given a `|`
-/// through Altium's own API. Altium stores every one as `¦` (U+00A6) — the
-/// record format has no escape for its separator — which is why the writer
-/// refuses a `|` and points at that character.
+/// through Altium's own API. Altium stores every one with the pipe
+/// stand-ins — `¦` (U+00A6) in the `%UTF8%` twin, byte 0x8E in the plain key
+/// — since the record format has no escape for its separator; the reader
+/// maps them back to the pipe (`SCHDOC-FORMAT.md` §4.7), and a rewrite
+/// stores them the same way.
 #[test]
 fn manual_pipe_fixture_shows_altium_stores_a_pipe_as_a_broken_bar() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -2541,15 +2543,23 @@ fn manual_pipe_fixture_shows_altium_stores_a_pipe_as_a_broken_bar() {
         .join("manual")
         .join("pipe.SchLib");
     let lib = SchLib::open(&path).expect("failed to open manual/pipe.SchLib");
-    let sym = lib.get("PIPESYM").expect("symbol PIPESYM not found");
-    assert_eq!(sym.description, "A\u{a6}B=C");
-    let param = sym
-        .parameters
-        .iter()
-        .find(|p| p.name == "Val\u{a6}ue")
-        .expect("parameter Val¦ue not found");
-    assert_eq!(param.value, "1\u{a6}2");
-    assert_eq!(sym.labels[0].text, "x\u{a6}y");
+    let check = |lib: &SchLib| {
+        let sym = lib.get("PIPESYM").expect("symbol PIPESYM not found");
+        assert_eq!(sym.description, "A|B=C");
+        let param = sym
+            .parameters
+            .iter()
+            .find(|p| p.name == "Val|ue")
+            .expect("parameter Val|ue not found");
+        assert_eq!(param.value, "1|2");
+        assert_eq!(sym.labels[0].text, "x|y");
+    };
+    check(&lib);
+    let mut buffer = std::io::Cursor::new(Vec::new());
+    lib.write(&mut buffer)
+        .expect("a pipe in a text field is written");
+    buffer.set_position(0);
+    check(&SchLib::read(buffer).expect("read back"));
 }
 
 /// `manual/footprint_link.SchLib` (AD24 UI, 2026-09-21): one symbol whose

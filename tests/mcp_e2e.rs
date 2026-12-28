@@ -744,7 +744,8 @@ fn write_pcblib_via_thermal_power_plane_roundtrip() {
         near(f(v, "paste_mask_expansion"), 0.05),
         "paste_mask_expansion"
     );
-    assert_eq!(i(v, "net_index"), 42, "net_index");
+    // `PCBLIB-FORMAT.md` §5: a library primitive stores no net index.
+    assert_eq!(i(v, "net_index"), 65535, "net_index is not stored");
     for flag in ["LOCKED", "KEEPOUT", "TENTING_TOP", "TENTING_BOTTOM"] {
         assert!(has_flag(&v["flags"], flag), "via flag {flag}");
     }
@@ -850,7 +851,8 @@ fn write_pcblib_region_kind_net_name_roundtrip() {
     let rg = &regions[0];
     assert_eq!(s(rg, "kind"), "cutout", "region kind");
     assert_eq!(s(rg, "name"), "POUR_A", "region name");
-    assert_eq!(i(rg, "net_index"), 7, "region net_index");
+    // `PCBLIB-FORMAT.md` §5: a library primitive stores no net index.
+    assert_eq!(i(rg, "net_index"), 65535, "region net_index is not stored");
     assert!(near(f(rg, "cavity_height"), 0.254), "region cavity_height");
     assert_eq!(i(rg, "sub_poly_index"), 3, "region sub_poly_index");
     assert_eq!(i(rg, "union_index"), 2, "region union_index");
@@ -1093,7 +1095,7 @@ fn write_pcblib_text_inverted_rect_roundtrip() {
 }
 
 #[test]
-fn write_pcblib_unique_id_roundtrip() {
+fn write_pcblib_unique_ids_only_for_pads() {
     let mut h = Harness::start();
     let lib = h.lib_path();
     let footprint = json!({
@@ -1120,22 +1122,23 @@ fn write_pcblib_unique_id_roundtrip() {
 
     let read = h.call_tool("read_pcblib", json!({ "filepath": lib }));
     let fp = find_by(arr(&read, "footprints"), "name", "UID_RT").expect("present");
-    assert_eq!(
-        s(&arr(fp, "vias")[0], "unique_id"),
-        "VIAUID01",
-        "via unique_id preserved"
-    );
+    // Only pads have a `UniqueIDPrimitiveInformation` entry
+    // (`PCBLIB-FORMAT.md` §7.5.1): the via, region and text ids are not
+    // written, and the new pad gets an id of its own (§1.4, §10 item 7).
+    assert_eq!(s(&arr(fp, "vias")[0], "unique_id"), "", "via unique_id");
     assert_eq!(
         s(&arr(fp, "regions")[0], "unique_id"),
-        "REGUID02",
-        "region unique_id preserved"
+        "",
+        "region unique_id"
     );
     let re = find_by(arr(fp, "text"), "text", "REF").expect("REF text survived");
-    assert_eq!(s(re, "unique_id"), "TXTUID03", "text unique_id preserved");
+    assert_eq!(s(re, "unique_id"), "", "text unique_id");
+    let pad_uid = s(&arr(fp, "pads")[0], "unique_id");
+    assert_eq!(pad_uid.len(), 8, "pad unique_id {pad_uid}");
 }
 
 #[test]
-fn write_pcblib_common_indices_roundtrip() {
+fn write_pcblib_common_indices_are_not_stored() {
     let mut h = Harness::start();
     let lib = h.lib_path();
     let footprint = json!({
@@ -1162,15 +1165,21 @@ fn write_pcblib_common_indices_roundtrip() {
     let read = h.call_tool("read_pcblib", json!({ "filepath": lib }));
     let fp = find_by(arr(&read, "footprints"), "name", "INDICES_RT").expect("present");
 
+    // `PCBLIB-FORMAT.md` §5 / §10 item 3: in a library the net, polygon and
+    // component indices are always 0xFFFF, whatever the caller passes.
     let pad = find_by(arr(fp, "pads"), "designator", "1").expect("pad 1 survived");
-    assert_eq!(i(pad, "net_index"), 11, "pad net_index");
-    assert_eq!(i(pad, "polygon_index"), 3, "pad polygon_index");
-    assert_eq!(i(pad, "component_index"), 5, "pad component_index");
+    assert_eq!(i(pad, "net_index"), 65535, "pad net_index");
+    assert_eq!(i(pad, "polygon_index"), 65535, "pad polygon_index");
+    assert_eq!(i(pad, "component_index"), -1, "pad component_index");
 
     let tracks = arr(fp, "tracks");
     assert_eq!(tracks.len(), 1, "1 track survived");
-    assert_eq!(i(&tracks[0], "net_index"), 11, "track net_index");
-    assert_eq!(i(&tracks[0], "component_index"), 5, "track component_index");
+    assert_eq!(i(&tracks[0], "net_index"), 65535, "track net_index");
+    assert_eq!(
+        i(&tracks[0], "component_index"),
+        -1,
+        "track component_index"
+    );
     assert_eq!(
         i(&tracks[0], "polygon_index"),
         65535,
@@ -1178,8 +1187,8 @@ fn write_pcblib_common_indices_roundtrip() {
     );
 
     let re = find_by(arr(fp, "text"), "text", "NET").expect("NET text survived");
-    assert_eq!(i(re, "net_index"), 22, "text net_index");
-    assert_eq!(i(re, "component_index"), 5, "text component_index");
+    assert_eq!(i(re, "net_index"), 65535, "text net_index");
+    assert_eq!(i(re, "component_index"), -1, "text component_index");
 }
 
 #[test]
@@ -1495,7 +1504,12 @@ fn write_schlib_fields_roundtrip() {
     let clk = find_by(arr(sym, "pins"), "name", "CLK").expect("CLK pin");
     assert_eq!(s(clk, "description"), "clock input", "pin description");
     assert_eq!(i(clk, "colour"), 0x00_FF00, "pin colour");
-    assert!(b(clk, "graphically_locked"), "pin graphically_locked");
+    // Altium never sets the pin record's 0x40 bit (SCHLIB-FORMAT.md §7.1),
+    // so the writer does not derive it from graphically_locked.
+    assert!(
+        !b(clk, "graphically_locked"),
+        "pin graphically_locked is not written"
+    );
     assert_eq!(s(clk, "swap_id_group"), "grpA", "pin swap_id_group");
     assert_eq!(
         s(clk, "part_and_sequence"),
@@ -1755,7 +1769,7 @@ fn write_schlib_pin_aux_data_roundtrip() {
             {
                 "designator": "1", "name": "PA", "x": -50, "y": 20, "length": 30,
                 "orientation": "left", "owner_part_display_mode": 2, "symbol_line_width": 3,
-                "frac": { "x": 50000, "y": -25000, "length": 12345 },
+                "frac": { "x": -50000, "y": 25000, "length": 12345 },
             },
         ],
     });
@@ -1797,7 +1811,7 @@ fn write_schlib_pin_aux_data_roundtrip() {
     assert_eq!(i(pa, "symbol_line_width"), 3, "aux pin symbol_line_width");
     let frac = &pa["frac"];
     assert!(
-        i(frac, "x") == 50000 && i(frac, "y") == -25000 && i(frac, "length") == 12345,
+        i(frac, "x") == -50000 && i(frac, "y") == 25000 && i(frac, "length") == 12345,
         "aux pin frac (x, y, length) round-trip"
     );
 }

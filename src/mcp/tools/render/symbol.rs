@@ -158,10 +158,8 @@ impl<'a> Caption<'a> {
         if symbol.designator.is_empty()
             || field("IsHidden") == Some("T")
             || field("Disabled") == Some("T")
-            || !view.includes(
-                number("OwnerPartId").unwrap_or(-1),
-                number("OwnerPartDisplayMode").unwrap_or(-1),
-            )
+            // The designator has no display mode (`SCHLIB-FORMAT.md` §9.3).
+            || !view.includes(number("OwnerPartId").unwrap_or(-1), -1)
         {
             return None;
         }

@@ -357,10 +357,10 @@ impl McpServer {
                             "power_plane_relief_expansion": { "type": "number", "description": "Power-plane relief expansion in mm. Default: 0.508 (20 mil)" },
                             "power_plane_clearance": { "type": "number", "description": "Power-plane (anti-pad) clearance to the plane in mm. Default: 0.508 (20 mil)" },
                             "polygon_connect": polygon_connect_schema("pad"),
-                            "net_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Net index into the board net list (common header, 0-65534; 65535 = no net). Normally omitted for library footprints; preserved on a read-modify-write. Default: 65535" },
-                            "polygon_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Polygon index (common header; 65535 = none). Normally omitted; preserved on a read-modify-write. Default: 65535" },
-                            "component_index": { "type": "integer", "minimum": -1, "description": "Component index into the board component list (common header; -1 = free primitive). Normally omitted; preserved on a read-modify-write. Default: -1" },
-                            "unique_id": { "type": "string", "description": "8-char Altium unique ID; preserved on read-modify-write, auto-generated if omitted" },
+                            "net_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Not stored in a library: the net, polygon and component indices of every library primitive are written as none (65535, 65535, -1), so a value given here reads back as the default. Default: 65535" },
+                            "polygon_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Not stored in a library: written as none (65535), so a value given here reads back as the default. Default: 65535" },
+                            "component_index": { "type": "integer", "minimum": -1, "description": "Not stored in a library: written as none (-1, stored 65535), so a value given here reads back as the default. Default: -1" },
+                            "unique_id": { "type": "string", "description": "8-char Altium unique ID (UniqueIDPrimitiveInformation); preserved on read-modify-write. A new footprint saved in a library of the current era (202-byte pad blocks) gets a fresh one per pad" },
                             "identity_guid": { "type": "string", "description": "Per-pad identity GUID (braced string, e.g. \"{A5172B29-...}\"); preserved verbatim on read-modify-write, freshly generated if omitted" },
                             "identity_guid_b": { "type": "string", "description": "Pad-stack/footprint-scoped identity GUID (braced string); preserved verbatim on read-modify-write, freshly generated if omitted" },
                             "flags": { "type": ["string", "integer"], "minimum": 0, "description": "Primitive flags (optional). Accepts the name string read_pcblib emits (e.g. \"LOCKED\" or \"LOCKED | KEEPOUT\") or a raw bitmask integer (1=locked, 2=polygon, 4=keepout, 8=tenting-top, 16=tenting-bottom, 32=testpoint-top, 64=testpoint-bottom; 128 and above are on-disk bits read_pcblib carries verbatim as DISK_BIT_n — pass them back unchanged). Default: none" },
@@ -387,10 +387,10 @@ impl McpServer {
                             "layer": { "type": "string", "description": "Layer name: Top Overlay, Top Assembly, Top Courtyard, Mechanical 1, etc." },
                             "solder_mask_expansion": { "type": "number", "description": "Solder mask expansion override in mm (optional; omit to use the rule default)" },
                             "keepout_restrictions": { "type": "integer", "minimum": 0, "maximum": 255, "description": "Keepout restriction bitmask (optional; defaults to 0)" },
-                            "net_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Net index into the board net list (common header, 0-65534; 65535 = no net). Normally omitted for library footprints; preserved on a read-modify-write. Default: 65535" },
-                            "polygon_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Polygon index (common header; 65535 = none). Normally omitted; preserved on a read-modify-write. Default: 65535" },
-                            "component_index": { "type": "integer", "minimum": -1, "description": "Component index into the board component list (common header; -1 = free primitive). Normally omitted; preserved on a read-modify-write. Default: -1" },
-                            "unique_id": { "type": "string", "description": "8-char Altium unique ID; preserved on read-modify-write, auto-generated if omitted" },
+                            "net_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Not stored in a library: the net, polygon and component indices of every library primitive are written as none (65535, 65535, -1), so a value given here reads back as the default. Default: 65535" },
+                            "polygon_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Not stored in a library: written as none (65535), so a value given here reads back as the default. Default: 65535" },
+                            "component_index": { "type": "integer", "minimum": -1, "description": "Not stored in a library: written as none (-1, stored 65535), so a value given here reads back as the default. Default: -1" },
+                            "unique_id": { "type": "string", "description": "Not stored: in a library only pads carry a unique ID. Accepted for compatibility and dropped on write" },
                             "flags": { "type": ["string", "integer"], "minimum": 0, "description": "Primitive flags (optional). Accepts the name string read_pcblib emits (e.g. \"LOCKED\" or \"LOCKED | KEEPOUT\") or a raw bitmask integer (1=locked, 2=polygon, 4=keepout, 8=tenting-top, 16=tenting-bottom, 32=testpoint-top, 64=testpoint-bottom; 128 and above are on-disk bits read_pcblib carries verbatim as DISK_BIT_n — pass them back unchanged). Default: none" },
                             "guid": { "type": "string", "description": "Altium's stable identity for the primitive, from the footprint's PrimitiveGuids stream (braced string, e.g. \"{A5172B29-...}\"), as read_pcblib emits it. Pass it back unchanged so a read-modify-write keeps the identity Altium tracks for ECO; omit when authoring (a from-scratch primitive records none)." },
                             "raw_layer_id": { "type": "integer", "minimum": 0, "maximum": 255, "description": "The record's on-disk layer byte (0-255), emitted by read_pcblib only when it maps to no named layer (the primitive then reads as Multi-Layer). Pass it back unchanged so the rewrite keeps the byte; moving the primitive to a named layer discards it. Omit when authoring." }
@@ -430,12 +430,12 @@ impl McpServer {
                             "power_plane_relief_expansion": { "type": "number", "description": "Power-plane relief expansion in mm. Default: 0.508 (20 mil)" },
                             "power_plane_clearance": { "type": "number", "description": "Power-plane (anti-pad) clearance in mm. Default: 0.508 (20 mil)" },
                             "paste_mask_expansion": { "type": "number", "description": "Paste-mask expansion in mm. Default: 0" },
-                            "net_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Net index into the board net list (0-65534; 65535 = no net). Default: 65535" },
-                            "polygon_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Polygon index (common header; 65535 = none). Normally omitted; preserved on a read-modify-write. Default: 65535" },
-                            "component_index": { "type": "integer", "minimum": -1, "description": "Component index into the board component list (common header; -1 = free primitive). Normally omitted; preserved on a read-modify-write. Default: -1" },
+                            "net_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Not stored in a library: the net, polygon and component indices of every library primitive are written as none (65535, 65535, -1), so a value given here reads back as the default. Default: 65535" },
+                            "polygon_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Not stored in a library: written as none (65535), so a value given here reads back as the default. Default: 65535" },
+                            "component_index": { "type": "integer", "minimum": -1, "description": "Not stored in a library: written as none (-1, stored 65535), so a value given here reads back as the default. Default: -1" },
                             "hole_positive_tolerance": { "type": "number", "description": "Positive drill tolerance in mm (optional; omit to leave unset)" },
                             "hole_negative_tolerance": { "type": "number", "description": "Negative drill tolerance in mm (optional; omit to leave unset)" },
-                            "unique_id": { "type": "string", "description": "8-char Altium unique ID; preserved on read-modify-write, auto-generated if omitted" },
+                            "unique_id": { "type": "string", "description": "Not stored: in a library only pads carry a unique ID. Accepted for compatibility and dropped on write" },
                             "flags": { "type": ["string", "integer"], "minimum": 0, "description": "Primitive flags (optional). Accepts the name string read_pcblib emits (e.g. \"TENTING_TOP\" or \"LOCKED | KEEPOUT\") or a raw bitmask integer (1=locked, 2=polygon, 4=keepout, 8=tenting-top, 16=tenting-bottom, 32=testpoint-top, 64=testpoint-bottom; 128 and above are on-disk bits read_pcblib carries verbatim as DISK_BIT_n — pass them back unchanged). Tenting covers the via with solder mask. Default: none" },
                             "solder_mask_expansion_back": { "type": "number", "description": "Bottom-face solder mask expansion in mm (optional). Omit to use solder_mask_expansion on both faces, as Altium's own template does." },
                             "diameter_stack_mode": { "type": "string", "enum": accepted::STACK_MODES, "description": "Per-layer via diameter stack. \"simple\" (default) uses one diameter on every layer; \"top_middle_bottom\" and \"full_stack\" both take 32 per_layer_diameters entries (index 0 = Top, 1 = Bottom, 2-31 = Mid layers) — top_middle_bottom is Altium's mode in which the mid layers share one diameter." },
@@ -460,10 +460,10 @@ impl McpServer {
                             "rotation": { "type": "number", "description": "Rotation in degrees. Default: 0" },
                             "solder_mask_expansion": { "type": "number", "description": "Solder mask expansion override in mm (optional; omit to use the rule default)" },
                             "keepout_restrictions": { "type": "integer", "minimum": 0, "maximum": 255, "description": "Keepout restriction bitmask (optional; defaults to 0)" },
-                            "net_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Net index into the board net list (common header, 0-65534; 65535 = no net). Normally omitted for library footprints; preserved on a read-modify-write. Default: 65535" },
-                            "polygon_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Polygon index (common header; 65535 = none). Normally omitted; preserved on a read-modify-write. Default: 65535" },
-                            "component_index": { "type": "integer", "minimum": -1, "description": "Component index into the board component list (common header; -1 = free primitive). Normally omitted; preserved on a read-modify-write. Default: -1" },
-                            "unique_id": { "type": "string", "description": "8-char Altium unique ID; preserved on read-modify-write, auto-generated if omitted" },
+                            "net_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Not stored in a library: the net, polygon and component indices of every library primitive are written as none (65535, 65535, -1), so a value given here reads back as the default. Default: 65535" },
+                            "polygon_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Not stored in a library: written as none (65535), so a value given here reads back as the default. Default: 65535" },
+                            "component_index": { "type": "integer", "minimum": -1, "description": "Not stored in a library: written as none (-1, stored 65535), so a value given here reads back as the default. Default: -1" },
+                            "unique_id": { "type": "string", "description": "Not stored: in a library only pads carry a unique ID. Accepted for compatibility and dropped on write" },
                             "flags": { "type": ["string", "integer"], "minimum": 0, "description": "Primitive flags (optional). Accepts the name string read_pcblib emits (e.g. \"LOCKED\" or \"LOCKED | KEEPOUT\") or a raw bitmask integer (1=locked, 2=polygon, 4=keepout, 8=tenting-top, 16=tenting-bottom, 32=testpoint-top, 64=testpoint-bottom; 128 and above are on-disk bits read_pcblib carries verbatim as DISK_BIT_n — pass them back unchanged). Default: none" },
                             "guid": { "type": "string", "description": "Altium's stable identity for the primitive, from the footprint's PrimitiveGuids stream (braced string, e.g. \"{A5172B29-...}\"), as read_pcblib emits it. Pass it back unchanged so a read-modify-write keeps the identity Altium tracks for ECO; omit when authoring (a from-scratch primitive records none)." },
                             "raw_layer_id": { "type": "integer", "minimum": 0, "maximum": 255, "description": "The record's on-disk layer byte (0-255), emitted by read_pcblib only when it maps to no named layer (the primitive then reads as Multi-Layer). Pass it back unchanged so the rewrite keeps the byte; moving the primitive to a named layer discards it. Omit when authoring." }
@@ -486,10 +486,10 @@ impl McpServer {
                             "layer": { "type": "string", "description": "Layer name: Top Overlay, Top Assembly, Mechanical 1, etc." },
                             "solder_mask_expansion": { "type": "number", "description": "Solder mask expansion override in mm (optional; omit to use the rule default)" },
                             "keepout_restrictions": { "type": "integer", "minimum": 0, "maximum": 255, "description": "Keepout restriction bitmask (optional; defaults to 0)" },
-                            "net_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Net index into the board net list (common header, 0-65534; 65535 = no net). Normally omitted for library footprints; preserved on a read-modify-write. Default: 65535" },
-                            "polygon_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Polygon index (common header; 65535 = none). Normally omitted; preserved on a read-modify-write. Default: 65535" },
-                            "component_index": { "type": "integer", "minimum": -1, "description": "Component index into the board component list (common header; -1 = free primitive). Normally omitted; preserved on a read-modify-write. Default: -1" },
-                            "unique_id": { "type": "string", "description": "8-char Altium unique ID; preserved on read-modify-write, auto-generated if omitted" },
+                            "net_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Not stored in a library: the net, polygon and component indices of every library primitive are written as none (65535, 65535, -1), so a value given here reads back as the default. Default: 65535" },
+                            "polygon_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Not stored in a library: written as none (65535), so a value given here reads back as the default. Default: 65535" },
+                            "component_index": { "type": "integer", "minimum": -1, "description": "Not stored in a library: written as none (-1, stored 65535), so a value given here reads back as the default. Default: -1" },
+                            "unique_id": { "type": "string", "description": "Not stored: in a library only pads carry a unique ID. Accepted for compatibility and dropped on write" },
                             "flags": { "type": ["string", "integer"], "minimum": 0, "description": "Primitive flags (optional). Accepts the name string read_pcblib emits (e.g. \"LOCKED\" or \"LOCKED | KEEPOUT\") or a raw bitmask integer (1=locked, 2=polygon, 4=keepout, 8=tenting-top, 16=tenting-bottom, 32=testpoint-top, 64=testpoint-bottom; 128 and above are on-disk bits read_pcblib carries verbatim as DISK_BIT_n — pass them back unchanged). Default: none" },
                             "guid": { "type": "string", "description": "Altium's stable identity for the primitive, from the footprint's PrimitiveGuids stream (braced string, e.g. \"{A5172B29-...}\"), as read_pcblib emits it. Pass it back unchanged so a read-modify-write keeps the identity Altium tracks for ECO; omit when authoring (a from-scratch primitive records none)." },
                             "raw_layer_id": { "type": "integer", "minimum": 0, "maximum": 255, "description": "The record's on-disk layer byte (0-255), emitted by read_pcblib only when it maps to no named layer (the primitive then reads as Multi-Layer). Pass it back unchanged so the rewrite keeps the byte; moving the primitive to a named layer discards it. Omit when authoring." }
@@ -516,9 +516,9 @@ impl McpServer {
                             "layer": { "type": "string", "description": "Layer name: Top Courtyard, Top Assembly, Mechanical 1, etc." },
                             "kind": { "type": ["string", "integer"], "minimum": 0, "examples": accepted::REGION_KINDS, "description": "Region kind (optional). \"copper\" (default) for a copper pour/fill, \"cutout\" for a board/polygon cutout, or a raw Altium KIND integer. Default: copper" },
                             "name": { "type": "string", "description": "Region name (the NAME parameter, optional). Default: empty" },
-                            "net_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Net index into the board net list (optional). 65535 = no net. Default: 65535" },
-                            "polygon_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Polygon index (common header; 65535 = none). Normally omitted; preserved on a read-modify-write. Default: 65535" },
-                            "component_index": { "type": "integer", "minimum": -1, "description": "Component index into the board component list (common header; -1 = free primitive). Normally omitted; preserved on a read-modify-write. Default: -1" },
+                            "net_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Not stored in a library: the net, polygon and component indices of every library primitive are written as none (65535, 65535, -1), so a value given here reads back as the default. Default: 65535" },
+                            "polygon_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Not stored in a library: written as none (65535), so a value given here reads back as the default. Default: 65535" },
+                            "component_index": { "type": "integer", "minimum": -1, "description": "Not stored in a library: written as none (-1, stored 65535), so a value given here reads back as the default. Default: -1" },
                             "cavity_height": { "type": "number", "description": "Cavity height in mm for embedded components (optional). Default: 0" },
                             "arc_resolution": { "type": "number", "description": "Altium ARCRESOLUTION (arc-to-line tolerance, optional). Normally omitted; preserved on a read-modify-write. Default: 0" },
                             "sub_poly_index": { "type": "integer", "minimum": -1, "description": "Altium SUBPOLYINDEX; -1 when not a polygon sub-shape. Preserved on a read-modify-write. Default: -1" },
@@ -539,7 +539,7 @@ impl McpServer {
                                     }
                                 }
                             },
-                            "unique_id": { "type": "string", "description": "Unique ID (optional, 8-char alphanumeric). Default: none" },
+                            "unique_id": { "type": "string", "description": "Not stored: in a library only pads carry a unique ID. Accepted for compatibility and dropped on write" },
                             "additional_parameters": { "type": "array", "description": "Unmodelled region parameter keys captured verbatim on read (e.g. board-region keys like LAYER, KEEPOUT, ISBOARDCUTOUT). Each entry is a [key, value] string pair. Round-tripped so a read-modify-write does not drop keys the tool does not model. Normally omitted; supply only the pairs read_pcblib returned.", "items": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 2 } },
                             "flags": { "type": ["string", "integer"], "minimum": 0, "description": "Primitive flags (optional). Accepts the name string read_pcblib emits (e.g. \"LOCKED\" or \"LOCKED | KEEPOUT\") or a raw bitmask integer (1=locked, 2=polygon, 4=keepout, 8=tenting-top, 16=tenting-bottom, 32=testpoint-top, 64=testpoint-bottom; 128 and above are on-disk bits read_pcblib carries verbatim as DISK_BIT_n — pass them back unchanged). Default: none" },
                             "v7_layer": { "type": "string", "description": "The V7_LAYER token as read_pcblib emitted it when it disagrees with layer: a board cutout stores the keep-out layer byte with V7_LAYER naming the layer it was drawn on. Pass back unchanged; omit when authoring (derived from layer)." },
@@ -577,10 +577,10 @@ impl McpServer {
                             "inverted_rect_width": { "type": "number", "description": "Inverted-rectangle width in mm (only meaningful when use_inverted_rectangle). Default: none" },
                             "inverted_rect_height": { "type": "number", "description": "Inverted-rectangle height in mm (only meaningful when use_inverted_rectangle). Default: none" },
                             "inverted_rect_text_offset": { "type": "number", "description": "Text offset within the inverted rectangle in mm (only meaningful when use_inverted_rectangle). Default: none" },
-                            "net_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Net index into the board net list (common header, 0-65534; 65535 = no net). Normally omitted for library footprints; preserved on a read-modify-write. Default: 65535" },
-                            "polygon_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Polygon index (common header; 65535 = none). Normally omitted; preserved on a read-modify-write. Default: 65535" },
-                            "component_index": { "type": "integer", "minimum": -1, "description": "Component index into the board component list (common header; -1 = free primitive). Normally omitted; preserved on a read-modify-write. Default: -1" },
-                            "unique_id": { "type": "string", "description": "8-char Altium unique ID; preserved on read-modify-write, auto-generated if omitted" },
+                            "net_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Not stored in a library: the net, polygon and component indices of every library primitive are written as none (65535, 65535, -1), so a value given here reads back as the default. Default: 65535" },
+                            "polygon_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Not stored in a library: written as none (65535), so a value given here reads back as the default. Default: 65535" },
+                            "component_index": { "type": "integer", "minimum": -1, "description": "Not stored in a library: written as none (-1, stored 65535), so a value given here reads back as the default. Default: -1" },
+                            "unique_id": { "type": "string", "description": "Not stored: in a library only pads carry a unique ID. Accepted for compatibility and dropped on write" },
                             "flags": { "type": ["string", "integer"], "minimum": 0, "description": "Primitive flags (optional). Accepts the name string read_pcblib emits (e.g. \"LOCKED\" or \"LOCKED | KEEPOUT\") or a raw bitmask integer (1=locked, 2=polygon, 4=keepout, 8=tenting-top, 16=tenting-bottom, 32=testpoint-top, 64=testpoint-bottom; 128 and above are on-disk bits read_pcblib carries verbatim as DISK_BIT_n — pass them back unchanged). Default: none" },
                             "barcode_kind": { "type": "integer", "minimum": 0, "maximum": 255, "description": "Barcode symbology (kind \"bar_code\" only): 1 = Code 128, the only one Altium names; 0 on any other text. Default: 0" },
                             "barcode_full_width": { "type": "number", "description": "Barcode overall width in mm (kind \"bar_code\" only; optional)" },
@@ -646,7 +646,7 @@ impl McpServer {
                             "rotation_x": { "type": "number" },
                             "rotation_y": { "type": "number" },
                             "rotation_z": { "type": "number" },
-                            "model_checksum": { "type": "integer", "description": "Altium MODEL.CHECKSUM; normally omitted (defaults to 0). Preserved verbatim on a read-modify-write round-trip." },
+                            "model_checksum": { "type": "integer", "description": "Altium MODEL.CHECKSUM; normally omitted. A body left at 0 that embeds a model is written with that model's checksum; any other value is kept as given, so a read-modify-write preserves it." },
                             "name": { "type": "string", "description": "Altium NAME. Default: \" \" (a single space, as template-default bodies emit)." },
                             "kind": { "type": "integer", "minimum": 0, "maximum": 255, "description": "Altium KIND (0=extruded, etc.). Default: 0" },
                             "sub_poly_index": { "type": "integer", "minimum": -1, "description": "Altium SUBPOLYINDEX; -1 when not a polygon sub-shape. Default: -1" },
@@ -661,10 +661,10 @@ impl McpServer {
                             "model_id": { "type": "string", "description": "Model GUID referencing an embedded model (Altium MODELID). Default: \"\" (none)" },
                             "model_name": { "type": "string", "description": "Model filename or external path (Altium MODEL.NAME). Default: \"\" (none)" },
                             "embedded": { "type": "boolean", "description": "Whether the model is embedded in the library (Altium MODEL.EMBED). Default: false" },
-                            "net_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Net index into the board net list (common header, 0-65534; 65535 = no net). Normally omitted for library footprints; preserved on a read-modify-write. Default: 65535" },
-                            "polygon_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Polygon index (common header; 65535 = none). Normally omitted; preserved on a read-modify-write. Default: 65535" },
-                            "component_index": { "type": "integer", "minimum": -1, "description": "Component index into the board component list (common header; -1 = free primitive). Normally omitted; preserved on a read-modify-write. Default: -1" },
-                            "unique_id": { "type": "string", "description": "8-char Altium unique ID; preserved on read-modify-write, auto-generated if omitted" },
+                            "net_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Not stored in a library: the net, polygon and component indices of every library primitive are written as none (65535, 65535, -1), so a value given here reads back as the default. Default: 65535" },
+                            "polygon_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Not stored in a library: written as none (65535), so a value given here reads back as the default. Default: 65535" },
+                            "component_index": { "type": "integer", "minimum": -1, "description": "Not stored in a library: written as none (-1, stored 65535), so a value given here reads back as the default. Default: -1" },
+                            "unique_id": { "type": "string", "description": "Not stored: in a library only pads carry a unique ID. Accepted for compatibility and dropped on write" },
                             "additional_parameters": { "type": "array", "description": "Unmodelled body parameter keys captured verbatim on read — anything the block carries that this tool has no typed field for (e.g. keys a newer Altium version writes). Each entry is a [key, value] string pair. Round-tripped so a read-modify-write does not drop keys the tool does not model. Normally omitted; supply only the pairs read_pcblib returned.", "items": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 2 } },
                             "identifier": { "type": "string", "description": "The body's IDENTIFIER, a user-visible name (any Unicode; stored as UTF-16 code units on disk). Default: empty" },
                             "texture_center_x": { "type": "string", "description": "TEXTURECENTERX verbatim as read_pcblib emitted it: Altium's UI and scripting routes disagree on the texture values, so they are carried as wire text rather than derived. Pass back unchanged; omit when authoring." },
@@ -725,8 +725,8 @@ impl McpServer {
                         "properties": {
                             "designator": { "type": "string" },
                             "name": { "type": "string" },
-                            "x": { "type": "integer", "description": "Pin's body-attach (INNER) end, in whole schematic units (10 units = 1 grid square). This is the end that touches the symbol body, NOT the connection tip. The pin is drawn from (x,y) extending 'length' units in the 'orientation' direction; the connection tip is at the far end. Pins are integer-positioned; for an off-grid pin supply the sub-unit remainder via 'frac' (a fractional value here is truncated)." },
-                            "y": { "type": "integer", "description": "Y of the pin's body-attach (inner) end, in whole schematic units. See 'x' (use 'frac' for off-grid)." },
+                            "x": { "type": "integer", "minimum": -21474, "maximum": 21474, "description": "Pin's body-attach (INNER) end, in whole schematic units (10 units = 1 grid square), within ±21474 (Altium's 32-bit limit). This is the end that touches the symbol body, NOT the connection tip. The pin is drawn from (x,y) extending 'length' units in the 'orientation' direction; the connection tip is at the far end. Pins are integer-positioned; for an off-grid pin supply the sub-unit remainder via 'frac' (a fractional value here is truncated)." },
+                            "y": { "type": "integer", "minimum": -21474, "maximum": 21474, "description": "Y of the pin's body-attach (inner) end, in whole schematic units, within ±21474. See 'x' (use 'frac' for off-grid)." },
                             "length": { "type": "number", "description": "Pin length in schematic units (10 = 1 grid). Drawn from (x,y) outward in the 'orientation' direction." },
                             "orientation": { "type": "string", "enum": accepted::PIN_ORIENTATIONS, "description": "Direction the pin POINTS, away from the body — NOT which side it sits on. A pin on the LEFT side uses 'left' (tip at x-length); a RIGHT-side pin uses 'right' (tip at x+length); 'up'/'down' for top/bottom pins. Put each pin's (x,y) on the matching body-rectangle edge so it attaches flush, e.g. left pin {x:-50,y:20,length:30,orientation:'left'} with rectangle x1=-50, and the matching right pin {x:50,y:20,length:30,orientation:'right'} with x2=50. For TOP/BOTTOM pins, (x,y) sits on the body's top/bottom edge and the pin points outward (away from the body centre): a top-side pin uses 'up' (tip at y+length, above the body), a bottom-side pin uses 'down' (tip at y-length, below) — e.g. a vertical 2-pin part with the body near y=0: top pin {x:0,y:10,length:30,orientation:'up'} (tip at y=40), bottom pin {x:0,y:-10,length:30,orientation:'down'} (tip at y=-40)." },
                             "electrical_type": { "type": "string", "enum": accepted::PIN_ELECTRICAL_TYPES, "description": "Pin electrical type. 'tristate' is accepted as an alias for 'hi_z'. Default: passive" },
@@ -736,7 +736,8 @@ impl McpServer {
                             "show_designator": { "type": "boolean", "description": "Whether to show the pin designator. Default: true" },
                             "description": { "type": "string", "description": "Pin description. Default: empty" },
                             "colour": { "type": "integer", "minimum": 0, "maximum": 16_777_215, "description": "Pin colour (BGR integer). Default: 0" },
-                            "graphically_locked": { "type": "boolean", "description": "Whether the pin is graphically locked. Default: false" },
+                            "graphically_locked": { "type": "boolean", "description": "Informative only: whether the pin record's 0x40 bit was set. Altium never sets it, so the writer does not derive the bit from this flag; it writes back the bits read (unknown_conglomerate_bits). Default: false" },
+                            "unknown_conglomerate_bits": { "type": "integer", "minimum": 0, "maximum": 255, "description": "Set by read_schlib when a third-party file set the pin record's bits 0x40/0x80 (Altium never does); written back as read. Other bits are ignored. Pass back unchanged; omit when authoring." },
                             "swap_id_group": { "type": "string", "description": "Pin swap-id group, for pin-swap. Default: empty" },
                             "part_and_sequence": { "type": "string", "description": "Pin part-and-sequence swap id. Default: '|&|'" },
                             "default_value": { "type": "string", "description": "Pin default value. Default: empty" },
@@ -746,7 +747,12 @@ impl McpServer {
                             "symbol_outside": { "type": ["string", "integer"], "minimum": 0, "maximum": 255, "anyOf": [{ "type": "string", "enum": accepted::PIN_SYMBOLS }, { "type": "integer", "minimum": 0, "maximum": 255 }], "description": "Decoration drawn outside the pin line, e.g. 'right_left_signal_flow', 'analog_signal_in'. Every slot takes any of Altium's IEEE symbol names, or the stored id (0-255) — read_schlib emits an id past its table as the bare number. Default: none" },
                             "owner_part_display_mode": { "type": "integer", "minimum": 0, "description": "Pin's alternate-view (display-mode) index in the binary pin record. Default: 0" },
                             "symbol_line_width": { "type": "integer", "minimum": 0, "description": "Pin symbol line-width index. Non-zero writes a PinSymbolLineWidth auxiliary stream; 0 (default) writes none." },
-                            "frac": { "type": "object", "description": "Fractional pin coordinates for off-grid pins, in 1/100000 schematic-unit steps. Non-zero writes a PinFrac auxiliary stream; omit for on-grid pins.", "properties": { "x": { "type": "integer" }, "y": { "type": "integer" }, "length": { "type": "integer", "minimum": 0 } } },
+                            "frac": { "type": "object", "description": "Fractional pin coordinates for off-grid pins, in 1/100000 schematic-unit steps: each within ±99999 and of the same sign as its whole part (x, y, length). Non-zero writes a PinFrac auxiliary stream; omit for on-grid pins.", "properties": { "x": { "type": "integer", "minimum": -99999, "maximum": 99999 }, "y": { "type": "integer", "minimum": -99999, "maximum": 99999 }, "length": { "type": "integer", "minimum": 0, "maximum": 99999 } } },
+                            "name_text": { "type": "object", "description": "Custom position, font and colour of the pin name (the name block of the PinTextData stream, plus PINNAMEVERTICALMARGIN of PinVerticalMarginData). Omit for the default placement. A non-zero margin sets bit 0x01, a non-zero font_id or color sets bit 0x10.", "properties": { "conglomerate": { "type": "integer", "minimum": 0, "maximum": 255, "description": "Bit field: 0x01 custom position, 0x02 rotation anchored to the component, 0x0C quarter turns (0..3 << 2), 0x10 custom font and colour." }, "margin": { "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX, "description": "Custom position distance in 1/100000 schematic unit (500000 = 5 units = 50 mil)." }, "font_id": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Font id in this library's font table." }, "color": { "type": "integer", "minimum": 0, "maximum": u32::MAX, "description": "Text colour (BGR integer)." }, "vertical_margin": { "type": "integer", "minimum": i64::MIN, "description": "Vertical margin; Altium 26 writes 0 for pins with custom text. Omit for none." } } },
+                            "designator_text": { "type": "object", "description": "Custom position, font and colour of the pin designator (the designator block of PinTextData, plus PINDESIGNATORVERTICALMARGIN). Same fields as name_text." },
+                            "package_length": { "type": "integer", "minimum": i64::MIN, "description": "Pin package length (PinPackageLength stream) in 1/100000 schematic unit: 100 mil is 1000000. 0 (default) writes none." },
+                            "pair_swap_id": { "type": "string", "description": "Differential-pair swap id (PinMiscData stream, PAIRSWAPID), e.g. 'PR1'. May not contain '|'. Default: empty" },
+                            "side_entries": { "type": "array", "description": "Pin side-stream entries read_schlib kept as stored, each [stream name, base64 payload]: entries of pin streams this server does not model, and modelled entries its fields do not reproduce exactly. They stay with the pin when pins are added, removed or reordered. Pass back unchanged; omit when authoring.", "items": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 2 } },
                             "is_not_accessible": { "type": "boolean", "description": "Whether the pin is marked not-accessible (the pin record's 0x20 bit). Default: false" },
                             "formal_type": { "type": "integer", "minimum": 0, "maximum": 255, "description": "Pin formal-type byte; Altium writes 1 for a normal pin. Preserved on a read-modify-write. Default: 1" },
                             "name_code_page": { "type": "integer", "enum": [874, 1250, 1251, 1252, 1253, 1254, 1255, 1256, 1257, 1258], "minimum": 874, "maximum": 1258, "description": "Set by read_schlib on a pin a script authored: the ANSI code page its name was widened through, so a rewrite stores the name as Altium did. Pass back unchanged; omit when authoring." },
@@ -1395,8 +1401,10 @@ impl McpServer {
                      Coordinates must be in schematic units (10 units = 1 grid square, not mm); \
                      a pin's (x, y) is its body-attach end and 'orientation' is the direction it \
                      points outward — the response echoes each pin's computed body_end and tip. \
-                     No text field may contain '|', the separator of Altium's record format; \
-                     Altium's own editor stores it as '¦' (U+00A6)."
+                     A '|' in a text field (names, descriptions, parameter names and values, \
+                     label and text-frame text, footprint links) is stored as Altium stores it: \
+                     '¦' (U+00A6) in the %UTF8% twin and byte 0x8E in the plain key, and reads \
+                     back as '|'; an alias name may not contain one."
                         .to_string(),
                 ),
                 input_schema: json!({
@@ -1434,9 +1442,13 @@ impl McpServer {
                     "Write an Altium Library Package (.LibPkg) project file that groups source \
                      library documents (.SchLib and .PcbLib) so they can be compiled into an \
                      Integrated Library (.IntLib). Member documents are referenced by their path \
-                     relative to the .LibPkg. This generates only the project source; compiling \
-                     to a binary .IntLib is a one-click operation inside Altium Designer \
-                     (Project > Compile Integrated Library)."
+                     relative to the .LibPkg, each listed once. The file is UTF-8 with a BOM and \
+                     CRLF line ends, as Altium writes it. An existing .LibPkg is refused unless \
+                     overwrite is true; then only its document list is replaced (its other \
+                     sections and keys, such as the output folder, are kept) after a timestamped \
+                     .bak is made. This generates only the project source; compiling to a binary \
+                     .IntLib is a one-click operation inside Altium Designer (Project > Compile \
+                     Integrated Library)."
                         .to_string(),
                 ),
                 input_schema: json!({
@@ -1448,8 +1460,12 @@ impl McpServer {
                         },
                         "documents": {
                             "type": "array",
-                            "description": "Member document paths (.SchLib / .PcbLib). Each is referenced relative to the .LibPkg location; same-folder files become bare names.",
-                            "items": { "type": "string" }
+                            "description": "Member document paths (.SchLib / .PcbLib; at least one of them). An absolute path is written relative to the .LibPkg folder (same-folder files become bare names; another drive or UNC share stays absolute); a relative path is taken as relative to that folder already. A document given twice is listed once. Each must be a non-empty string without line breaks.",
+                            "items": { "type": "string", "minLength": 1 }
+                        },
+                        "overwrite": {
+                            "type": "boolean",
+                            "description": "Update an existing .LibPkg: its document list is replaced and every other section and key is kept (a timestamped .bak is made first). Default false: an existing file is refused."
                         }
                     },
                     "required": ["filepath", "documents"]

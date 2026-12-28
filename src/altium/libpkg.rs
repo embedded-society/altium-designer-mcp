@@ -4,7 +4,8 @@
 //! documents (`.SchLib`, `.PcbLib`) so Altium can compile them into an
 //! Integrated Library (`.IntLib`). Altium backfills every optional project
 //! setting the first time the project is opened, so only the `[Design]`
-//! version and one `[Document{N}]` section per member document are required.
+//! version and one `[Document{N}]` section per member document are required
+//! (`LIBPKG-FORMAT.md` §9.1):
 //!
 //! ```text
 //! [Design]
@@ -15,73 +16,414 @@
 //!
 //! [Document2]
 //! DocumentPath=MyLib.PcbLib
+//!
 //! ```
 //!
-//! Member documents are referenced by their path **relative to the `.LibPkg`
-//! file**. This module only generates the project source; compiling it to a
-//! binary `.IntLib` is an operation performed inside Altium Designer.
+//! The writer follows `LIBPKG-FORMAT.md` §9.2: UTF-8 with a BOM and CRLF line
+//! ends (§2, `PRJPCB-FORMAT.md` §2.2), `[Design]` first, `[Document<n>]`
+//! numbered from 1 without gaps, each document listed once (§6.3), paths
+//! relative to the package folder with `\` (§6), one empty line after every
+//! section, the last included (§2). Re-writing an existing package keeps every
+//! section and key it does not change, in place (§3, §9.2 rule 5): see
+//! [`update_libpkg`].
+//!
+//! This module only generates the project source; compiling it to a binary
+//! `.IntLib` is an operation performed inside Altium Designer.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// The UTF-8 byte-order mark Altium writes at the start of every project file
+/// (`PRJPCB-FORMAT.md` §2.2).
+pub const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+
+/// The document kinds (extensions, lower case) of a library package.
+///
+/// `LIBPKG-FORMAT.md` §6.2 lists schematic and PCB libraries, SPICE sub-circuit and
+/// model files, a SPICE model library, a compiled integrated library and a
+/// schematic template. Other files may be listed too (they show as other
+/// documents), but a package compiles none of them.
+pub const DOCUMENT_KINDS: &[&str] = &["schlib", "pcblib", "ckt", "mdl", "lib", "intlib", "schdot"];
 
 /// Computes the path of `document` relative to the directory containing
-/// `libpkg_path`, using Windows-style `\` separators (Altium's convention).
+/// `libpkg_path`, using Windows-style `\` separators (Altium's convention,
+/// `LIBPKG-FORMAT.md` §6.1, `PRJPCB-FORMAT.md` §7.4).
 ///
-/// A document in the same directory becomes a bare file name; a document with
-/// no shared root (a bare name, or a different drive) is emitted unchanged.
+/// Both paths are made absolute first: the package folder through the file
+/// system where it exists (so a relative or `.\`-prefixed `libpkg_path` still
+/// shares a root with an absolute document), and an existing absolute
+/// document likewise. A relative document is already relative to the package
+/// folder and only has its `.\` prefixes dropped and `/` turned into `\`.
+///
+/// A document in the same directory becomes a bare file name, one below it
+/// `<folder>\<name>`, one elsewhere on the same root `..\…`. A document on
+/// another drive or another UNC share (`\\server\share`) has no relative form
+/// and is written absolute, as Altium writes it (§7.4).
 #[must_use]
 pub fn relative_to_libpkg(libpkg_path: &Path, document: &str) -> String {
-    // Derive the containing directory by dropping the final `\`/`/` segment
-    // ourselves. `Path::parent` is host-dependent and returns nothing for a
-    // `C:\…` path on non-Windows hosts (which would drop the shared root and
-    // emit the whole absolute path instead of a relative one).
-    let full = libpkg_path.to_string_lossy();
-    let base = full.rfind(['\\', '/']).map_or("", |i| &full[..i]);
-    relative_path(base, document)
+    let target = normalise(document);
+    if root_of(&target).is_none() {
+        // Already relative to the package folder (`PRJPCB-FORMAT.md` §7.2).
+        return join(&segments(&target));
+    }
+    let target = absolute_existing(&target).unwrap_or(target);
+    let base = package_folder(libpkg_path);
+    relative_path(&base, &target)
 }
 
-/// Builds the full text of a `.LibPkg` referencing `documents`.
+/// Builds the full text of a new `.LibPkg` referencing `documents`.
+///
+/// The BOM is not included ([`encode_libpkg`] adds it). Documents are listed once each, in
+/// the given order, by their path relative to the package
+/// ([`relative_to_libpkg`], [`package_documents`]).
 #[must_use]
 pub fn build_libpkg(libpkg_path: &Path, documents: &[String]) -> String {
     use std::fmt::Write as _;
-    let mut out = String::from("[Design]\r\nVersion=1.0\r\n");
-    for (i, doc) in documents.iter().enumerate() {
-        let rel = relative_to_libpkg(libpkg_path, doc);
-        let _ = write!(out, "\r\n[Document{}]\r\nDocumentPath={rel}\r\n", i + 1);
+    let mut out = String::from("[Design]\r\nVersion=1.0\r\n\r\n");
+    for (i, rel) in package_documents(libpkg_path, documents).iter().enumerate() {
+        let _ = write!(out, "[Document{}]\r\nDocumentPath={rel}\r\n\r\n", i + 1);
     }
     out
 }
 
-/// Lexically relativizes `target` against the directory `base`.
+/// The package's document list as it is written.
 ///
-/// Both are treated as **Windows-style** paths (Altium's convention) regardless
-/// of the host OS: we split on `\` or `/` ourselves rather than via
-/// [`std::path::Path::components`], which only treats `\` as a separator on
-/// Windows and would mis-parse `C:\…` paths on Linux/macOS. Segment comparison
-/// is case-insensitive, matching Windows path semantics.
-fn relative_path(base: &str, target: &str) -> String {
-    let split = |p: &str| -> Vec<String> {
-        p.split(['\\', '/'])
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .collect()
-    };
-    let b = split(base);
-    let t = split(target);
+/// Each document's path is relative to the package, in the given order, a
+/// document listed again
+/// (the same path after relativisation, compared without regard to case as
+/// Windows does) dropped (`LIBPKG-FORMAT.md` §6.3: a writer MUST NOT list a
+/// document twice).
+#[must_use]
+pub fn package_documents(libpkg_path: &Path, documents: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    documents
+        .iter()
+        .map(|doc| relative_to_libpkg(libpkg_path, doc))
+        .filter(|rel| seen.insert(rel.to_lowercase()))
+        .collect()
+}
 
+/// The bytes of a `.LibPkg` holding `text`: UTF-8 with a BOM
+/// (`LIBPKG-FORMAT.md` §9.2 rule 1, `PRJPCB-FORMAT.md` §2.2: writers MUST
+/// write UTF-8 with BOM).
+#[must_use]
+pub fn encode_libpkg(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(UTF8_BOM.len() + text.len());
+    out.extend_from_slice(UTF8_BOM);
+    out.extend_from_slice(text.as_bytes());
+    out
+}
+
+/// Decodes an existing `.LibPkg` as `PRJPCB-FORMAT.md` §2.2 specifies: UTF-8
+/// when the BOM is present; without it UTF-8 when the bytes are valid UTF-8,
+/// else Windows-1252 (the Western ANSI code page).
+#[must_use]
+pub fn decode_libpkg(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(UTF8_BOM) {
+        return String::from_utf8_lossy(rest).into_owned();
+    }
+    std::str::from_utf8(bytes).map_or_else(
+        |_| {
+            encoding_rs::WINDOWS_1252
+                .decode_without_bom_handling(bytes)
+                .0
+                .into_owned()
+        },
+        str::to_string,
+    )
+}
+
+/// Whether `text` (decoded, BOM removed) looks like a project file: its first
+/// non-blank character is `[` (`LIBPKG-FORMAT.md` §10 rule 1).
+#[must_use]
+pub fn looks_like_libpkg(text: &str) -> bool {
+    text.trim_start().starts_with('[')
+}
+
+/// Re-writes an existing package's text with a new document list, keeping
+/// every other section and key in place (`LIBPKG-FORMAT.md` §3: unknown
+/// sections and keys MUST be kept; §9.2 rule 5).
+///
+/// * The `[Document<n>]` sections (exact letter case, `PRJPCB-FORMAT.md`
+///   §3.2) are replaced by the new list, numbered from 1 without gaps, at the
+///   place of the first one; a new document whose path an old section already
+///   held (compared without regard to case) keeps that section's other keys
+///   (`DocumentUniqueId`, the annotation keys, any unknown key). Document
+///   sections of documents no longer listed are dropped.
+/// * With no document section, the list goes after `[Design]`.
+/// * A missing `[Design]` section is added first, with `Version=1.0`.
+/// * Every section is followed by one empty line (§2); CRLF line ends.
+///
+/// Returns the text without the BOM ([`encode_libpkg`] adds it).
+#[must_use]
+pub fn update_libpkg(existing: &str, libpkg_path: &Path, documents: &[String]) -> String {
+    let sections = parse_sections(existing);
+    let new_docs = package_documents(libpkg_path, documents);
+
+    // The first section of each old document, by its path folded for
+    // comparison; later duplicates are dropped as Altium does (§6.3).
+    let mut by_path: std::collections::HashMap<String, &Section> = std::collections::HashMap::new();
+    for section in sections.iter().filter(|s| s.is_document()) {
+        if let Some(path) = section.value("DocumentPath") {
+            by_path
+                .entry(normalise(path).to_lowercase())
+                .or_insert(section);
+        }
+    }
+    let document_sections: Vec<Vec<String>> = new_docs
+        .iter()
+        .enumerate()
+        .map(|(i, rel)| {
+            let mut lines = vec![format!("[Document{}]", i + 1)];
+            let path_line = format!("DocumentPath={rel}");
+            match by_path.get(&rel.to_lowercase()) {
+                Some(old) => {
+                    let mut placed = false;
+                    for line in &old.lines {
+                        if key_of(line) == Some("DocumentPath") {
+                            if !placed {
+                                lines.push(path_line.clone());
+                                placed = true;
+                            }
+                        } else {
+                            lines.push(line.clone());
+                        }
+                    }
+                    if !placed {
+                        lines.insert(1, path_line);
+                    }
+                }
+                None => lines.push(path_line),
+            }
+            lines
+        })
+        .collect();
+
+    let mut blocks: Vec<Vec<String>> = Vec::new();
+    let has_design = sections.iter().any(|s| s.name.as_deref() == Some("Design"));
+    if !has_design {
+        blocks.push(vec!["[Design]".to_string(), "Version=1.0".to_string()]);
+    }
+    let has_documents = sections.iter().any(Section::is_document);
+    let mut documents_placed = false;
+    for section in &sections {
+        if section.is_document() {
+            if !documents_placed {
+                blocks.extend(document_sections.iter().cloned());
+                documents_placed = true;
+            }
+            continue;
+        }
+        let mut block = Vec::with_capacity(section.lines.len() + 1);
+        if let Some(header) = &section.header {
+            block.push(header.clone());
+        }
+        block.extend(section.lines.iter().cloned());
+        if !block.is_empty() {
+            blocks.push(block);
+        }
+        if !has_documents && !documents_placed && section.name.as_deref() == Some("Design") {
+            blocks.extend(document_sections.iter().cloned());
+            documents_placed = true;
+        }
+    }
+    if !documents_placed {
+        // No `[Design]` in the file: the list follows the one added above.
+        let at = usize::from(!has_design);
+        for (offset, block) in document_sections.into_iter().enumerate() {
+            blocks.insert(at + offset, block);
+        }
+    }
+
+    let mut out = String::new();
+    for block in blocks {
+        for line in block {
+            out.push_str(&line);
+            out.push_str("\r\n");
+        }
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// One section of a project file: its header line (none for lines before the
+/// first header), its name, and its lines without trailing empty ones.
+struct Section {
+    header: Option<String>,
+    name: Option<String>,
+    lines: Vec<String>,
+}
+
+impl Section {
+    /// Whether this is a `[Document<n>]` section: exact letter case, `n` a
+    /// decimal number from 1 without leading zeros (`PRJPCB-FORMAT.md` §3.2,
+    /// §3.5).
+    fn is_document(&self) -> bool {
+        self.name.as_deref().is_some_and(|name| {
+            name.strip_prefix("Document").is_some_and(|n| {
+                !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
+            })
+        })
+    }
+
+    /// The value of the section's first `key` line (key names trimmed,
+    /// `PRJPCB-FORMAT.md` §3.3).
+    fn value(&self, key: &str) -> Option<&str> {
+        self.lines.iter().find_map(|line| {
+            let (k, v) = line.split_once('=')?;
+            (k.trim() == key).then(|| v.trim_start())
+        })
+    }
+}
+
+/// The key of a `key=value` line, trimmed.
+fn key_of(line: &str) -> Option<&str> {
+    line.split_once('=').map(|(k, _)| k.trim())
+}
+
+/// Splits a project file's text into sections (CRLF, LF or mixed line ends,
+/// `PRJPCB-FORMAT.md` §2.3).
+fn parse_sections(text: &str) -> Vec<Section> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut sections = vec![Section {
+        header: None,
+        name: None,
+        lines: Vec::new(),
+    }];
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+            sections.push(Section {
+                header: Some(trimmed.to_string()),
+                name: Some(trimmed[1..trimmed.len() - 1].to_string()),
+                lines: Vec::new(),
+            });
+        } else if let Some(section) = sections.last_mut() {
+            section.lines.push(line.to_string());
+        }
+    }
+    for section in &mut sections {
+        while section.lines.last().is_some_and(|l| l.trim().is_empty()) {
+            section.lines.pop();
+        }
+    }
+    sections
+}
+
+/// A path with `/` turned into `\`.
+fn normalise(path: &str) -> String {
+    path.replace('/', "\\")
+}
+
+/// The root of a Windows-style path: `C:` for a drive path (upper-cased
+/// letter), `\\server\share` for a UNC path, `\` for a rooted path without a
+/// drive; `None` for a relative path (`PRJPCB-FORMAT.md` §7.2 rule 1).
+fn root_of(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    if let Some(rest) = path.strip_prefix("\\\\") {
+        let mut parts = rest.split('\\').filter(|s| !s.is_empty());
+        let server = parts.next()?;
+        let share = parts.next().unwrap_or("");
+        return Some(format!("\\\\{server}\\{share}").to_lowercase());
+    }
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Some(format!("{}:", char::from(bytes[0]).to_ascii_uppercase()));
+    }
+    if path.starts_with('\\') {
+        return Some("\\".to_string());
+    }
+    None
+}
+
+/// The segments of a path below its root, with `.` dropped and `..`
+/// resolved where a segment precedes it.
+fn segments(path: &str) -> Vec<String> {
+    let rest = match root_of(path) {
+        Some(root) if root.starts_with("\\\\") => {
+            // Skip `\\server\share`.
+            let mut parts = path[2..].splitn(3, '\\');
+            parts.next();
+            parts.next();
+            parts.next().unwrap_or("").to_string()
+        }
+        Some(root) if root.ends_with(':') => path[2..].to_string(),
+        _ => path.to_string(),
+    };
+    let mut out: Vec<String> = Vec::new();
+    for segment in rest.split('\\').filter(|s| !s.is_empty() && *s != ".") {
+        if segment == ".." && out.last().is_some_and(|last| last != "..") {
+            out.pop();
+        } else {
+            out.push(segment.to_string());
+        }
+    }
+    out
+}
+
+/// Joins segments with `\`.
+fn join(parts: &[String]) -> String {
+    parts.join("\\")
+}
+
+/// A host path as a Windows-style string: the `\\?\` prefix
+/// `canonicalize` adds on Windows removed (`\\?\UNC\server\share` becomes
+/// `\\server\share`).
+fn host_path_text(path: &Path) -> String {
+    let text = normalise(&path.to_string_lossy());
+    if let Some(unc) = text.strip_prefix("\\\\?\\UNC\\") {
+        return format!("\\\\{unc}");
+    }
+    text.strip_prefix("\\\\?\\")
+        .map_or_else(|| text.clone(), str::to_string)
+}
+
+/// An existing file or folder's canonical absolute path, Windows-style.
+fn absolute_existing(path: &str) -> Option<String> {
+    let host = PathBuf::from(path);
+    if !host.exists() {
+        return None;
+    }
+    host.canonicalize().ok().map(|p| host_path_text(&p))
+}
+
+/// The folder holding the package, absolute where it can be made so: through
+/// the file system when it exists (canonicalised, so `.\P.LibPkg` and a
+/// symbolic link resolve), else the path's own folder when it is already a
+/// Windows absolute path, else made absolute against the working folder.
+fn package_folder(libpkg_path: &Path) -> String {
+    let full = normalise(&libpkg_path.to_string_lossy());
+    let folder = full.rfind('\\').map_or("", |i| &full[..i]).to_string();
+    let folder_or_cwd = if folder.is_empty() { "." } else { &folder };
+    if let Some(canonical) = absolute_existing(folder_or_cwd) {
+        return canonical;
+    }
+    if root_of(&folder).is_some() {
+        return folder;
+    }
+    std::path::absolute(folder_or_cwd).map_or(folder, |p| host_path_text(&p))
+}
+
+/// Relativizes the absolute `target` against the absolute folder `base`.
+///
+/// Both are treated as **Windows-style** paths (Altium's convention)
+/// regardless of the host OS. Paths on different roots (another drive, another
+/// UNC share) have no relative form, and `target` is returned absolute.
+/// Segment comparison is case-insensitive, matching Windows path semantics.
+fn relative_path(base: &str, target: &str) -> String {
+    let (Some(base_root), Some(target_root)) = (root_of(base), root_of(target)) else {
+        return normalise(target);
+    };
+    if !base_root.eq_ignore_ascii_case(&target_root) {
+        return normalise(target);
+    }
+    let b = segments(base);
+    let t = segments(target);
     let mut shared = 0;
     while shared < b.len() && shared < t.len() && b[shared].eq_ignore_ascii_case(&t[shared]) {
         shared += 1;
     }
-
-    // No shared root — a bare file name or a different drive. Emit as given
-    // (normalised to backslashes) rather than inventing a bogus `..` chain.
-    if shared == 0 {
-        return target.replace('/', "\\");
-    }
-
     let mut parts: Vec<String> = vec!["..".to_string(); b.len() - shared];
     parts.extend(t[shared..].iter().cloned());
-    parts.join("\\")
+    join(&parts)
 }
 
 #[cfg(test)]
@@ -121,6 +463,49 @@ mod tests {
         assert_eq!(relative_to_libpkg(pkg, "TestLib.SchLib"), "TestLib.SchLib");
     }
 
+    /// A relative document is relative to the package folder already: its
+    /// `.\` prefix goes and `/` becomes `\` (`PRJPCB-FORMAT.md` §7.4).
+    #[test]
+    fn relative_documents_are_normalised() {
+        let pkg = Path::new(r"C:\lib\TestLib.LibPkg");
+        assert_eq!(relative_to_libpkg(pkg, r".\A.SchLib"), "A.SchLib");
+        assert_eq!(relative_to_libpkg(pkg, "sub/B.PcbLib"), r"sub\B.PcbLib");
+        assert_eq!(relative_to_libpkg(pkg, r"..\x\C.SchLib"), r"..\x\C.SchLib");
+    }
+
+    /// Another drive or another UNC share has no relative form: the path
+    /// stays absolute rather than becoming a `..` chain into nowhere.
+    #[test]
+    fn other_roots_stay_absolute() {
+        let pkg = Path::new(r"C:\lib\TestLib.LibPkg");
+        assert_eq!(relative_to_libpkg(pkg, r"D:\x\A.SchLib"), r"D:\x\A.SchLib");
+        let unc = Path::new(r"\\srv\share1\lib\P.LibPkg");
+        assert_eq!(
+            relative_to_libpkg(unc, r"\\srv\share2\lib\A.SchLib"),
+            r"\\srv\share2\lib\A.SchLib"
+        );
+        assert_eq!(
+            relative_to_libpkg(unc, r"\\SRV\Share1\lib\sub\A.SchLib"),
+            r"sub\A.SchLib"
+        );
+    }
+
+    /// The package folder is resolved through the file system, so a package
+    /// path with `.` and `..` segments still shares its root with an absolute
+    /// document in that folder, which becomes a bare name.
+    #[test]
+    fn the_package_folder_is_canonicalised() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir(dir.path().join("sub")).expect("sub");
+        let doc = dir.path().join("Lib.SchLib");
+        std::fs::write(&doc, b"x").expect("doc");
+        let doc = doc.to_string_lossy();
+        let pkg = dir.path().join("sub").join("..").join(".").join("P.LibPkg");
+        assert_eq!(relative_to_libpkg(&pkg, &doc), "Lib.SchLib");
+        let below = dir.path().join("sub").join("P.LibPkg");
+        assert_eq!(relative_to_libpkg(&below, &doc), r"..\Lib.SchLib");
+    }
+
     #[test]
     fn build_has_design_and_documents() {
         let pkg = Path::new(r"C:\lib\TestLib.LibPkg");
@@ -129,8 +514,86 @@ mod tests {
             r"C:\lib\TestLib.PcbLib".to_string(),
         ];
         let text = build_libpkg(pkg, &docs);
-        assert!(text.starts_with("[Design]\r\nVersion=1.0"));
-        assert!(text.contains("[Document1]\r\nDocumentPath=TestLib.SchLib"));
-        assert!(text.contains("[Document2]\r\nDocumentPath=TestLib.PcbLib"));
+        assert_eq!(
+            text,
+            "[Design]\r\nVersion=1.0\r\n\r\n\
+             [Document1]\r\nDocumentPath=TestLib.SchLib\r\n\r\n\
+             [Document2]\r\nDocumentPath=TestLib.PcbLib\r\n\r\n",
+            "every section, the last included, is followed by one empty line"
+        );
+        assert!(encode_libpkg(&text).starts_with(b"\xEF\xBB\xBF[Design]\r\n"));
+    }
+
+    /// `LIBPKG-FORMAT.md` §6.3: a writer MUST NOT list a document twice, also
+    /// when two spellings name the same file.
+    #[test]
+    fn a_document_is_listed_once() {
+        let pkg = Path::new(r"C:\lib\TestLib.LibPkg");
+        let docs = vec![
+            r"C:\lib\A.SchLib".to_string(),
+            "a.schlib".to_string(),
+            "B.PcbLib".to_string(),
+            r".\B.PcbLib".to_string(),
+        ];
+        assert_eq!(package_documents(pkg, &docs), ["A.SchLib", "B.PcbLib"]);
+        let text = build_libpkg(pkg, &docs);
+        assert!(!text.contains("[Document3]"), "{text}");
+    }
+
+    #[test]
+    fn decoding_follows_the_bom_rule() {
+        assert_eq!(decode_libpkg(b"\xEF\xBB\xBF[Design]"), "[Design]");
+        assert_eq!(decode_libpkg("[Ä]".as_bytes()), "[Ä]");
+        assert_eq!(decode_libpkg(b"[\xC4]"), "[Ä]");
+        assert!(looks_like_libpkg("\r\n[Design]"));
+        assert!(!looks_like_libpkg("PK\x03\x04"));
+    }
+
+    /// Re-writing keeps every section and key the new list does not change,
+    /// in place; a document listed again keeps its other keys.
+    #[test]
+    fn update_keeps_what_it_does_not_change() {
+        let pkg = Path::new(r"C:\lib\TestLib.LibPkg");
+        let existing = "[Design]\nVersion=1.0\nOutputPath=Out\n\n[Preferences]\nX=1\n\n\
+                        [Document1]\nDocumentPath=Old.SchLib\nDocumentUniqueId=AAAAAAAA\n\n\
+                        [Document2]\nDocumentPath=Keep.PcbLib\nDocumentUniqueId=BBBBBBBB\nOdd=1\n\n\
+                        [document3]\nDocumentPath=lower.SchLib\n\n\
+                        [Generic_EDE]\nOutputDir=X\n";
+        let text = update_libpkg(
+            existing,
+            pkg,
+            &["New.SchLib".to_string(), r"C:\lib\keep.pcblib".to_string()],
+        );
+        assert_eq!(
+            text,
+            "[Design]\r\nVersion=1.0\r\nOutputPath=Out\r\n\r\n\
+             [Preferences]\r\nX=1\r\n\r\n\
+             [Document1]\r\nDocumentPath=New.SchLib\r\n\r\n\
+             [Document2]\r\nDocumentPath=keep.pcblib\r\nDocumentUniqueId=BBBBBBBB\r\nOdd=1\r\n\r\n\
+             [document3]\r\nDocumentPath=lower.SchLib\r\n\r\n\
+             [Generic_EDE]\r\nOutputDir=X\r\n\r\n"
+        );
+    }
+
+    /// Without document sections the list follows `[Design]`; without
+    /// `[Design]` one is added first.
+    #[test]
+    fn update_places_a_new_list() {
+        let pkg = Path::new(r"C:\lib\P.LibPkg");
+        let docs = ["A.SchLib".to_string()];
+        assert_eq!(
+            update_libpkg(
+                "[Design]\r\nVersion=1.0\r\n\r\n[Other]\r\nK=V\r\n",
+                pkg,
+                &docs
+            ),
+            "[Design]\r\nVersion=1.0\r\n\r\n[Document1]\r\nDocumentPath=A.SchLib\r\n\r\n\
+             [Other]\r\nK=V\r\n\r\n"
+        );
+        assert_eq!(
+            update_libpkg("[Other]\r\nK=V\r\n", pkg, &docs),
+            "[Design]\r\nVersion=1.0\r\n\r\n[Document1]\r\nDocumentPath=A.SchLib\r\n\r\n\
+             [Other]\r\nK=V\r\n\r\n"
+        );
     }
 }

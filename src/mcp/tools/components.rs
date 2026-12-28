@@ -752,6 +752,9 @@ impl McpServer {
             ));
         }
 
+        // Its FontIDs refer to the source library's font table; remap them
+        // into the target's (`SCHLIB-FORMAT.md` §4.2).
+        target_library.import_symbol_fonts(&mut new_symbol, &source_library);
         // Add the symbol to target library
         target_library.add(new_symbol);
 
@@ -1185,6 +1188,8 @@ impl McpServer {
                 if dry_run {
                     simulated_names.insert(crate::altium::folded_name(&sym_to_add.name));
                 } else {
+                    // FontIDs refer to the source's font table (§4.2).
+                    target_library.import_symbol_fonts(&mut sym_to_add, &source_library);
                     target_library.add(sym_to_add);
                 }
                 source_merged += 1;

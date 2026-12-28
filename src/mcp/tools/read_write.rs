@@ -1025,6 +1025,43 @@ impl McpServer {
         }
     }
 
+    /// The warnings of a written package: documents that do not exist (Altium
+    /// leaves them out) and documents of a kind a package does not compile.
+    fn libpkg_warnings(path: &std::path::Path, relative: &[String]) -> Vec<String> {
+        use crate::altium::libpkg;
+        let package_folder = crate::util::parent_dir(path);
+        relative
+            .iter()
+            .filter_map(|rel| {
+                let resolved = if rel.starts_with("\\\\")
+                    || rel.as_bytes().get(1) == Some(&b':')
+                    || rel.starts_with('\\')
+                {
+                    std::path::PathBuf::from(rel)
+                } else {
+                    package_folder
+                        .unwrap_or_else(|| std::path::Path::new("."))
+                        .join(rel.replace('\\', std::path::MAIN_SEPARATOR_STR))
+                };
+                (!resolved.exists()).then(|| {
+                    format!(
+                        "{rel} does not exist; Altium leaves a missing document out of the \
+                         package (LIBPKG-FORMAT.md §6.3)"
+                    )
+                })
+            })
+            .chain(relative.iter().filter_map(|rel| {
+                let ext = rel.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+                (!libpkg::DOCUMENT_KINDS.contains(&ext.as_str())).then(|| {
+                    format!(
+                        "{rel} is not a document kind a library package compiles (.SchLib, \
+                         .PcbLib, simulation and signal-integrity models; LIBPKG-FORMAT.md §6.2)"
+                    )
+                })
+            }))
+            .collect()
+    }
+
     /// Writes an Altium Library Package (`.LibPkg`) project file that groups
     /// the given source documents so Altium can compile them into an
     /// Integrated Library. Only generates the project source; compiling to
@@ -1053,34 +1090,112 @@ impl McpServer {
         let Some(documents) = arguments.get("documents").and_then(Value::as_array) else {
             return ToolCallResult::error("Missing required parameter: documents");
         };
-        let docs: Vec<String> = documents
-            .iter()
-            .filter_map(|d| d.as_str().map(String::from))
-            .collect();
-        if docs.is_empty() {
-            return ToolCallResult::error(
-                "documents must contain at least one .SchLib/.PcbLib path",
-            );
-        }
+        let docs = match Self::libpkg_documents(documents) {
+            Ok(docs) => docs,
+            Err(e) => return ToolCallResult::error(e),
+        };
 
+        let overwrite = arguments
+            .get("overwrite")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let path = std::path::Path::new(filepath);
-        let content = libpkg::build_libpkg(path, &docs);
-        if let Err(e) = std::fs::write(path, content) {
+        let existing = if path.is_file() {
+            if !overwrite {
+                return ToolCallResult::error(format!(
+                    "{filepath} already exists. Pass \"overwrite\": true to update its document \
+                     list (its other sections and keys are kept, and a timestamped .bak is made \
+                     first)"
+                ));
+            }
+            let text = match std::fs::read(path) {
+                Ok(bytes) => libpkg::decode_libpkg(&bytes),
+                Err(e) => return ToolCallResult::error(format!("Failed to read LibPkg: {e}")),
+            };
+            // LIBPKG-FORMAT.md §10 rule 1: a project file starts with `[`
+            // after an optional BOM; a ZIP backup or anything else is not
+            // one to merge into.
+            if !libpkg::looks_like_libpkg(&text) {
+                return ToolCallResult::error(format!(
+                    "{filepath} exists but is not a library package (it does not start with a \
+                     [section]); it was left unchanged"
+                ));
+            }
+            Some(text)
+        } else {
+            None
+        };
+
+        let content = existing.as_deref().map_or_else(
+            || libpkg::build_libpkg(path, &docs),
+            |text| libpkg::update_libpkg(text, path, &docs),
+        );
+        let backup = if existing.is_some() {
+            match Self::create_backup(filepath) {
+                Ok(backup) => backup,
+                Err(e) => return ToolCallResult::error(e),
+            }
+        } else {
+            None
+        };
+        if let Err(e) = std::fs::write(path, libpkg::encode_libpkg(&content)) {
             return ToolCallResult::error(format!("Failed to write LibPkg: {e}"));
         }
 
-        let relative: Vec<String> = docs
-            .iter()
-            .map(|d| libpkg::relative_to_libpkg(path, d))
-            .collect();
-        let result = json!({
+        let relative = libpkg::package_documents(path, &docs);
+        let warnings = Self::libpkg_warnings(path, &relative);
+        let mut result = json!({
             "status": "success",
             "filepath": filepath,
             "documents": relative,
             "count": relative.len(),
+            "updated": existing.is_some(),
             "note": "Open in Altium and run Project > Compile Integrated Library to produce the .IntLib.",
         });
+        if let Some(backup) = backup {
+            result["backup"] = json!(backup);
+        }
+        if !warnings.is_empty() {
+            result["warnings"] = json!(warnings);
+        }
         ToolCallResult::text(serde_json::to_string_pretty(&result).unwrap())
+    }
+
+    /// The `documents` argument of `write_libpkg`, checked
+    /// (`LIBPKG-FORMAT.md` §6.2, §9.2): every item a non-empty string with
+    /// no line break (which would start another INI line), and at least one
+    /// `.SchLib` or `.PcbLib`, the documents a package compiles.
+    fn libpkg_documents(documents: &[Value]) -> Result<Vec<String>, String> {
+        let mut docs = Vec::with_capacity(documents.len());
+        for (i, item) in documents.iter().enumerate() {
+            let Some(doc) = item.as_str() else {
+                return Err(format!("documents[{i}] must be a path string, got {item}"));
+            };
+            if doc.trim().is_empty() {
+                return Err(format!("documents[{i}] is empty"));
+            }
+            if doc.contains(['\r', '\n', '\0']) {
+                return Err(format!(
+                    "documents[{i}] contains a line break or NUL, which a .LibPkg line cannot hold"
+                ));
+            }
+            docs.push(doc.to_string());
+        }
+        if docs.is_empty() {
+            return Err("documents must contain at least one .SchLib/.PcbLib path".to_string());
+        }
+        let is_library = |doc: &String| {
+            let lower = doc.to_ascii_lowercase();
+            lower.ends_with(".schlib") || lower.ends_with(".pcblib")
+        };
+        if !docs.iter().any(is_library) {
+            return Err(
+                "documents must contain at least one .SchLib/.PcbLib path: every library \
+                 package lists a schematic or PCB library (LIBPKG-FORMAT.md §6.2)"
+                    .to_string(),
+            );
+        }
+        Ok(docs)
     }
 
     /// Lists component names in a library file.
@@ -2188,15 +2303,15 @@ mod tests {
                     "name": "S",
                     "pins": [{ "designator": "1", "name": "p|q", "x": 0, "y": 0, "length": 10,
                                "orientation": "left" }],
+                    // A parameter value takes the pipe stand-ins
+                    // (`SCHDOC-FORMAT.md` §4.7); an alias name is written raw.
                     "parameters": [{ "name": "Value", "value": "1|2" }],
+                    "aliases": ["A|B"],
                 }],
             }));
             assert!(result.is_error);
             let text = get_result_text(&result);
-            assert!(
-                text.contains("Symbol 'S' parameters[].value contains '|'"),
-                "{text}"
-            );
+            assert!(text.contains("Symbol 'S' aliases[] contains '|'"), "{text}");
             assert!(text.contains("U+00A6"), "{text}");
             assert!(!sch.exists(), "nothing written");
 
@@ -2488,7 +2603,7 @@ mod tests {
             assert_eq!(link["library_path"], "Lib.PcbLib", "{link}");
         }
 
-        /// A stream this crate does not read (a `PinTextData`) crosses the JSON boundary as `read_schlib`
+        /// A stream this crate does not read (a `PinFutureData` outside the side-stream framing) crosses the JSON boundary as `read_schlib`
         /// emits it and is written back; a malformed carrier is no streams,
         /// not an error, like the other carriers.
         #[test]
@@ -2500,7 +2615,7 @@ mod tests {
                 "filepath": out.to_string_lossy(),
                 "symbols": [{
                     "name": "X",
-                    "extra_streams": [["PinTextData", "AQD/fg=="]],
+                    "extra_streams": [["PinFutureData", "AQD/fg=="]],
                 }],
             }));
             assert!(!written.is_error, "{}", get_result_text(&written));
@@ -2508,13 +2623,13 @@ mod tests {
             let symbol = parse_result_json(&back)["symbols"][0].clone();
             assert_eq!(
                 symbol["extra_streams"],
-                json!([["PinTextData", "AQD/fg=="]]),
+                json!([["PinFutureData", "AQD/fg=="]]),
                 "{symbol}"
             );
 
             let written = server.call_write_schlib(&json!({
                 "filepath": out.to_string_lossy(),
-                "symbols": [{ "name": "X", "extra_streams": [["PinTextData", "not base64!"]] }],
+                "symbols": [{ "name": "X", "extra_streams": [["PinFutureData", "not base64!"]] }],
             }));
             assert!(!written.is_error, "{}", get_result_text(&written));
             let back = server.call_read_schlib(&json!({ "filepath": out.to_string_lossy() }));
@@ -4179,6 +4294,121 @@ mod tests {
                     )
                     .is_error
             );
+        }
+
+        fn assert_libpkg_error(result: &crate::mcp::server::ToolCallResult, needle: &str) {
+            assert!(
+                result.is_error,
+                "expected an error: {}",
+                get_result_text(result)
+            );
+            assert!(
+                get_result_text(result).contains(needle),
+                "{needle:?} not in {}",
+                get_result_text(result)
+            );
+        }
+
+        /// LIBPKG-FORMAT.md §9.2: UTF-8 with BOM, CRLF, one empty line after
+        /// every section, each document once, paths relative to the package.
+        #[test]
+        fn write_libpkg_writes_the_spec_layout() {
+            let dir = test_temp_dir();
+            let server = create_test_server(dir.path());
+            let lib = dir.path().join("Lib.SchLib");
+            std::fs::write(&lib, b"x").unwrap();
+            let path = dir.path().join("Pkg.LibPkg");
+            let r = server.call_write_libpkg(&json!({
+                "filepath": path.to_string_lossy(),
+                "documents": [lib.to_string_lossy(), "lib.schlib", "Footprints.PcbLib"],
+            }));
+            assert!(!r.is_error, "{}", get_result_text(&r));
+            let p = parse_result_json(&r);
+            assert_eq!(p["documents"], json!(["Lib.SchLib", "Footprints.PcbLib"]));
+            assert_eq!(p["updated"], false);
+            assert!(p["warnings"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("Footprints.PcbLib does not exist"));
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(
+                bytes,
+                b"\xEF\xBB\xBF[Design]\r\nVersion=1.0\r\n\r\n\
+                  [Document1]\r\nDocumentPath=Lib.SchLib\r\n\r\n\
+                  [Document2]\r\nDocumentPath=Footprints.PcbLib\r\n\r\n"
+            );
+        }
+
+        /// An existing package is refused without `overwrite`; with it, a
+        /// backup is made and only the document list changes.
+        #[test]
+        fn write_libpkg_overwrite_keeps_other_sections() {
+            let dir = test_temp_dir();
+            let server = create_test_server(dir.path());
+            let path = dir.path().join("Pkg.LibPkg");
+            let altium = "\u{feff}[Design]\r\nVersion=1.0\r\nOutputPath=Out\r\n\r\n\
+                          [Document1]\r\nDocumentPath=A.SchLib\r\nDocumentUniqueId=ABCDEFGH\r\n\r\n\
+                          [Generic_EDE]\r\nOutputDir=Lib\r\n\r\n";
+            std::fs::write(&path, altium).unwrap();
+            let refused = server.call_write_libpkg(&json!({
+                "filepath": path.to_string_lossy(), "documents": ["B.PcbLib"],
+            }));
+            assert_libpkg_error(&refused, "overwrite");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), altium);
+
+            let r = server.call_write_libpkg(&json!({
+                "filepath": path.to_string_lossy(),
+                "documents": ["A.SchLib", "B.PcbLib"],
+                "overwrite": true,
+            }));
+            assert!(!r.is_error, "{}", get_result_text(&r));
+            let p = parse_result_json(&r);
+            assert_eq!(p["updated"], true);
+            let backup = p["backup"].as_str().unwrap();
+            assert_eq!(std::fs::read_to_string(backup).unwrap(), altium);
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "\u{feff}[Design]\r\nVersion=1.0\r\nOutputPath=Out\r\n\r\n\
+                 [Document1]\r\nDocumentPath=A.SchLib\r\nDocumentUniqueId=ABCDEFGH\r\n\r\n\
+                 [Document2]\r\nDocumentPath=B.PcbLib\r\n\r\n\
+                 [Generic_EDE]\r\nOutputDir=Lib\r\n\r\n"
+            );
+
+            // Something that is not a project file is not merged into.
+            std::fs::write(&path, b"PK\x03\x04zip").unwrap();
+            let zip = server.call_write_libpkg(&json!({
+                "filepath": path.to_string_lossy(), "documents": ["A.SchLib"], "overwrite": true,
+            }));
+            assert_libpkg_error(&zip, "not a library package");
+        }
+
+        /// `LIBPKG-FORMAT.md` §6.2: every package lists a `.SchLib` or `.PcbLib`;
+        /// items must be usable INI values.
+        #[test]
+        fn write_libpkg_validates_documents() {
+            let dir = test_temp_dir();
+            let server = create_test_server(dir.path());
+            let path = dir.path().join("Pkg.LibPkg");
+            for (documents, message) in [
+                (json!(["A.SchLib", 3]), "must be a path string"),
+                (json!(["A.SchLib", " "]), "is empty"),
+                (json!(["A.SchLib\r\n[Design]"]), "line break"),
+                (json!(["Sheet.SchDoc"]), "at least one .SchLib/.PcbLib"),
+            ] {
+                let r = server.call_write_libpkg(&json!({
+                    "filepath": path.to_string_lossy(), "documents": documents,
+                }));
+                assert_libpkg_error(&r, message);
+            }
+            assert!(!path.exists());
+            let r = server.call_write_libpkg(&json!({
+                "filepath": path.to_string_lossy(), "documents": ["A.SchLib", "Notes.SchDoc"],
+            }));
+            let p = parse_result_json(&r);
+            assert!(p["warnings"].as_array().unwrap().iter().any(|w| w
+                .as_str()
+                .unwrap()
+                .starts_with("Notes.SchDoc is not a document kind")));
         }
 
         // ---- list_components metadata + pagination ----

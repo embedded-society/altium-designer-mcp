@@ -316,7 +316,11 @@ impl McpServer {
             .map(|pin| (pin, Caption::pin(pin)))
             .collect();
         let labels = visible!(labels).filter(|label| !label.is_hidden);
-        let parameters = visible!(parameters).filter(|param| !param.hidden);
+        // Parameters have no display mode: they are shared by every mode
+        // (`SCHLIB-FORMAT.md` §9.3), so only their part is matched.
+        let parameters = symbol.parameters.iter().filter(|param| {
+            !param.hidden && !param.display_flags.disabled && view.includes(param.owner_part_id, -1)
+        });
         let captions: Vec<_> = labels
             .clone()
             .map(|label| Caption::label(label, symbol, view))
@@ -922,6 +926,47 @@ mod tests {
             );
             assert_eq!(picture.contains("HIDE"), show, "{render}");
             assert_eq!(picture.contains('4'), show, "{render}");
+        }
+    }
+
+    /// Parameters and the designator have no display mode
+    /// (`SCHLIB-FORMAT.md` §9.3): an alternate mode shows them too.
+    #[test]
+    fn render_symbol_shows_parameters_in_every_display_mode() {
+        use crate::altium::schlib::{Parameter, Pin, PinOrientation, Symbol};
+        use crate::altium::SchLib;
+
+        let dir = test_temp_dir();
+        let server = create_test_server(dir.path());
+        let mut symbol = Symbol::new("MODES");
+        symbol.display_mode_count = 2;
+        symbol.designator = "U?".to_string();
+        symbol.add_pin(Pin::new("A", "1", 0, 0, 10, PinOrientation::Left));
+        let mut alt = Pin::new("B", "1", 0, 0, 10, PinOrientation::Left);
+        alt.owner_part_display_mode = 1;
+        symbol.add_pin(alt);
+        let mut value = Parameter::new("Value", "QWERTY");
+        value.x = 20.0;
+        value.y = 20.0;
+        symbol.add_parameter(value);
+        let mut lib = SchLib::new();
+        lib.add(symbol);
+        let path = dir.path().join("Modes.SchLib");
+        lib.save(&path).unwrap();
+        for mode in [0, 1] {
+            let result = server.call_render_symbol(&json!({
+                "filepath": path.to_string_lossy(),
+                "component_name": "MODES",
+                "display_mode": mode,
+                "scale": 4.0,
+            }));
+            assert!(!result.is_error, "{}", get_result_text(&result));
+            let render = parse_result_json(&result)["render"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(render.contains("QWERTY"), "mode {mode}: {render}");
+            assert!(render.contains("U?"), "mode {mode}: {render}");
         }
     }
 

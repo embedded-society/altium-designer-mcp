@@ -26,12 +26,10 @@ use super::primitives::{
     RoundRect, ShapeDisplayFlags, TextFrame, TextJustification,
 };
 use super::{ReadWarnings, Symbol};
-use crate::altium::bytes::{
-    read_i16_le as read_i16, read_i32_le as read_i32, read_u32_le as read_u32,
-};
+use crate::altium::bytes::{read_i16_le as read_i16, read_u32_le as read_u32};
 use std::collections::{HashMap, HashSet};
 
-mod parsers;
+pub(super) mod parsers;
 
 #[allow(clippy::wildcard_imports)] // tightly-coupled reader split
 use parsers::*;
@@ -111,19 +109,23 @@ pub(super) fn parse_data_stream_with_warnings(
                 })
             }
             1 => {
-                // Binary pin record
-                if let Some(pin) =
-                    parse_binary_pin(record_data).filter(|_| read_i32(record_data, 0) == Some(2))
-                {
+                // Binary pin record (SCHLIB-FORMAT.md §7). A damaged one —
+                // shorter than 31 bytes, not of type 2, or with strings that
+                // overrun it — ends the stream: §7.2 says a reader MUST stop
+                // reading that stream and report it.
+                if let Some(pin) = parse_binary_pin(record_data) {
                     symbol.add_pin(pin);
                     Slot::Pin(symbol.pins.len() - 1)
                 } else {
                     skipped_pins.push(symbol.pins.len() + skipped_pins.len());
                     warnings.report(
                         storage,
-                        format_args!("invalid binary pin in Data at byte {offset}"),
+                        format_args!(
+                            "damaged binary pin in Data at byte {offset} ({record_length} bytes); \
+                             the rest of the stream was not read"
+                        ),
                     );
-                    Slot::Other
+                    return skipped_pins;
                 }
             }
             _ => {
@@ -439,8 +441,10 @@ fn parse_text_record_from_string(symbol: &mut Symbol, text: &str) {
         }
         45 => {
             // Model (footprint reference)
-            if let Some(name) = props.get("modelname") {
-                let mut fp = FootprintModel::new(name);
+            // `ModelName` and `ModelDatafile0` by their `%UTF8%` twins where
+            // Altium wrote them (`SCHDOC-FORMAT.md` §4.6).
+            if let Some(name) = read_utf8_text_field(&props, "modelname") {
+                let mut fp = FootprintModel::new(&name);
                 fp.raw_params = record_segments(text);
                 // The description by its %UTF8% twin where Altium wrote one.
                 if let Some(desc) = read_utf8_text_field(&props, "description") {
@@ -452,9 +456,9 @@ fn parse_text_record_from_string(symbol: &mut Symbol, text: &str) {
                     .filter(|kind| !kind.eq_ignore_ascii_case("PCBLIB"))
                     .cloned();
                 // Preserve the PcbLib path (ModelDatafile0) so it round-trips.
-                if let Some(path) = props.get("modeldatafile0") {
+                if let Some(path) = read_utf8_text_field(&props, "modeldatafile0") {
                     if !path.is_empty() {
-                        fp.library_path = Some(path.clone());
+                        fp.library_path = Some(path);
                     }
                 }
                 // Preserve the current/default-model flag (Altium omits it when false).
@@ -604,12 +608,28 @@ fn read_utf8_text_field(props: &HashMap<String, String>, key: &str) -> Option<St
 /// characters), which [`crate::altium::fold_ansi_widened`] undoes. Without a
 /// twin the plain key is the value — its raw UTF-8 bytes where they decode as
 /// such, else Windows-1252. `None` when the field has neither.
+///
+/// The pipe stand-ins are resolved as `SCHDOC-FORMAT.md` §4.7's reader rule
+/// says: `¦` in a twin is `|`; without a twin, byte `0x8E` (read as `Ž`) is
+/// `|` and `0x8E 0x8E` is `Ž`.
 pub(crate) fn field_text(plain: Option<&str>, twin: Option<&str>) -> Option<String> {
     if let Some(twin) = twin {
         let value = crate::altium::decode_utf8_param_value(twin);
-        return Some(crate::altium::fold_ansi_widened(&value).unwrap_or(value));
+        let value = crate::altium::fold_ansi_widened(&value).unwrap_or(value);
+        return Some(value.replace('\u{a6}', "|"));
     }
-    plain.map(|plain| recover_utf8_bytes(plain).unwrap_or_else(|| plain.to_string()))
+    plain.map(|plain| {
+        recover_utf8_bytes(plain).unwrap_or_else(|| {
+            // In the library's ANSI code page (`SCHLIB-FORMAT.md` §3.3).
+            let encoding = crate::altium::current_ansi_encoding();
+            let text = if encoding == encoding_rs::WINDOWS_1252 || plain.is_ascii() {
+                plain.to_string()
+            } else {
+                crate::altium::decode_ansi(&crate::altium::encode_windows1252(plain), encoding)
+            };
+            crate::altium::unescape_pipe_stand_in(&text)
+        })
+    })
 }
 
 /// Recovers a value stored as raw UTF-8 bytes inside a Windows-1252 record.
@@ -842,10 +862,16 @@ mod tests {
             Some("\u{9b0}\u{9cb}\u{9a7}\u{995}")
         );
         // An escaped pipe in the plain key (byte 0x8E, `Ž` once decoded);
-        // the twin holds the broken bar.
+        // the twin holds the broken bar, which stands for the pipe
+        // (`SCHDOC-FORMAT.md` §4.7).
         assert_eq!(
             field_text(Some("A\u{17d}B"), Some(&utf8("A\u{a6}B"))).as_deref(),
-            Some("A\u{a6}B")
+            Some("A|B")
+        );
+        // Without a twin (E0), a single 0x8E is a pipe and a doubled one `Ž`.
+        assert_eq!(
+            field_text(Some("A\u{17d}B\u{17d}\u{17d}C"), None).as_deref(),
+            Some("A|B\u{17d}C")
         );
         // A script's twin: the value's UTF-8 bytes widened through
         // Windows-1250 (`RĂ©sistance`), folded back to the word.

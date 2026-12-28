@@ -228,12 +228,18 @@ fn guid_field(json: &Value, key: &str, field: &str) -> Result<Option<String>, St
 /// `[[name, base64], …]` form `read_schlib` emits; anything else is no
 /// streams, like every other carrier this parser reads leniently.
 fn json_extra_streams(json: &Value) -> Vec<(String, Vec<u8>)> {
+    json_named_bytes(json, "extra_streams")
+}
+
+/// A `[[name, base64], …]` list at `key` (a symbol's `extra_streams`, a
+/// pin's `side_entries`); anything else is an empty list.
+fn json_named_bytes(json: &Value, key: &str) -> Vec<(String, Vec<u8>)> {
     #[derive(serde::Deserialize)]
-    struct Streams(#[serde(with = "crate::altium::base64_opt::named")] Vec<(String, Vec<u8>)>);
-    json.get("extra_streams")
+    struct Named(#[serde(with = "crate::altium::base64_opt::named")] Vec<(String, Vec<u8>)>);
+    json.get(key)
         .cloned()
-        .and_then(|v| serde_json::from_value::<Streams>(v).ok())
-        .map_or_else(Vec::new, |streams| streams.0)
+        .and_then(|v| serde_json::from_value::<Named>(v).ok())
+        .map_or_else(Vec::new, |named| named.0)
 }
 
 /// A read primitive's header layer byte (`raw_layer_id`), carried so the
@@ -2784,7 +2790,9 @@ impl McpServer {
     #[allow(clippy::cast_possible_truncation)]
     #[allow(clippy::too_many_lines)] // Pin parsing with symbol attributes requires many lines
     pub(crate) fn parse_schlib_pin(json: &Value) -> Result<crate::altium::schlib::Pin, String> {
-        use crate::altium::schlib::{Pin, PinElectricalType, PinOrientation, PinSymbol};
+        use crate::altium::schlib::{
+            Pin, PinElectricalType, PinOrientation, PinSymbol, PinTextSettings,
+        };
 
         let designator = json
             .get("designator")
@@ -2946,6 +2954,71 @@ impl McpServer {
         let functions = function_names("functions")?;
         let selected_functions = function_names("selected_functions")?;
 
+        // Custom name/designator text settings (`SCHLIB-FORMAT.md` §8.5,
+        // §8.9). A margin, font or colour that is set also sets the bit
+        // that makes Altium store it.
+        let text_settings = |key: &str| -> Result<PinTextSettings, String> {
+            let Some(value) = json.get(key).filter(|v| !v.is_null()) else {
+                return Ok(PinTextSettings::default());
+            };
+            let mut settings: PinTextSettings = serde_json::from_value(value.clone())
+                .map_err(|e| format!("{} is not valid: {e}", pin_field(key)))?;
+            if settings.margin != 0 {
+                settings.conglomerate |= 0x01;
+            }
+            if settings.font_id != 0 || settings.color != 0 {
+                settings.conglomerate |= 0x10;
+            }
+            Ok(settings)
+        };
+        let name_text = text_settings("name_text")?;
+        let designator_text = text_settings("designator_text")?;
+        let package_length = json
+            .get("package_length")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let pair_swap_id = json
+            .get("pair_swap_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if pair_swap_id.contains('|') {
+            return Err(format!(
+                "{} contains '|', which ends the value Altium stores it in",
+                pin_field("pair_swap_id")
+            ));
+        }
+        // Conglomerate bits 0x40/0x80 a third-party file set (§7.1), as
+        // read_schlib reported them; no other bit belongs here.
+        let unknown_conglomerate_bits = json
+            .get("unknown_conglomerate_bits")
+            .and_then(Value::as_u64)
+            .and_then(|v| u8::try_from(v).ok())
+            .unwrap_or(0)
+            & 0xC0;
+        // The fraction has the sign of its whole part and stays below one
+        // unit (`SCHDOC-FORMAT.md` §4.2).
+        if let Some(frac) = frac {
+            for (key, whole, part) in [
+                ("x", x, frac.x),
+                ("y", y, frac.y),
+                ("length", length, frac.length),
+            ] {
+                if part.unsigned_abs() >= 100_000 {
+                    return Err(format!(
+                        "{} frac.{key} = {part} must lie within ±99999 (1/100000 unit)",
+                        pin_field("frac")
+                    ));
+                }
+                if (whole > 0 && part < 0) || (whole < 0 && part > 0) {
+                    return Err(format!(
+                        "{} frac.{key} = {part} must have the sign of {key} = {whole}",
+                        pin_field("frac")
+                    ));
+                }
+            }
+        }
+
         Ok(Pin {
             name: name.to_string(),
             designator: designator.to_string(),
@@ -2978,6 +3051,12 @@ impl McpServer {
             functions,
             selected_functions,
             function_params: json_raw_params_at(json, "function_params"),
+            name_text,
+            designator_text,
+            package_length,
+            pair_swap_id,
+            side_entries: json_named_bytes(json, "side_entries"),
+            unknown_conglomerate_bits,
         })
     }
 

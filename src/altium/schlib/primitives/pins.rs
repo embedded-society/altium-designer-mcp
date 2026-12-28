@@ -61,9 +61,19 @@ pub struct Pin {
     #[serde(default)]
     pub colour: u32,
 
-    /// Whether the pin is graphically locked.
+    /// Whether the pin record's conglomerate bit `0x40` is set. Altium never
+    /// sets it (`SCHLIB-FORMAT.md` §7.1; `SCHDOC-FORMAT.md` §6.2 leaves its
+    /// meaning unspecified), so this is informative only: the writer does not
+    /// derive the bit from it, but writes back the bits read
+    /// ([`Self::unknown_conglomerate_bits`]).
     #[serde(default)]
     pub graphically_locked: bool,
+
+    /// Conglomerate bits `0x40` and `0x80` as read from a third-party file
+    /// (Altium never sets them, `SCHLIB-FORMAT.md` §7.1), written back as
+    /// they were. 0 for every Altium-written pin and every pin built here.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub unknown_conglomerate_bits: u8,
 
     /// Whether the pin is not accessible for selection in Altium's editor
     /// (conglomerate bit `0x20`); preserved on round-trip (#113).
@@ -159,6 +169,111 @@ pub struct Pin {
     /// pin built from scratch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub function_params: Vec<(String, String)>,
+
+    /// Custom position, font and colour of the pin name: the name block of
+    /// the pin's `PinTextData` entry (`SCHLIB-FORMAT.md` §8.5) and the
+    /// `PINNAMEVERTICALMARGIN` of its `PinVerticalMarginData` entry (§8.9).
+    /// Placed on a sheet it becomes `PinName_PositionConglomerate`,
+    /// `Name_CustomPosition_Margin`, `Name_CustomPosition_VerticalMargin`,
+    /// `Name_CustomFontID` and `Name_CustomColor` (`SCHDOC-FORMAT.md` §6.2).
+    /// Default (all zero) for a pin with no entry.
+    #[serde(default, skip_serializing_if = "PinTextSettings::is_default")]
+    pub name_text: PinTextSettings,
+
+    /// Custom position, font and colour of the pin designator: the
+    /// designator block of `PinTextData` (§8.5) and the
+    /// `PINDESIGNATORVERTICALMARGIN` of `PinVerticalMarginData` (§8.9); on a
+    /// sheet the `PinDesignator_PositionConglomerate` / `Designator_…` keys.
+    #[serde(default, skip_serializing_if = "PinTextSettings::is_default")]
+    pub designator_text: PinTextSettings,
+
+    /// Pin package length (length tuning) from the `PinPackageLength` stream
+    /// (`SCHLIB-FORMAT.md` §8.4), in 1/100 000 DXP unit (1/10 000 mil:
+    /// 100 mil is `1000000`). On a sheet this is `PinPackageLength` = value
+    /// div 100 000 with `PinPackageLength_Frac` = value mod 100 000. 0 (the
+    /// default) writes no entry.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub package_length: i64,
+
+    /// Differential-pair swap id from the `PinMiscData` stream
+    /// (`PAIRSWAPID`, `SCHLIB-FORMAT.md` §8.8); on a sheet `SwapIdPair`.
+    /// Empty (the default) writes no entry.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pair_swap_id: String,
+
+    /// Side-stream entries of this pin kept as stored, each as
+    /// `(stream name, inflated payload)`: entries of a pin side stream this
+    /// crate does not model (any `Pin…` stream of the component's storage in
+    /// the framing of `SCHLIB-FORMAT.md` §3.4), and entries of a modelled
+    /// stream that its fields do not reproduce exactly (a key they do not
+    /// hold, another key order, a short payload). They travel with the pin,
+    /// so inserting or deleting pins renumbers them (§14.5). A modelled entry
+    /// goes back as stored while it still decodes to the pin's fields, and
+    /// is rebuilt from them once they are edited. Pass back unchanged.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "crate::altium::base64_opt::named"
+    )]
+    pub side_entries: Vec<(String, Vec<u8>)>,
+}
+
+/// Custom position, font and colour of a pin's name or designator text, from
+/// a block of the pin's `PinTextData` entry (`SCHLIB-FORMAT.md` §8.5) and its
+/// `PinVerticalMarginData` entry (§8.9).
+///
+/// This is the public form `SchDoc` placement copies onto a placed pin
+/// (`SCHLIB-FORMAT.md` §13, `SCHDOC-FORMAT.md` §6.2): `conglomerate` is
+/// `PinName_PositionConglomerate` (or `PinDesignator_…`), `margin` is
+/// `Name_CustomPosition_Margin` × 100 000 (whole units plus `_Frac`),
+/// `vertical_margin` is `Name_CustomPosition_VerticalMargin`, and
+/// `font_id` / `color` are `Name_CustomFontID` / `Name_CustomColor`, the font
+/// id remapped from the library's font table into the sheet's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PinTextSettings {
+    /// Bit field: `0x01` custom position, `0x02` rotation anchored to the
+    /// component, `0x0C` quarter turns (0..3 << 2), `0x10` custom font and
+    /// colour. Known values include 0, 1, 5, 16, 17, 21 and 23.
+    #[serde(default)]
+    pub conglomerate: u8,
+    /// Distance of the custom position in 1/100 000 DXP unit (500 000 = 5
+    /// units = 50 mil). Stored only with bit `0x01`.
+    #[serde(default)]
+    pub margin: i32,
+    /// Font id in the library's font table (`SCHLIB-FORMAT.md` §4.2). Stored
+    /// only with bit `0x10`.
+    #[serde(default)]
+    pub font_id: u16,
+    /// Text colour (COLORREF, `0x00BBGGRR`). Stored only with bit `0x10`.
+    #[serde(default)]
+    pub color: u32,
+    /// The vertical margin of `PinVerticalMarginData` (§8.9) as the decimal
+    /// it stores; `None` when the pin's entry has no such key (or the pin has
+    /// no entry). Altium 26 writes 0 for every pin with a `PinTextData`
+    /// entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vertical_margin: Option<i64>,
+}
+
+impl PinTextSettings {
+    /// Whether nothing is set: no `PinTextData` block content and no
+    /// vertical margin.
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        self.block_is_default() && self.vertical_margin.is_none()
+    }
+
+    /// Whether the `PinTextData` block is all zero (bit field, margin, font
+    /// and colour).
+    #[must_use]
+    pub const fn block_is_default(&self) -> bool {
+        self.conglomerate == 0 && self.margin == 0 && self.font_id == 0 && self.color == 0
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if passes a reference
+const fn is_zero_i64(value: &i64) -> bool {
+    *value == 0
 }
 
 /// Fractional companion coordinates for a [`Pin`].
@@ -273,6 +388,12 @@ impl Pin {
             functions: Vec::new(),
             selected_functions: Vec::new(),
             function_params: Vec::new(),
+            name_text: PinTextSettings::default(),
+            designator_text: PinTextSettings::default(),
+            package_length: 0,
+            pair_swap_id: String::new(),
+            side_entries: Vec::new(),
+            unknown_conglomerate_bits: 0,
         }
     }
 }

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 mod models;
 pub use models::FootprintModel;
 mod pins;
-pub use pins::{Pin, PinElectricalType, PinFrac, PinOrientation, PinSymbol};
+pub use pins::{Pin, PinElectricalType, PinFrac, PinOrientation, PinSymbol, PinTextSettings};
 mod shapes;
 pub use shapes::{
     Arc, Bezier, Ellipse, EllipticalArc, IeeeSymbol, Image, Line, Pie, Polygon, Polyline,

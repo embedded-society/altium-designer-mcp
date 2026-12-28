@@ -9,6 +9,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+These changes bring the PcbLib, SchLib and LibPkg code in line with the
+unofficial format specifications published with
+[ALT-View](https://github.com/kipman725/ALT-View) (PCBLIB-FORMAT.md v0.8,
+PCBDOC-FORMAT.md v0.15, SCHLIB-FORMAT.md v0.6, SCHDOC-FORMAT.md v2.5,
+LIBPKG-FORMAT.md v0.7). They come from a review of this crate against those
+specifications.
+
+### Fixed
+
+- **PcbLib.** A custom pad's copper `PADINDEX` counts every record of the
+  footprint, read and written, so the copper stays on its pad when other
+  records come first. Large regions and bodies read whole instead of
+  truncating the footprint. `Library/Models/Data` is framed by its length
+  prefixes, so a 256-byte record no longer drops the later models. The V7
+  layer id decides the layer, and Mechanical 33 and above are refused rather
+  than read as Mechanical 16. Every text that is not plain ANSI gets its
+  `WideStrings` entry. STEP checksums are written. The footprint `Header`
+  count, the name block and the `FileHeader` text are honoured on read.
+  Layer kinds follow `LayerKindMapping`, kept equal with the V9, V8 and V6
+  keys. One pad block length per library. Common-header indices are always
+  `0xFFFF`, unique ids are written for pads only, new footprints in a
+  current-era library get primitive GUIDs and pad unique ids, heights have at
+  most four decimals and the footprint TOC carries its Unicode twins.
+- **SchLib.** Coordinates are limited to ±21474. Pin side streams
+  (`PinTextData`, `PinPackageLength`, `PinMiscData`,
+  `PinVerticalMarginData` and the rest) are decoded per pin and renumbered
+  with their pins. Footprint model names and paths keep their `%UTF8%`
+  twins. Copying a symbol into another library maps its fonts. `PinWideText`
+  uses `DESCRIPTION`, long pin strings are cut to 254 characters with the
+  full text in `PinWideText`, and a pin is recognised by its first byte.
+  Pipes and their stand-ins read as `|`. New components get a `UniqueID` and
+  a computed `AllPinCount`. Storage names, the collision suffix, directory
+  order and header key order follow Altium's. Damaged pins stop their
+  stream, 8-byte `PinFrac` entries are read, the ANSI code page is detected
+  from the header, unknown root streams are kept and a `CompCount` past the
+  header is clamped.
+- **LibPkg.** `write_libpkg` writes UTF-8 with BOM, lists each document once,
+  writes paths relative to the package folder with `\`, ends every section
+  with a blank line and checks its input.
+
+### Changed
+
+- `write_libpkg` refuses an existing file unless `overwrite` is true. With
+  it, the tool keeps a `.bak` and replaces only the document sections.
+- `net_index`, `polygon_index`, `component_index` and non-pad `unique_id`
+  values are accepted but no longer stored in a PcbLib.
+- SchLib pins take `name_text`, `designator_text`, `package_length`,
+  `pair_swap_id` and `side_entries`; `graphically_locked` is no longer stored.
+
 ## [1.6.1] - 2026-12-27
 
 This patch fixes cases where editing one symbol could change another.
