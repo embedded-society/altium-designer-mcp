@@ -3616,4 +3616,96 @@ mod tests {
         lib.write(&mut buffer).expect("write");
         buffer.into_inner()
     }
+
+    /// A pin read back from a library holding only `pin`.
+    fn round_trip_pin(pin: Pin) -> Pin {
+        let mut symbol = Symbol::new("WIDE");
+        symbol.add_pin(pin);
+        let read = SchLib::read(Cursor::new(library_bytes(symbol))).expect("read");
+        read.get("WIDE").expect("symbol").pins[0].clone()
+    }
+
+    /// Each `PinWideText` value is applied on its own (`SCHLIB-FORMAT.md`
+    /// §7.3, §8.6): a long ASCII designator or name beside a scripted name
+    /// widened through a code page comes back whole, in either field.
+    #[test]
+    fn long_ascii_pin_strings_survive_beside_a_scripted_name() {
+        let long = "D".repeat(255);
+        for swap in [false, true] {
+            let (name, designator) = if swap {
+                (long.clone(), "\u{3a9}".to_string())
+            } else {
+                ("\u{3a9}".to_string(), long.clone())
+            };
+            let mut pin = Pin::new(&name, &designator, 0, 0, 10, PinOrientation::Left);
+            pin.name_code_page = Some(1250);
+            pin.description = "\u{b5}A typ".to_string();
+            let read = round_trip_pin(pin);
+            assert_eq!(read.name, name, "swap {swap}");
+            assert_eq!(read.designator, designator, "swap {swap}");
+            assert_eq!(read.description, "\u{b5}A typ", "swap {swap}");
+            assert!(read.name_code_page.is_some(), "swap {swap}");
+        }
+        // Without a scripted name, each wide value is applied too.
+        let mut pin = Pin::new("\u{7535}\u{963b}", &long, 0, 0, 10, PinOrientation::Left);
+        pin.description = "\u{b5}A typ".to_string();
+        let read = round_trip_pin(pin);
+        assert_eq!(read.name, "\u{7535}\u{963b}");
+        assert_eq!(read.designator, long);
+        assert_eq!(read.description, "\u{b5}A typ");
+        assert_eq!(read.name_code_page, None);
+    }
+
+    /// A `|` would end a `PinWideText` value (`SCHLIB-FORMAT.md` §8.6), so a
+    /// pin string that needs its wide form refuses one at write time instead
+    /// of reopening cut at the pipe.
+    #[test]
+    fn a_wide_pin_string_with_a_pipe_is_refused_at_write() {
+        let mut lib = SchLib::new();
+        let mut symbol = Symbol::new("PIPE");
+        let mut pin = Pin::new("\u{3a9}|CLK", "1", 0, 0, 10, PinOrientation::Left);
+        pin.description = "\u{b5}A|typ".to_string();
+        symbol.add_pin(pin);
+        lib.add(symbol);
+        let err = lib
+            .write(&mut Cursor::new(Vec::new()))
+            .expect_err("a pipe in a wide name is refused");
+        assert!(err.to_string().contains("pin.name"), "{err}");
+    }
+
+    /// Pin side streams are named beside the component's other streams,
+    /// which compare case-insensitively (`SCHLIB-FORMAT.md` §2.3): a carried
+    /// side stream may not take the name of `Data`, of a side stream written
+    /// beside it, or of a carried stream.
+    #[test]
+    fn colliding_pin_side_stream_names_are_refused() {
+        let write = |symbol: Symbol| {
+            let mut lib = SchLib::new();
+            lib.add(symbol);
+            lib.write(&mut Cursor::new(Vec::new()))
+        };
+        for name in ["data", "pinfrac", "", "a/b", &"P".repeat(32)] {
+            let mut symbol = Symbol::new("SIDE");
+            let mut pin = Pin::new("A", "1", 0, 0, 10, PinOrientation::Left);
+            pin.frac = Some(PinFrac {
+                x: 5,
+                ..PinFrac::default()
+            });
+            pin.side_entries = vec![(name.to_string(), vec![1, 2, 3])];
+            symbol.add_pin(pin);
+            assert!(write(symbol).is_err(), "{name:?} accepted");
+        }
+        let mut symbol = Symbol::new("SIDE");
+        let mut first = Pin::new("A", "1", 0, 0, 10, PinOrientation::Left);
+        first.side_entries = vec![("PinExtra".to_string(), vec![1])];
+        let mut second = Pin::new("B", "2", 0, 10, 10, PinOrientation::Left);
+        second.side_entries = vec![("PINEXTRA".to_string(), vec![2])];
+        symbol.add_pin(first);
+        symbol.add_pin(second);
+        assert!(write(symbol.clone()).is_err(), "case twins accepted");
+        symbol.pins[1].side_entries[0].0 = "PinExtra".to_string();
+        write(symbol.clone()).expect("one stream, two entries");
+        symbol.extra_streams = vec![("pinextra".to_string(), vec![0])];
+        assert!(write(symbol).is_err(), "carried stream collision accepted");
+    }
 }

@@ -14,12 +14,13 @@ impl PcbLib {
     ///
     /// # Errors
     ///
-    /// Returns an error if the library cannot be serialised.
+    /// Returns an error if the read was incomplete (see
+    /// [`Self::ensure_complete`]) or the library cannot be serialised.
     pub fn write(
         &mut self,
         writer: impl std::io::Read + std::io::Write + std::io::Seek,
     ) -> AltiumResult<()> {
-        self.assign_new_identities();
+        self.ensure_complete()?;
         // A library read from disk is written back in the code page it was
         // authored in; one built in memory, in the server's.
         let encoding = self.ansi_encoding();
@@ -74,6 +75,9 @@ impl PcbLib {
 
         // Convert model_3d references to ComponentBody + EmbeddedModel before writing
         self.prepare_3d_models_for_writing()?;
+        // Identities after the bodies exist, so a freshly embedded STEP body
+        // is given its GUID with the rest of a new footprint (§7.5).
+        self.assign_new_identities();
 
         let mut cfb = crate::altium::create_ole(writer)?;
 
@@ -305,9 +309,15 @@ impl PcbLib {
                 Some(layer) if layer != Layer::Top3DBody || m6_is_bottom => layer,
                 _ => top_body,
             };
-            footprint.component_bodies.push(Self::embedded_body(
-                model_3d, extent, guid, filename, layer, checksum,
-            ));
+            let mut body = Self::embedded_body(model_3d, extent, guid, filename, layer, checksum);
+            // A footprint that already has its identities (read from a file,
+            // or saved before) gives the body it gains a GUID of its own; a
+            // new footprint gets all of its identities together after this
+            // pass (`assign_new_identities`, `PCBLIB-FORMAT.md` §7.5).
+            if footprint.guid.is_some() {
+                body.guid = Some(format!("{{{}}}", Uuid::new_v4().to_string().to_uppercase()));
+            }
+            footprint.component_bodies.push(body);
 
             tracing::debug!(
                 footprint = %footprint.name,

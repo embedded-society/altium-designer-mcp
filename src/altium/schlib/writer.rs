@@ -172,13 +172,37 @@ pub(crate) fn write_binary_pin(
             }
         })
     };
+    // A string the record cannot hold faithfully goes whole into
+    // `PinWideText`, where a `|` would end the value: only the swap id part
+    // has a stand-in for it there (`SCHLIB-FORMAT.md` §8.6), so a name,
+    // designator or description that needs its wide form cannot hold one.
+    for (field, value, from) in [
+        ("name", &pin.name, MAX_STRING_LEN),
+        ("designator", &pin.designator, MAX_STRING_LEN),
+        ("description", &pin.description, MAX_STRING_LEN + 1),
+    ] {
+        if value.contains('|') && super::pin_aux::needs_wide(value, from) {
+            return Err(AltiumError::InvalidParameter {
+                name: format!("pin.{field}"),
+                message: format!(
+                    "Pin '{}' {field} contains '|' and is non-ASCII or {from}+ characters long: \
+                     its full text goes in PinWideText, which cannot hold a '|' in a {field} \
+                     (SCHLIB-FORMAT.md §8.6)",
+                    pin.designator
+                ),
+            });
+        }
+    }
     let name = identifier(&pin.name);
     let designator = identifier(&pin.designator);
-    let description = pin_field_bytes(&pin.description, crate::altium::encode_windows1252);
-    let swap_id_group = crate::altium::encode_windows1252(&pin.swap_id_group);
-    let part_and_sequence =
-        pin_field_bytes(&pin.part_and_sequence, crate::altium::encode_windows1252);
-    let default_value = crate::altium::encode_windows1252(&pin.default_value);
+    // The other strings are in the library's ANSI code page, the one the
+    // reader decodes them with (`SCHLIB-FORMAT.md` §3.3).
+    let ansi =
+        |value: &str| crate::altium::encode_ansi(value, crate::altium::current_ansi_encoding());
+    let description = pin_field_bytes(&pin.description, ansi);
+    let swap_id_group = ansi(&pin.swap_id_group);
+    let part_and_sequence = pin_field_bytes(&pin.part_and_sequence, ansi);
+    let default_value = ansi(&pin.default_value);
     for (bytes, field) in [
         (&swap_id_group, "swap_id_group"),
         (&default_value, "default_value"),
@@ -255,9 +279,13 @@ pub(crate) fn write_binary_pin(
     if pin.show_designator {
         flags |= 0x10;
     }
-    // Bits 0x40 and 0x80: never set by Altium (`SCHLIB-FORMAT.md` §7.1);
-    // written back only as a third-party file had them.
-    flags |= pin.unknown_conglomerate_bits & 0xC0;
+    // Bit 0x40: the pin is graphically locked (`SCHLIB-FORMAT.md` §7.1).
+    if pin.graphically_locked {
+        flags |= 0x40;
+    }
+    // Bit 0x80: never set by Altium (§7.1); written back only as a
+    // third-party file had it.
+    flags |= pin.unknown_conglomerate_bits & 0x80;
     if pin.is_not_accessible {
         flags |= 0x20;
     }
@@ -2738,11 +2766,9 @@ mod tests {
             };
 
             let plain = encoded(|_| {});
-            // Altium never sets 0x40 (`SCHLIB-FORMAT.md` §7.1): the flag a
-            // client sends does not set it; only bits read go back.
-            assert_eq!(encoded(|p| p.graphically_locked = true), plain);
             for mutate in [
-                (|p: &mut Pin| p.unknown_conglomerate_bits = 0x40) as fn(&mut Pin),
+                (|p: &mut Pin| p.graphically_locked = true) as fn(&mut Pin),
+                |p: &mut Pin| p.unknown_conglomerate_bits = 0x80,
                 |p: &mut Pin| p.is_not_accessible = true,
             ] {
                 assert_ne!(
@@ -2750,6 +2776,97 @@ mod tests {
                     plain,
                     "a display flag left no trace in the record"
                 );
+            }
+        }
+
+        /// The conglomerate byte of a pin record built from `pin`.
+        fn conglomerate(subject: &Pin) -> u8 {
+            let mut data = Vec::new();
+            write_binary_pin(&mut data, subject).expect("pin should encode");
+            // Frame (4) + type (4) + reserved, part, mode, 4 symbols (8) +
+            // description, then formal type and electrical type (§7.1).
+            let description = usize::from(data[16]);
+            data[16 + 1 + description + 2]
+        }
+
+        /// Bit 0x40 is the pin's graphically locked flag (`SCHLIB-FORMAT.md`
+        /// §7.1), both ways, beside the other bits; 0x80 goes back as read.
+        #[test]
+        fn graphically_locked_is_conglomerate_bit_0x40() {
+            let mut subject = pin();
+            subject.show_name = true;
+            subject.show_designator = true;
+            let plain = conglomerate(&subject);
+            assert_eq!(plain & 0x40, 0);
+            subject.graphically_locked = true;
+            assert_eq!(conglomerate(&subject), plain | 0x40, "a new locked pin");
+
+            let mut data = Vec::new();
+            write_binary_pin(&mut data, &subject).unwrap();
+            let mut read = crate::altium::schlib::reader::parsers::parse_binary_pin(&data[4..])
+                .expect("pin parses");
+            assert!(read.graphically_locked, "locked round-trips");
+            assert_eq!(read.unknown_conglomerate_bits, 0);
+            read.graphically_locked = false;
+            assert_eq!(conglomerate(&read), plain, "unlocking clears only 0x40");
+
+            read.unknown_conglomerate_bits = 0x80;
+            let mut data = Vec::new();
+            write_binary_pin(&mut data, &read).unwrap();
+            let again =
+                crate::altium::schlib::reader::parsers::parse_binary_pin(&data[4..]).unwrap();
+            assert_eq!(again.unknown_conglomerate_bits, 0x80, "0x80 kept");
+            assert!(!again.graphically_locked);
+        }
+
+        /// The swap ids and default value are stored in the library's code
+        /// page, the one the reader decodes them with (`SCHLIB-FORMAT.md`
+        /// §3.3), as the description is.
+        #[test]
+        fn pin_strings_round_trip_through_the_library_code_page() {
+            let mut subject = pin();
+            subject.description = "\u{416}\u{438}\u{43b}".to_string(); // Жил
+            subject.swap_id_group = "\u{416}1".to_string();
+            subject.part_and_sequence = "\u{411}|&|2".to_string();
+            subject.default_value = "\u{43d}\u{43e}\u{43b}\u{44c}".to_string(); // ноль
+            let read = crate::altium::with_ansi_encoding(encoding_rs::WINDOWS_1251, || {
+                let mut data = Vec::new();
+                write_binary_pin(&mut data, &subject).unwrap();
+                assert!(
+                    data.windows(2).any(|w| w == [0x02, 0xC6]),
+                    "Ж as its cp1251 byte: {data:?}"
+                );
+                crate::altium::schlib::reader::parsers::parse_binary_pin(&data[4..]).unwrap()
+            });
+            assert_eq!(read.description, subject.description);
+            assert_eq!(read.swap_id_group, subject.swap_id_group);
+            assert_eq!(read.part_and_sequence, subject.part_and_sequence);
+            assert_eq!(read.default_value, subject.default_value);
+        }
+
+        /// A name, designator or description that needs its `PinWideText`
+        /// form cannot hold a `|` there (`SCHLIB-FORMAT.md` §8.6), so it is
+        /// refused; a short ASCII one, which the record holds whole, is not.
+        #[test]
+        fn a_pipe_in_a_wide_pin_string_is_refused() {
+            for (field, set) in [
+                (
+                    "pin.name",
+                    (|p: &mut Pin, v: String| p.name = v) as fn(&mut Pin, String),
+                ),
+                ("pin.designator", |p: &mut Pin, v: String| p.designator = v),
+                ("pin.description", |p: &mut Pin, v: String| {
+                    p.description = v;
+                }),
+            ] {
+                let mut subject = pin();
+                set(&mut subject, "A|B".to_string());
+                write_binary_pin(&mut Vec::new(), &subject).expect("ASCII, held whole");
+                for value in ["\u{3a9}|CLK".to_string(), format!("{}|", "N".repeat(255))] {
+                    let mut subject = pin();
+                    set(&mut subject, value);
+                    rejects(write_binary_pin(&mut Vec::new(), &subject), field);
+                }
             }
         }
     }

@@ -515,6 +515,9 @@ impl<L: Persist> Persist for &mut L {
 
 impl Persist for crate::altium::PcbLib {
     fn check_record_text(&self) -> Result<(), String> {
+        // A library whose read left records out is refused here, before the
+        // backup, as well as by the writer.
+        self.ensure_complete().map_err(|e| e.to_string())?;
         self.iter()
             .try_for_each(crate::altium::pcblib::Footprint::check_record_text)
     }

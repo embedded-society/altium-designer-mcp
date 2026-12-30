@@ -115,7 +115,9 @@ impl SchLib {
             // one pin has an entry; an all-default symbol (the common case,
             // incl. the golden) writes none, keeping its storage
             // byte-identical.
-            for (name, bytes) in pin_aux::encode_side_streams(&symbol.pins, weight_key)? {
+            let side_streams = pin_aux::encode_side_streams(&symbol.pins, weight_key)?;
+            check_carried_streams(symbol, &side_streams)?;
+            for (name, bytes) in side_streams {
                 crate::altium::write_stream(&mut cfb, &format!("/{ole_name}/{name}"), &bytes)?;
             }
             // Streams read but not understood go back as they were: each a
@@ -367,4 +369,27 @@ impl SchLib {
         }
         storage::encode_icon_storage(&entries)
     }
+}
+
+/// A carried stream may not take a pin side stream's name: one of the two
+/// would be lost (`SCHLIB-FORMAT.md` §14.5), and stream names compare
+/// case-insensitively (§2.3).
+fn check_carried_streams(symbol: &Symbol, side_streams: &[(String, Vec<u8>)]) -> AltiumResult<()> {
+    for (name, _) in &symbol.extra_streams {
+        if let Some((side, _)) = side_streams
+            .iter()
+            .find(|(side, _)| side.eq_ignore_ascii_case(name))
+        {
+            return Err(AltiumError::InvalidParameter {
+                name: "extra_streams".to_string(),
+                message: format!(
+                    "Symbol '{}' carries a stream '{name}' that collides with its pin side \
+                     stream '{side}' (stream names compare case-insensitively, \
+                     SCHLIB-FORMAT.md §2.3)",
+                    symbol.name
+                ),
+            });
+        }
+    }
+    Ok(())
 }

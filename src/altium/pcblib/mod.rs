@@ -399,12 +399,19 @@ impl Footprint {
     /// Whether this footprint was built in memory with no identity at all: no
     /// footprint or primitive GUID, no pad unique id and no pad read from a
     /// file.
+    ///
+    /// A pad read from a file carries its main-block tail together with the
+    /// two identity GUIDs inside it (offsets 126 and 142). A custom pad built
+    /// in memory also gets a tail, from `writer::set_custom_pad_mask` when its
+    /// copper is linked, but without those GUIDs; it is still a new pad and
+    /// takes identities like any other (`PCBLIB-FORMAT.md` §7.5, §7.5.1).
     fn has_no_identity(&self) -> bool {
         self.guid.is_none()
-            && self
-                .pads
-                .iter()
-                .all(|p| p.guid.is_none() && p.unique_id.is_none() && p.raw_tail.is_none())
+            && self.pads.iter().all(|p| {
+                p.guid.is_none()
+                    && p.unique_id.is_none()
+                    && (p.raw_tail.is_none() || p.identity_guid.is_none())
+            })
             && self.arcs.iter().all(|p| p.guid.is_none())
             && self.vias.iter().all(|p| p.guid.is_none())
             && self.tracks.iter().all(|p| p.guid.is_none())
@@ -814,8 +821,8 @@ impl Footprint {
     /// A clone that will live beside its source must not share its
     /// identities: the kind-85 footprint GUID, every primitive's GUID and
     /// unique id, and the two per-pad identity GUIDs are cleared, so the
-    /// writer omits the identity streams and mints fresh pad GUIDs exactly as
-    /// for a footprint built from scratch; a replayed via block's identity
+    /// writer gives it fresh identities exactly as for a footprint built from
+    /// scratch (`Footprint::assign_new_identities`); a replayed via block's identity
     /// slots are zeroed to the nil GUIDs Altium itself writes. Geometry and
     /// the replayed binary bases are untouched.
     pub fn reset_identities(&mut self) {
@@ -1083,6 +1090,11 @@ pub struct PcbLib {
     /// The pairs the library carried when it was read, so a save that declares
     /// only some of them keeps the rest instead of dropping the stack.
     existing_layer_pairs: Vec<LayerPair>,
+
+    /// Records the read left out (past a footprint's `Header` count, or cut
+    /// short by the end of its `Data` stream), one message each. A rewrite
+    /// would drop them, so a library with any cannot be written.
+    pub(super) read_warnings: Vec<String>,
 }
 
 impl PcbLib {
@@ -1281,6 +1293,50 @@ impl PcbLib {
         Ok(lib)
     }
 
+    /// Opens a library for editing, refusing one whose read left records out
+    /// before anything is changed (see [`Self::ensure_complete`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`], or the first read warning if the read was
+    /// incomplete.
+    pub fn open_complete(path: impl AsRef<std::path::Path>) -> AltiumResult<Self> {
+        let lib = Self::open(path)?;
+        lib.ensure_complete()?;
+        Ok(lib)
+    }
+
+    /// The records the read left out, one message each, in reading order.
+    /// The footprints read are still available for inspection.
+    #[must_use]
+    pub fn read_warnings(&self) -> &[String] {
+        &self.read_warnings
+    }
+
+    /// Checks that the read kept every record, so that a rewrite loses none.
+    ///
+    /// Altium Designer reads at most a footprint's `Header` count of records,
+    /// and a `Data` stream whose last record is cut short as its complete
+    /// records (`PCBLIB-FORMAT.md` §7.1, §7.2); this reader does the same.
+    /// What Altium writes back for such a stream is not specified (§12,
+    /// "Damaged `Data`"), and a write from this read would drop the bytes left
+    /// out, so the library is refused instead.
+    ///
+    /// # Errors
+    ///
+    /// The first read warning if the read was incomplete.
+    pub fn ensure_complete(&self) -> AltiumResult<()> {
+        if let Some(first) = self.read_warnings.first() {
+            return Err(AltiumError::InvalidParameter {
+                name: "PcbLib".to_string(),
+                message: format!(
+                    "Cannot rewrite an incomplete PcbLib without losing data. {first}"
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// Saves the library to a file.
     ///
     /// Uses atomic write: writes to a temporary file first, then renames on success.
@@ -1290,8 +1346,10 @@ impl PcbLib {
     ///
     /// # Errors
     ///
-    /// Returns an error if the file cannot be written.
+    /// Returns an error if the read was incomplete (see
+    /// [`Self::ensure_complete`]) or the file cannot be written.
     pub fn save(&mut self, path: impl AsRef<std::path::Path>) -> AltiumResult<()> {
+        self.ensure_complete()?;
         let path = path.as_ref();
         self.filepath = Some(path.display().to_string());
         crate::altium::save_atomic(path, "pcblib.tmp", |image| self.write(image))

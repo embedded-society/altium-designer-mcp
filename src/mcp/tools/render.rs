@@ -970,6 +970,46 @@ mod tests {
         }
     }
 
+    /// A label's `=Name` reference resolves in every display mode: the
+    /// parameters it names are shared by all modes (`SCHLIB-FORMAT.md` §9.3).
+    #[test]
+    fn render_symbol_resolves_label_references_in_every_display_mode() {
+        use crate::altium::schlib::{Label, Parameter, Symbol};
+        use crate::altium::SchLib;
+
+        let dir = test_temp_dir();
+        let server = create_test_server(dir.path());
+        let mut symbol = Symbol::new("REFS");
+        symbol.display_mode_count = 2;
+        let mut value = Parameter::new("Value", "4k7");
+        value.hidden = true;
+        symbol.add_parameter(value);
+        for mode in [0, 1] {
+            let mut label = Label::new(0.0, 0.0, "=Value");
+            label.display_flags.owner_part_display_mode = mode;
+            symbol.labels.push(label);
+        }
+        let mut lib = SchLib::new();
+        lib.add(symbol);
+        let path = dir.path().join("Refs.SchLib");
+        lib.save(&path).unwrap();
+        for mode in [0, 1] {
+            let result = server.call_render_symbol(&json!({
+                "filepath": path.to_string_lossy(),
+                "component_name": "REFS",
+                "display_mode": mode,
+                "scale": 4.0,
+            }));
+            assert!(!result.is_error, "{}", get_result_text(&result));
+            let render = parse_result_json(&result)["render"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(render.contains("4k7"), "mode {mode}: {render}");
+            assert!(!render.contains("=Value"), "mode {mode}: {render}");
+        }
+    }
+
     #[test]
     fn render_symbol_rejects_invalid_view_controls() {
         let dir = test_temp_dir();

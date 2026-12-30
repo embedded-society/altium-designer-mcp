@@ -79,9 +79,10 @@ pub(in crate::altium::schlib) fn parse_binary_pin(data: &[u8]) -> Option<Pin> {
     let show_name = (flags & 0x08) != 0;
     let show_designator = (flags & 0x10) != 0;
     let is_not_accessible = (flags & 0x20) != 0;
-    // Bits 0x40 and 0x80 are never set by Altium (§7.1); a third-party
-    // file's are kept as read.
-    let unknown_conglomerate_bits = flags & 0xC0;
+    // Bit 0x40: graphically locked (§7.1). Bit 0x80 is never set by
+    // Altium; a third-party file's is kept as read.
+    let graphically_locked = (flags & 0x40) != 0;
+    let unknown_conglomerate_bits = flags & 0x80;
 
     // length (2 bytes)
     let length = i32::from(read_i16(data, offset)?);
@@ -125,7 +126,7 @@ pub(in crate::altium::schlib) fn parse_binary_pin(data: &[u8]) -> Option<Pin> {
     pin.owner_part_id = owner_part_id.into();
     pin.owner_part_display_mode = owner_part_display_mode;
     pin.colour = colour;
-    pin.graphically_locked = unknown_conglomerate_bits & 0x40 != 0;
+    pin.graphically_locked = graphically_locked;
     pin.unknown_conglomerate_bits = unknown_conglomerate_bits;
     pin.is_not_accessible = is_not_accessible;
     pin.symbol_inner_edge = symbol_inner_edge;

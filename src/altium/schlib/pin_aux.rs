@@ -313,7 +313,9 @@ fn write_stream(
 ///
 /// # Errors
 ///
-/// When an entry cannot be framed.
+/// When an entry cannot be framed, or a stream only [`Pin::side_entries`]
+/// carries has a name the component's storage cannot hold beside its other
+/// streams ([`check_stream_name`]).
 pub(super) fn encode_side_streams(
     pins: &[Pin],
     weight_key: &str,
@@ -327,6 +329,10 @@ pub(super) fn encode_side_streams(
     let mut unknown: Vec<&str> = Vec::new();
     for (name, _) in pins.iter().flat_map(|p| &p.side_entries) {
         if side_stream(name).is_none() && !unknown.contains(&name.as_str()) {
+            let taken = std::iter::once(DATA_STREAM)
+                .chain(out.iter().map(|(n, _)| n.as_str()))
+                .chain(unknown.iter().copied());
+            check_stream_name(name, taken)?;
             unknown.push(name);
         }
     }
@@ -346,6 +352,43 @@ pub(super) fn encode_side_streams(
         }
     }
     Ok(out)
+}
+
+/// The component's records stream (`SCHLIB-FORMAT.md` §2.2).
+pub(super) const DATA_STREAM: &str = "Data";
+
+/// Refuses `name` for a stream of a component's storage when the storage
+/// cannot hold it beside the streams `taken` names: entry names are at most
+/// 31 UTF-16 code units and are compared case-insensitively
+/// (`SCHLIB-FORMAT.md` §2.3), so a name equal to one of `taken` but for case
+/// would overwrite that stream; and a `/` or `\` would make it a path, not a
+/// name beside the component's other streams.
+///
+/// # Errors
+///
+/// `InvalidParameter` naming the stream and the reason.
+pub(super) fn check_stream_name<'a>(
+    name: &str,
+    mut taken: impl Iterator<Item = &'a str>,
+) -> AltiumResult<()> {
+    let refuse = |reason: String| {
+        Err(crate::altium::error::AltiumError::InvalidParameter {
+            name: "pin.side_entries".to_string(),
+            message: format!("Pin side stream '{name}' {reason} (SCHLIB-FORMAT.md §2.3)"),
+        })
+    };
+    if name.is_empty() || name.encode_utf16().count() > 31 {
+        return refuse("must have 1 to 31 UTF-16 code units".to_string());
+    }
+    if let Some(c) = name.chars().find(|c| matches!(c, '/' | '\\')) {
+        return refuse(format!("contains '{c}', a path separator"));
+    }
+    if let Some(other) = taken.find(|other| other.eq_ignore_ascii_case(name)) {
+        return refuse(format!(
+            "collides with the component's stream '{other}' (names compare case-insensitively)"
+        ));
+    }
+    Ok(())
 }
 
 /// Applies a stored modelled side stream to the pins it addresses.
@@ -547,7 +590,7 @@ fn apply_text_data_entry(pin: &mut Pin, payload: &[u8]) {
 /// more — 254 for the name and designator, for which Altium writes an entry
 /// from 254 characters on, else 255, the first the record cannot hold
 /// (§7.3, §8.6).
-fn needs_wide(value: &str, from: usize) -> bool {
+pub(super) fn needs_wide(value: &str, from: usize) -> bool {
     !value.is_ascii() || value.chars().count() >= from
 }
 
@@ -616,25 +659,35 @@ fn apply_wide_text_entry(pin: &mut Pin, payload: &[u8]) {
         pin.part_and_sequence = crate::altium::unescape_pipe_stand_in(swap);
     }
     // A single identifier can fit more than one page. Require one page
-    // to reproduce both wide values before treating this as a script pin.
+    // to reproduce every non-ASCII wide value before treating this as a
+    // script pin. The page only decides `name_code_page`: each wide value
+    // is applied on its own below, so a long ASCII designator beside a
+    // scripted name still comes back whole (§7.3).
     let fields = [("NAME", &pin.name), ("DESIG", &pin.designator)];
-    if fields
+    let page = fields
         .iter()
         .any(|(key, _)| get(key).is_some_and(|v| !v.is_ascii()))
-    {
-        if let Some(page) = crate::altium::WIDENING_PAGES.into_iter().find(|&page| {
-            fields.iter().all(|(key, value)| {
-                get(key).is_none_or(|wide| {
-                    wide.is_ascii() || crate::altium::widen_through(value, page) == wide
+        .then(|| {
+            crate::altium::WIDENING_PAGES.into_iter().find(|&page| {
+                fields.iter().all(|(key, value)| {
+                    get(key).is_none_or(|wide| {
+                        wide.is_ascii() || crate::altium::widen_through(value, page) == wide
+                    })
                 })
             })
-        }) {
-            pin.name_code_page = Some(page);
-            return;
-        }
+        })
+        .flatten();
+    if page.is_some() {
+        pin.name_code_page = page;
     }
     for (key, field) in [("NAME", &mut pin.name), ("DESIG", &mut pin.designator)] {
-        if let Some(wide) = get(key) {
+        let Some(wide) = get(key) else { continue };
+        // The record already holds the real value a script stored, which
+        // the wide form is the widening of.
+        let scripted = page.is_some_and(|page| {
+            !wide.is_ascii() && crate::altium::widen_through(field, page) == wide
+        });
+        if !scripted {
             *field = crate::altium::fold_ansi_widened(wide).unwrap_or_else(|| wide.to_string());
         }
     }

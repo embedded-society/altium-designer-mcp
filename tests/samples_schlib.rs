@@ -1237,6 +1237,35 @@ fn samples_schlib_lockflags() {
         sym.pins[0].graphically_locked,
         "the LOCKFLAGS pin must be graphically locked"
     );
+    assert_eq!(sym.pins[0].unknown_conglomerate_bits, 0, "0x40 is modelled");
+
+    // Unlocking clears bit 0x40 (`SCHLIB-FORMAT.md` §7.1) and nothing else.
+    let before = sym.pins[0].clone();
+    let mut lib = lib;
+    lib.get_mut("LOCKFLAGS").unwrap().pins[0].graphically_locked = false;
+    let mut out = std::io::Cursor::new(Vec::new());
+    lib.write(&mut out).unwrap();
+    out.set_position(0);
+    let after = SchLib::read(out).unwrap();
+    let pin = &after.get("LOCKFLAGS").unwrap().pins[0];
+    assert!(!pin.graphically_locked, "unlocked on write");
+    assert_eq!(
+        (
+            pin.orientation,
+            pin.hidden,
+            pin.show_name,
+            pin.show_designator,
+            pin.is_not_accessible
+        ),
+        (
+            before.orientation,
+            before.hidden,
+            before.show_name,
+            before.show_designator,
+            before.is_not_accessible
+        ),
+        "the other conglomerate bits are kept"
+    );
 }
 
 #[test]

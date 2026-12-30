@@ -94,11 +94,14 @@ fn resolve<'a>(text: &'a str, symbol: &'a Symbol, view: SymbolView) -> &'a str {
     let Some(name) = text.strip_prefix('=').filter(|name| !name.is_empty()) else {
         return text;
     };
-    // A hidden parameter still has a value. A parameter belonging to a
-    // different view must never supply it. Leave ambiguous names literal.
+    // A hidden parameter still has a value. A parameter of a different part
+    // must never supply it; parameters have no display mode, they are shared
+    // by every mode (`SCHLIB-FORMAT.md` §9.3), so a reference resolves the
+    // same in each, as the parameters themselves are shown. Leave ambiguous
+    // names literal.
     let mut candidates = symbol.parameters.iter().filter(|p| {
         !p.display_flags.disabled
-            && view.includes(p.owner_part_id, p.display_flags.owner_part_display_mode)
+            && view.includes(p.owner_part_id, -1)
             && p.name.eq_ignore_ascii_case(name)
     });
     match (candidates.next(), candidates.next()) {
@@ -386,18 +389,26 @@ mod tests {
     }
 
     #[test]
-    fn render_symbol_references_stay_within_the_selected_part_and_mode() {
+    fn render_symbol_references_stay_within_the_selected_part_in_every_mode() {
+        // Parameters have no display mode (`SCHLIB-FORMAT.md` §9.3): a
+        // reference resolves the same in mode 0 and mode 1, but only from
+        // the selected part; with every part shown it is ambiguous.
         let mut symbol = Symbol::new("PARTS");
-        for (part, mode, value) in [(1, 0, "A"), (2, 0, "B"), (2, 1, "C")] {
+        symbol.display_mode_count = 2;
+        for (part, value) in [(1, "A"), (2, "B")] {
             let mut parameter = Parameter::new("Value", value);
             parameter.hidden = true;
             parameter.owner_part_id = part;
-            parameter.display_flags.owner_part_display_mode = mode;
             symbol.add_parameter(parameter);
         }
-        for (part_id, display_mode, expected) in
-            [(2, 0, "B"), (2, 1, "C"), (0, 0, "=Value"), (1, 1, "=Value")]
-        {
+        for (part_id, display_mode, expected) in [
+            (1, 0, "A"),
+            (1, 1, "A"),
+            (2, 0, "B"),
+            (2, 1, "B"),
+            (0, 0, "=Value"),
+            (0, 1, "=Value"),
+        ] {
             let view = SymbolView {
                 part_id,
                 display_mode,

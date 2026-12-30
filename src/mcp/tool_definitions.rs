@@ -107,8 +107,10 @@ impl McpServer {
                      own stack. Primitive layer names follow fixed aliases. Mechanical 4 is \
                      reported as Top Courtyard even in a library that uses it for 3D bodies. \
                      Use it to study a library's footprint style or to fetch data for a \
-                     read-modify-write. For one footprint whose name you know, \
-                     get_component is cheaper; to find footprints by name pattern across \
+                     read-modify-write. If status is 'partial', the library holds records \
+                     past a footprint's Header count or cut short (read_warnings names them): \
+                     the footprints read are shown, and tools refuse to rewrite the library. \
+                     For one footprint whose name you know, get_component is cheaper; to find footprints by name pattern across \
                      libraries, search_components; for names alone, list_components. \
                      Each footprint is the same JSON shape get_component, export_library and \
                      write_pcblib use, so a footprint read here can be passed to write_pcblib \
@@ -736,8 +738,8 @@ impl McpServer {
                             "show_designator": { "type": "boolean", "description": "Whether to show the pin designator. Default: true" },
                             "description": { "type": "string", "description": "Pin description. Default: empty" },
                             "colour": { "type": "integer", "minimum": 0, "maximum": 16_777_215, "description": "Pin colour (BGR integer). Default: 0" },
-                            "graphically_locked": { "type": "boolean", "description": "Informative only: whether the pin record's 0x40 bit was set. Altium never sets it, so the writer does not derive the bit from this flag; it writes back the bits read (unknown_conglomerate_bits). Default: false" },
-                            "unknown_conglomerate_bits": { "type": "integer", "minimum": 0, "maximum": 255, "description": "Set by read_schlib when a third-party file set the pin record's bits 0x40/0x80 (Altium never does); written back as read. Other bits are ignored. Pass back unchanged; omit when authoring." },
+                            "graphically_locked": { "type": "boolean", "description": "Whether the pin is graphically locked in Altium (bit 0x40 of the pin record). Default: false" },
+                            "unknown_conglomerate_bits": { "type": "integer", "minimum": 0, "maximum": 255, "description": "Set by read_schlib when a third-party file set the pin record's bit 0x80 (Altium never does); written back as read. Other bits are ignored. Pass back unchanged; omit when authoring." },
                             "swap_id_group": { "type": "string", "description": "Pin swap-id group, for pin-swap. Default: empty" },
                             "part_and_sequence": { "type": "string", "description": "Pin part-and-sequence swap id. Default: '|&|'" },
                             "default_value": { "type": "string", "description": "Pin default value. Default: empty" },

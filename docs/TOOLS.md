@@ -20,13 +20,15 @@ _35 tools._
 Read an Altium .PcbLib file: every footprint with its description, height and primitives (pads, vias, tracks, arcs, regions, fills, text, component_bodies) as structured
 JSON, all coordinates and dimensions in millimetres. mechanical_layers lists layers that are enabled or have a declared kind. It gives the name, kind and enabled flag
 from the library's own stack. Primitive layer names follow fixed aliases. Mechanical 4 is reported as Top Courtyard even in a library that uses it for 3D bodies. Use it
-to study a library's footprint style or to fetch data for a read-modify-write. For one footprint whose name you know, get_component is cheaper; to find footprints by name
-pattern across libraries, search_components; for names alone, list_components. Each footprint is the same JSON shape get_component, export_library and write_pcblib use,
-so a footprint read here can be passed to write_pcblib or update_component as it is. Fields such as guid, unique_id, raw_tail, raw_block, raw_geometry, raw_contours,
-raw_layer_id, additional_parameters, param_key_order, primitive_order and storage_name preserve the footprint's original records and their order. Pass these fields back
-unchanged when editing a footprint and omit them when authoring one from scratch. Empty lists and optional fields with no value are omitted. compact (default true) omits
-a pad's per-layer size and shape arrays when its stack_mode is Simple, since they only repeat the top-level values; set it false to see every layer. For a large library,
-page with limit and offset: the result reports total_count, returned_count, offset and has_more. component_name fetches one footprint and turns paging off.
+to study a library's footprint style or to fetch data for a read-modify-write. If status is 'partial', the library holds records past a footprint's Header count or cut
+short (read_warnings names them): the footprints read are shown, and tools refuse to rewrite the library. For one footprint whose name you know, get_component is cheaper;
+to find footprints by name pattern across libraries, search_components; for names alone, list_components. Each footprint is the same JSON shape get_component,
+export_library and write_pcblib use, so a footprint read here can be passed to write_pcblib or update_component as it is. Fields such as guid, unique_id, raw_tail,
+raw_block, raw_geometry, raw_contours, raw_layer_id, additional_parameters, param_key_order, primitive_order and storage_name preserve the footprint's original records
+and their order. Pass these fields back unchanged when editing a footprint and omit them when authoring one from scratch. Empty lists and optional fields with no value
+are omitted. compact (default true) omits a pad's per-layer size and shape arrays when its stack_mode is Simple, since they only repeat the top-level values; set it false
+to see every layer. For a large library, page with limit and offset: the result reports total_count, returned_count, offset and has_more. component_name fetches one
+footprint and turns paging off.
 
 **Example**
 

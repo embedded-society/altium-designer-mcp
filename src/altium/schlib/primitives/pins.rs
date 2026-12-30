@@ -61,17 +61,15 @@ pub struct Pin {
     #[serde(default)]
     pub colour: u32,
 
-    /// Whether the pin record's conglomerate bit `0x40` is set. Altium never
-    /// sets it (`SCHLIB-FORMAT.md` §7.1; `SCHDOC-FORMAT.md` §6.2 leaves its
-    /// meaning unspecified), so this is informative only: the writer does not
-    /// derive the bit from it, but writes back the bits read
-    /// ([`Self::unknown_conglomerate_bits`]).
+    /// Whether the pin is graphically locked (`GraphicallyLocked`): bit `0x40`
+    /// of the pin record's `PinConglomerate` (`SCHLIB-FORMAT.md` §7.1), read
+    /// and written from this flag.
     #[serde(default)]
     pub graphically_locked: bool,
 
-    /// Conglomerate bits `0x40` and `0x80` as read from a third-party file
-    /// (Altium never sets them, `SCHLIB-FORMAT.md` §7.1), written back as
-    /// they were. 0 for every Altium-written pin and every pin built here.
+    /// Conglomerate bit `0x80` as read from a third-party file (Altium never
+    /// sets it, `SCHLIB-FORMAT.md` §7.1), written back as it was. 0 for every
+    /// Altium-written pin and every pin built here.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub unknown_conglomerate_bits: u8,
 

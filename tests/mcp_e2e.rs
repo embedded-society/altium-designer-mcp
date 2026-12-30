@@ -1504,11 +1504,15 @@ fn write_schlib_fields_roundtrip() {
     let clk = find_by(arr(sym, "pins"), "name", "CLK").expect("CLK pin");
     assert_eq!(s(clk, "description"), "clock input", "pin description");
     assert_eq!(i(clk, "colour"), 0x00_FF00, "pin colour");
-    // Altium never sets the pin record's 0x40 bit (SCHLIB-FORMAT.md §7.1),
-    // so the writer does not derive it from graphically_locked.
+    // Bit 0x40 of the pin record is the graphically locked flag
+    // (SCHLIB-FORMAT.md §7.1).
+    assert!(b(clk, "graphically_locked"), "pin graphically_locked");
     assert!(
-        !b(clk, "graphically_locked"),
-        "pin graphically_locked is not written"
+        !b(
+            find_by(arr(sym, "pins"), "name", "OC").expect("OC pin"),
+            "graphically_locked"
+        ),
+        "an unlocked pin stays unlocked"
     );
     assert_eq!(s(clk, "swap_id_group"), "grpA", "pin swap_id_group");
     assert_eq!(

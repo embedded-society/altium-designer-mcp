@@ -71,7 +71,7 @@ impl McpServer {
         use crate::altium::PcbLib;
 
         // Read the library
-        let mut library = match PcbLib::open(filepath) {
+        let mut library = match PcbLib::open_complete(filepath) {
             Ok(lib) => lib,
             Err(e) => return ToolCallResult::error(format!("Failed to read library: {e}")),
         };
@@ -286,7 +286,7 @@ impl McpServer {
         use crate::altium::PcbLib;
 
         // Read the library
-        let mut library = match PcbLib::open(filepath) {
+        let mut library = match PcbLib::open_complete(filepath) {
             Ok(lib) => lib,
             Err(e) => return ToolCallResult::error(format!("Failed to read library: {e}")),
         };
@@ -530,7 +530,7 @@ impl McpServer {
         use crate::altium::PcbLib;
 
         // Read the source library
-        let source_library = match PcbLib::open(source_filepath) {
+        let source_library = match PcbLib::open_complete(source_filepath) {
             Ok(lib) => lib,
             Err(e) => return ToolCallResult::error(format!("Failed to read source library: {e}")),
         };
@@ -600,7 +600,7 @@ impl McpServer {
 
         // Read or create the target library
         let mut target_library = if std::path::Path::new(target_filepath).exists() {
-            match PcbLib::open(target_filepath) {
+            match PcbLib::open_complete(target_filepath) {
                 Ok(lib) => lib,
                 Err(e) => {
                     return ToolCallResult::error(format!("Failed to read target library: {e}"))
@@ -905,7 +905,7 @@ impl McpServer {
 
         // Read or create target library
         let mut target_library = if std::path::Path::new(target_filepath).exists() {
-            match PcbLib::open(target_filepath) {
+            match PcbLib::open_complete(target_filepath) {
                 Ok(lib) => lib,
                 Err(e) => {
                     return ToolCallResult::error(format!("Failed to read target library: {e}"))
@@ -936,7 +936,7 @@ impl McpServer {
         let mut source_details: Vec<Value> = Vec::new();
 
         for source_path in source_paths {
-            let source_library = match PcbLib::open(source_path) {
+            let source_library = match PcbLib::open_complete(source_path) {
                 Ok(lib) => lib,
                 Err(e) => {
                     return ToolCallResult::error(format!(
@@ -1301,7 +1301,7 @@ impl McpServer {
         use crate::altium::PcbLib;
 
         // Read the library
-        let mut library = match PcbLib::open(filepath) {
+        let mut library = match PcbLib::open_complete(filepath) {
             Ok(lib) => lib,
             Err(e) => {
                 let result = json!({
@@ -1800,12 +1800,13 @@ mod tests {
             "the original keeps its identity"
         );
         assert_eq!(orig.pads[0].unique_id.as_deref(), Some("ORIGPAD1"));
-        assert!(
-            copy.guid.is_none(),
-            "the copy has no inherited footprint identity"
-        );
-        assert!(
-            copy.pads[0].guid.is_none(),
+        // The copy is written as a new footprint: fresh identities of its
+        // own (`PCBLIB-FORMAT.md` §7.5, §7.5.1), none inherited.
+        assert!(copy.guid.is_some(), "the copy gets a footprint identity");
+        assert_ne!(copy.guid, orig.guid, "no inherited footprint identity");
+        assert!(copy.pads[0].guid.is_some(), "the copy's pad gets a GUID");
+        assert_ne!(
+            copy.pads[0].guid, orig.pads[0].guid,
             "no inherited primitive identity"
         );
         assert_ne!(copy.pads[0].unique_id, orig.pads[0].unique_id);

@@ -65,7 +65,7 @@ impl McpServer {
         use crate::altium::pcblib::PcbLib;
 
         // Read the library
-        let mut library = match PcbLib::open(filepath) {
+        let mut library = match PcbLib::open_complete(filepath) {
             Ok(lib) => lib,
             Err(e) => return ToolCallResult::error(format!("Failed to read library: {e}")),
         };

@@ -70,7 +70,7 @@ impl McpServer {
         }
 
         // Read the library
-        let mut library = match PcbLib::open(filepath) {
+        let mut library = match PcbLib::open_complete(filepath) {
             Ok(lib) => lib,
             Err(e) => return ToolCallResult::error(format!("Failed to read library: {e}")),
         };
@@ -184,7 +184,7 @@ impl McpServer {
     ) -> ToolCallResult {
         use crate::altium::PcbLib;
 
-        let mut library = match PcbLib::open(filepath) {
+        let mut library = match PcbLib::open_complete(filepath) {
             Ok(lib) => lib,
             Err(e) => return ToolCallResult::error(format!("Failed to read library: {e}")),
         };
@@ -757,7 +757,7 @@ impl McpServer {
             .unwrap_or(false);
 
         // Read library
-        let mut library = match PcbLib::open(filepath) {
+        let mut library = match PcbLib::open_complete(filepath) {
             Ok(lib) => lib,
             Err(e) => return ToolCallResult::error(format!("Failed to read library: {e}")),
         };
@@ -892,7 +892,7 @@ impl McpServer {
             .unwrap_or(false);
 
         // Read library
-        let mut library = match PcbLib::open(filepath) {
+        let mut library = match PcbLib::open_complete(filepath) {
             Ok(lib) => lib,
             Err(e) => return ToolCallResult::error(format!("Failed to read library: {e}")),
         };

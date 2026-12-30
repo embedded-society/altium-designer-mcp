@@ -696,7 +696,7 @@ pub fn parse_data_stream(
     data: &[u8],
     wide_strings: Option<&WideStrings>,
 ) {
-    if let Err(e) = parse_records(footprint, data, wide_strings, None) {
+    if let Err(e) = parse_records(footprint, data, wide_strings, None, &mut Vec::new()) {
         tracing::debug!("{e}");
     }
 }
@@ -736,6 +736,12 @@ fn record_fits(data: &[u8], mut offset: usize, blocks: usize) -> bool {
 /// record, or a last record cut short by the end of the stream, end the
 /// records as they do in Altium Designer (§7.1).
 ///
+/// Records left unread — past the `Header` count, or a last record cut short
+/// — are pushed onto `omitted` as one message each: what Altium Designer
+/// writes back for such a stream is not specified (§12, "Damaged `Data`"),
+/// and a rewrite from this read would drop them, so the library holding
+/// them must not be rewritten (see `PcbLib::ensure_complete`).
+///
 /// # Errors
 ///
 /// A record that lies wholly inside the stream but cannot be read — an
@@ -743,15 +749,25 @@ fn record_fits(data: &[u8], mut offset: usize, blocks: usize) -> bool {
 /// the end of the footprint: stopping there would drop that record and every
 /// later one without a word, and the next write would save the truncated
 /// footprint.
+#[allow(clippy::too_many_lines)] // one pass over the records, with the reason each read stops
 pub fn parse_records(
     footprint: &mut Footprint,
     data: &[u8],
     wide_strings: Option<&WideStrings>,
     record_limit: Option<usize>,
+    omitted: &mut Vec<String>,
 ) -> Result<Vec<u8>, String> {
     // Name block: [block_len:4][str_len:1][name:str_len] (an `lps`).
     let Some((name_block, mut offset)) = crate::altium::framing::read_block(data, 0) else {
         tracing::warn!("Data stream too short for a name block");
+        if !data.is_empty() {
+            omitted.push(format!(
+                "Footprint '{}': its Data stream ({} bytes) is too short for its name block; \
+                 none of its records could be read",
+                footprint.name,
+                data.len()
+            ));
+        }
         return Ok(Vec::new());
     };
     let name = name_block.first().map_or_else(Vec::new, |&len| {
@@ -768,6 +784,12 @@ pub fn parse_records(
                 "Data holds more records than its Header count; Altium Designer reads only \
                  the counted records, and so does this reader"
             );
+            omitted.push(format!(
+                "Footprint '{}': its Data stream holds {} more bytes after the {records} \
+                 records its Header counts; they were not read (PCBLIB-FORMAT.md §7.2)",
+                footprint.name,
+                data.len() - offset
+            ));
             break;
         }
         let record_type = data[offset];
@@ -796,6 +818,13 @@ pub fn parse_records(
                 "The last record is cut short by the end of the Data stream; reading the \
                  complete records before it"
             );
+            omitted.push(format!(
+                "Footprint '{}': record {records} (type {record_type:#04x}) at offset {:#x} \
+                 is cut short by the end of its Data stream; it was not read \
+                 (PCBLIB-FORMAT.md §7.1)",
+                footprint.name,
+                offset - 1
+            ));
             break;
         }
         let parsed = match record_type {

@@ -165,8 +165,12 @@ impl PcbLib {
                     // whole read: skipping it, or keeping the records before
                     // the one refused, would let the next write save the
                     // library without them.
-                    let (footprint, pattern) =
-                        Self::read_footprint(&mut cfb, &entry_path, &component_name)?;
+                    let (footprint, pattern) = Self::read_footprint(
+                        &mut cfb,
+                        &entry_path,
+                        &component_name,
+                        &mut library.read_warnings,
+                    )?;
                     pattern_by_ole_name.insert(component_name.clone(), pattern);
                     footprints_by_ole_name.insert(component_name.clone(), footprint);
                 }
@@ -664,11 +668,13 @@ impl PcbLib {
 
     /// Reads a single footprint from the OLE document, returning it with its
     /// `PATTERN` text — the bytes `Library/Data` lists it under, decoded as
-    /// Windows-1252 — for pairing with that list.
+    /// Windows-1252 — for pairing with that list. Records of its `Data`
+    /// stream left unread are reported in `omitted`.
     fn read_footprint<F: std::io::Read + std::io::Seek>(
         cfb: &mut cfb::CompoundFile<F>,
         storage_path: &std::path::Path,
         name: &str,
+        omitted: &mut Vec<String>,
     ) -> AltiumResult<(Footprint, String)> {
         // The storage name carries a non-Latin name as UTF-8 bytes; recover it so
         // the footprint is keyed by its true name. The Data stream's own name block
@@ -706,9 +712,14 @@ impl PcbLib {
                 AltiumError::invalid_ole(format!("Failed to read Data stream: {e}"))
             })?;
 
-            let name_block =
-                reader::parse_records(&mut footprint, &data, Some(&wide_strings), record_limit)
-                    .map_err(|message| AltiumError::parse_error(0, message))?;
+            let name_block = reader::parse_records(
+                &mut footprint,
+                &data,
+                Some(&wide_strings),
+                record_limit,
+                omitted,
+            )
+            .map_err(|message| AltiumError::parse_error(0, message))?;
             // The footprint's name is its `Data` name block; a `PATTERN` that
             // differs from it is ignored (`PCBLIB-FORMAT.md` §2.6). While the
             // two agree the name stays as `Parameters` gives it, with its
@@ -1397,14 +1408,74 @@ mod tests {
         let bytes = written(&mut lib);
         assert_eq!(stream_of(&bytes, "/H/Header"), 3u32.to_le_bytes());
         for (count, pads) in [(0u32, 0usize), (2, 2), (3, 3), (99, 3)] {
-            let lib = PcbLib::read(std::io::Cursor::new(with_stream(
+            let mut lib = PcbLib::read(std::io::Cursor::new(with_stream(
                 bytes.clone(),
                 "/H/Header",
                 &count.to_le_bytes(),
             )))
             .expect("reads");
             assert_eq!(lib.get("H").unwrap().pads.len(), pads, "Header {count}");
+            // Records left past the count are reported, and the library
+            // cannot be written back without them.
+            if pads < 3 {
+                let [warning] = lib.read_warnings() else {
+                    panic!("Header {count}: {:?}", lib.read_warnings());
+                };
+                assert!(
+                    warning.contains("'H'") && warning.contains("Header"),
+                    "{warning}"
+                );
+                assert!(lib.ensure_complete().is_err());
+                let mut sink = std::io::Cursor::new(Vec::new());
+                let err = lib.write(&mut sink).expect_err("a lossy write is refused");
+                assert!(err.to_string().contains("incomplete PcbLib"), "{err}");
+                assert!(sink.into_inner().is_empty(), "nothing is written");
+            } else {
+                assert!(lib.read_warnings().is_empty(), "Header {count}");
+                lib.ensure_complete().expect("complete");
+            }
         }
+
+        // The maintainer's case: Header 3 -> 2, then an unrelated footprint
+        // appended. The append is refused and the file keeps its bytes.
+        let dir = temp_dir();
+        let path = dir.path().join("Counted.PcbLib");
+        let doctored = with_stream(bytes, "/H/Header", &2u32.to_le_bytes());
+        std::fs::write(&path, &doctored).unwrap();
+        let mut lib = PcbLib::open(&path).expect("still reads");
+        assert_eq!(lib.get("H").unwrap().pads.len(), 2);
+        assert!(PcbLib::open_complete(&path).is_err());
+        lib.add(Footprint::new("Other"));
+        let err = lib.save(&path).expect_err("the append is refused");
+        assert!(err.to_string().contains("Header"), "{err}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            doctored,
+            "the file is unchanged"
+        );
+    }
+
+    /// A last record cut short by the end of `Data` is left out as Altium
+    /// Designer leaves it out (`PCBLIB-FORMAT.md` §7.1), reported, and the
+    /// library is not written back without it.
+    #[test]
+    fn a_record_cut_short_is_reported_and_blocks_a_rewrite() {
+        use crate::altium::pcblib::{Footprint, Pad};
+        let mut fp = Footprint::new("C");
+        fp.add_pad(Pad::smd("1", 0.0, 0.0, 1.0, 1.0));
+        fp.add_pad(Pad::smd("2", 2.0, 0.0, 1.0, 1.0));
+        let mut lib = PcbLib::new();
+        lib.add(fp);
+        let bytes = written(&mut lib);
+        let data = stream_of(&bytes, "/C/Data");
+        let cut = with_stream(bytes, "/C/Data", &data[..data.len() - 10]);
+        let mut lib = PcbLib::read(std::io::Cursor::new(cut)).expect("reads");
+        assert_eq!(lib.get("C").unwrap().pads.len(), 1);
+        let [warning] = lib.read_warnings() else {
+            panic!("{:?}", lib.read_warnings());
+        };
+        assert!(warning.contains("cut short"), "{warning}");
+        assert!(lib.write(std::io::Cursor::new(Vec::new())).is_err());
     }
 
     /// The footprint's name is its `Data` name block: a `PATTERN` (and its

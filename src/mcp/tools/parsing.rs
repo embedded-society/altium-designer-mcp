@@ -2955,21 +2955,13 @@ impl McpServer {
         let selected_functions = function_names("selected_functions")?;
 
         // Custom name/designator text settings (`SCHLIB-FORMAT.md` §8.5,
-        // §8.9). A margin, font or colour that is set also sets the bit
-        // that makes Altium store it.
+        // §8.9); [`Self::normalise_schlib_pin`] sets their storage bits.
         let text_settings = |key: &str| -> Result<PinTextSettings, String> {
             let Some(value) = json.get(key).filter(|v| !v.is_null()) else {
                 return Ok(PinTextSettings::default());
             };
-            let mut settings: PinTextSettings = serde_json::from_value(value.clone())
-                .map_err(|e| format!("{} is not valid: {e}", pin_field(key)))?;
-            if settings.margin != 0 {
-                settings.conglomerate |= 0x01;
-            }
-            if settings.font_id != 0 || settings.color != 0 {
-                settings.conglomerate |= 0x10;
-            }
-            Ok(settings)
+            serde_json::from_value(value.clone())
+                .map_err(|e| format!("{} is not valid: {e}", pin_field(key)))
         };
         let name_text = text_settings("name_text")?;
         let designator_text = text_settings("designator_text")?;
@@ -2988,14 +2980,15 @@ impl McpServer {
                 pin_field("pair_swap_id")
             ));
         }
-        // Conglomerate bits 0x40/0x80 a third-party file set (§7.1), as
-        // read_schlib reported them; no other bit belongs here.
+        // Conglomerate bit 0x80 a third-party file set (§7.1), as
+        // read_schlib reported it; no other bit belongs here (0x40 is
+        // `graphically_locked`).
         let unknown_conglomerate_bits = json
             .get("unknown_conglomerate_bits")
             .and_then(Value::as_u64)
             .and_then(|v| u8::try_from(v).ok())
             .unwrap_or(0)
-            & 0xC0;
+            & 0x80;
         // The fraction has the sign of its whole part and stays below one
         // unit (`SCHDOC-FORMAT.md` §4.2).
         if let Some(frac) = frac {
@@ -3019,7 +3012,7 @@ impl McpServer {
             }
         }
 
-        Ok(Pin {
+        let mut pin = Pin {
             name: name.to_string(),
             designator: designator.to_string(),
             x,
@@ -3057,7 +3050,31 @@ impl McpServer {
             pair_swap_id,
             side_entries: json_named_bytes(json, "side_entries"),
             unknown_conglomerate_bits,
-        })
+        };
+        Self::normalise_schlib_pin(&mut pin);
+        Ok(pin)
+    }
+
+    /// The step every pin authored from JSON takes, whichever tool parsed it
+    /// (`write_schlib` and `update_component` through
+    /// [`Self::parse_schlib_pin`], `import_library` through serde), so the
+    /// same pin JSON writes the same pin.
+    ///
+    /// A name or designator text margin, font or colour that is set also
+    /// sets the `PinTextData` bit that makes Altium store it
+    /// (`SCHLIB-FORMAT.md` §8.5: the margin with bit 0x01, font and colour
+    /// with 0x10). Of the conglomerate bits only 0x80 is carried as unknown
+    /// (§7.1: 0x40 is `graphically_locked`).
+    pub(crate) fn normalise_schlib_pin(pin: &mut crate::altium::schlib::Pin) {
+        for settings in [&mut pin.name_text, &mut pin.designator_text] {
+            if settings.margin != 0 {
+                settings.conglomerate |= 0x01;
+            }
+            if settings.font_id != 0 || settings.color != 0 {
+                settings.conglomerate |= 0x10;
+            }
+        }
+        pin.unknown_conglomerate_bits &= 0x80;
     }
 
     /// Parses a schematic rectangle from JSON.

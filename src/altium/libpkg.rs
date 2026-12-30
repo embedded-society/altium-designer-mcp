@@ -116,12 +116,23 @@ pub fn encode_libpkg(text: &str) -> Vec<u8> {
 /// Decodes an existing `.LibPkg` as `PRJPCB-FORMAT.md` §2.2 specifies: UTF-8
 /// when the BOM is present; without it UTF-8 when the bytes are valid UTF-8,
 /// else Windows-1252 (the Western ANSI code page).
-#[must_use]
-pub fn decode_libpkg(bytes: &[u8]) -> String {
+///
+/// # Errors
+///
+/// A file with the UTF-8 BOM whose bytes are not valid UTF-8 has no lossless
+/// reading under §2.2. Decoding it with replacement characters and writing it
+/// back would change text the update never meant to touch, so it is refused.
+pub fn decode_libpkg(bytes: &[u8]) -> Result<String, String> {
     if let Some(rest) = bytes.strip_prefix(UTF8_BOM) {
-        return String::from_utf8_lossy(rest).into_owned();
+        return std::str::from_utf8(rest).map(str::to_string).map_err(|e| {
+            format!(
+                "the file starts with a UTF-8 byte order mark but is not valid UTF-8 \
+                 (byte {}); it cannot be read without changing its text",
+                UTF8_BOM.len() + e.valid_up_to()
+            )
+        });
     }
-    std::str::from_utf8(bytes).map_or_else(
+    Ok(std::str::from_utf8(bytes).map_or_else(
         |_| {
             encoding_rs::WINDOWS_1252
                 .decode_without_bom_handling(bytes)
@@ -129,7 +140,7 @@ pub fn decode_libpkg(bytes: &[u8]) -> String {
                 .into_owned()
         },
         str::to_string,
-    )
+    ))
 }
 
 /// Whether `text` (decoded, BOM removed) looks like a project file: its first
@@ -146,9 +157,12 @@ pub fn looks_like_libpkg(text: &str) -> bool {
 /// * The `[Document<n>]` sections (exact letter case, `PRJPCB-FORMAT.md`
 ///   §3.2) are replaced by the new list, numbered from 1 without gaps, at the
 ///   place of the first one; a new document whose path an old section already
-///   held (compared without regard to case) keeps that section's other keys
+///   held keeps that section's other keys
 ///   (`DocumentUniqueId`, the annotation keys, any unknown key). Document
-///   sections of documents no longer listed are dropped.
+///   sections of documents no longer listed are dropped. Old and new paths are
+///   compared in the same package-relative form ([`relative_to_libpkg`]:
+///   `.\A.SchLib`, `sub\..\A.SchLib` and the absolute path all name
+///   `A.SchLib`), without regard to case as Windows does.
 /// * With no document section, the list goes after `[Design]`.
 /// * A missing `[Design]` section is added first, with `Version=1.0`.
 /// * Every section is followed by one empty line (§2); CRLF line ends.
@@ -165,7 +179,7 @@ pub fn update_libpkg(existing: &str, libpkg_path: &Path, documents: &[String]) -
     for section in sections.iter().filter(|s| s.is_document()) {
         if let Some(path) = section.value("DocumentPath") {
             by_path
-                .entry(normalise(path).to_lowercase())
+                .entry(relative_to_libpkg(libpkg_path, path).to_lowercase())
                 .or_insert(section);
         }
     }
@@ -542,9 +556,11 @@ mod tests {
 
     #[test]
     fn decoding_follows_the_bom_rule() {
-        assert_eq!(decode_libpkg(b"\xEF\xBB\xBF[Design]"), "[Design]");
-        assert_eq!(decode_libpkg("[Ä]".as_bytes()), "[Ä]");
-        assert_eq!(decode_libpkg(b"[\xC4]"), "[Ä]");
+        assert_eq!(decode_libpkg(b"\xEF\xBB\xBF[Design]").unwrap(), "[Design]");
+        assert_eq!(decode_libpkg("[Ä]".as_bytes()).unwrap(), "[Ä]");
+        assert_eq!(decode_libpkg(b"[\xC4]").unwrap(), "[Ä]");
+        // With a BOM the bytes must be UTF-8: no lossy reading (§2.2).
+        assert!(decode_libpkg(b"\xEF\xBB\xBF[Design]\r\nX=\xC4\r\n").is_err());
         assert!(looks_like_libpkg("\r\n[Design]"));
         assert!(!looks_like_libpkg("PK\x03\x04"));
     }
@@ -573,6 +589,33 @@ mod tests {
              [document3]\r\nDocumentPath=lower.SchLib\r\n\r\n\
              [Generic_EDE]\r\nOutputDir=X\r\n\r\n"
         );
+    }
+
+    /// An old document path in another spelling of the same package-relative
+    /// path (`.\`, a `..` that cancels, the absolute path, other letter case)
+    /// is the same document: its other keys stay (review of PR 662).
+    #[test]
+    fn update_matches_old_paths_in_package_relative_form() {
+        let pkg = Path::new(r"C:\lib\P.LibPkg");
+        for old in [
+            "A.SchLib",
+            r".\A.SchLib",
+            r"sub\..\A.SchLib",
+            r"C:\lib\A.SchLib",
+            "C:/lib/a.schlib",
+        ] {
+            let existing = format!(
+                "[Design]\r\nVersion=1.0\r\n\r\n[Document1]\r\nDocumentPath={old}\r\n\
+                 DocumentUniqueId=ABCDEFGH\r\nAnnotationEnabled=1\r\nCustomKey=7\r\n"
+            );
+            let text = update_libpkg(&existing, pkg, &["A.SchLib".to_string()]);
+            assert_eq!(
+                text,
+                "[Design]\r\nVersion=1.0\r\n\r\n[Document1]\r\nDocumentPath=A.SchLib\r\n\
+                 DocumentUniqueId=ABCDEFGH\r\nAnnotationEnabled=1\r\nCustomKey=7\r\n\r\n",
+                "old path {old}"
+            );
+        }
     }
 
     /// Without document sections the list follows `[Design]`; without

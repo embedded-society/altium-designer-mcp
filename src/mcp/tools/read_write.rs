@@ -414,6 +414,7 @@ impl McpServer {
                 if !mechanical_layers.is_empty() {
                     result["mechanical_layers"] = json!(mechanical_layers);
                 }
+                super::mark_partial_pcblib(&library, &mut result);
 
                 ToolCallResult::text(serde_json::to_string_pretty(&result).unwrap())
             }
@@ -500,7 +501,7 @@ impl McpServer {
 
         // If append mode and file exists, read existing library; otherwise create new
         let mut library = if append && std::path::Path::new(filepath).exists() {
-            match PcbLib::open(filepath) {
+            match PcbLib::open_complete(filepath) {
                 Ok(lib) => lib,
                 Err(e) => {
                     return ToolCallResult::error_with_context(
@@ -1108,9 +1109,16 @@ impl McpServer {
                      first)"
                 ));
             }
-            let text = match std::fs::read(path) {
-                Ok(bytes) => libpkg::decode_libpkg(&bytes),
-                Err(e) => return ToolCallResult::error(format!("Failed to read LibPkg: {e}")),
+            let text = match std::fs::read(path)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| libpkg::decode_libpkg(&bytes))
+            {
+                Ok(text) => text,
+                Err(e) => {
+                    return ToolCallResult::error(format!(
+                        "Failed to read LibPkg {filepath}: {e}; it was left unchanged"
+                    ));
+                }
             };
             // LIBPKG-FORMAT.md §10 rule 1: a project file starts with `[`
             // after an optional BOM; a ZIP backup or anything else is not
@@ -1138,7 +1146,13 @@ impl McpServer {
         } else {
             None
         };
-        if let Err(e) = std::fs::write(path, libpkg::encode_libpkg(&content)) {
+        // Through a sibling temp file and a rename, so a failed write never
+        // leaves a half-written package in place of the old one.
+        let bytes = libpkg::encode_libpkg(&content);
+        if let Err(e) = crate::altium::save_atomic(path, "LibPkg.tmp", |image| {
+            std::io::Write::write_all(image, &bytes)
+                .map_err(|e| crate::altium::AltiumError::file_write(path, e))
+        }) {
             return ToolCallResult::error(format!("Failed to write LibPkg: {e}"));
         }
 
@@ -1273,7 +1287,7 @@ impl McpServer {
                     let returned_count = components.len();
                     let has_more = offset + returned_count < total_count;
 
-                    let result = json!({
+                    let mut result = json!({
                         "status": "success",
                         "filepath": filepath,
                         "file_type": "PcbLib",
@@ -1284,6 +1298,7 @@ impl McpServer {
                         "include_metadata": include_metadata,
                         "components": components,
                     });
+                    super::mark_partial_pcblib(&library, &mut result);
                     ToolCallResult::text(serde_json::to_string_pretty(&result).unwrap())
                 }
                 Err(e) => {
@@ -4380,6 +4395,29 @@ mod tests {
                 "filepath": path.to_string_lossy(), "documents": ["A.SchLib"], "overwrite": true,
             }));
             assert_libpkg_error(&zip, "not a library package");
+        }
+
+        /// A package with the UTF-8 BOM that is not valid UTF-8 has no lossless
+        /// reading (`PRJPCB-FORMAT.md` §2.2): an update is refused and the file
+        /// keeps its bytes, with no backup made (review of PR 662).
+        #[test]
+        fn write_libpkg_refuses_a_bom_file_that_is_not_utf8() {
+            let dir = test_temp_dir();
+            let server = create_test_server(dir.path());
+            let path = dir.path().join("Bad.LibPkg");
+            let bytes = b"\xEF\xBB\xBF[Design]\r\nVersion=1.0\r\nNote=\xC4\xFF\r\n\r\n\
+                          [Document1]\r\nDocumentPath=A.SchLib\r\n";
+            std::fs::write(&path, bytes).unwrap();
+            let r = server.call_write_libpkg(&json!({
+                "filepath": path.to_string_lossy(), "documents": ["A.SchLib"], "overwrite": true,
+            }));
+            assert_libpkg_error(&r, "not valid UTF-8");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            let names: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(names.len(), 1, "no backup or temp file: {names:?}");
         }
 
         /// `LIBPKG-FORMAT.md` §6.2: every package lists a `.SchLib` or `.PcbLib`;

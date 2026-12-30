@@ -774,7 +774,16 @@ fn v7_layer_id(layer: u8) -> u32 {
         55 => 0x0103_000C, // drill guide
         56 => 0x0103_000D, // keepout
         73 => 0x0103_000E, // drill drawing
-        _ => 0x0103_000F,  // 74 multi-layer + fallback
+        // The system layers after Multi-Layer: Connections (75, CONNECT
+        // 0x01030010) and the display layers 76-85, in `TLayerPartition`
+        // order 16-26 (`PCBDOC-FORMAT.md` §5.7.2, Appendix A.1, A.4), the
+        // inverse of the reader's mapping. A.1 says 76-82 are never used by
+        // primitives; a primitive put there is still written with the V7 id
+        // of its own layer, consistent with the byte (§5.7.1, "Writers SHOULD
+        // write a V7 field consistent with the V6 byte"), because the V7 id
+        // wins on reading and the Multi-Layer id would move it.
+        75..=85 => 0x0103_0000 + (l - 59),
+        _ => 0x0103_000F, // 74 multi-layer + fallback
     }
 }
 
@@ -4097,24 +4106,12 @@ mod tests {
     /// The v7 catch-all id. Only [`EXPECTED_V7_FALLBACK`] may legitimately reach it.
     const V7_FALLBACK: u32 = 0x0103_000F;
 
-    /// The only layers allowed to serialise to [`V7_FALLBACK`]: `MultiLayer`, whose
-    /// fallback *is* its encoding, and the system/UI layers, which never carry a
-    /// library primitive. Any other layer landing here has silently lost its
-    /// identity on write.
-    const EXPECTED_V7_FALLBACK: [Layer; 12] = [
-        Layer::MultiLayer,
-        Layer::ConnectLayer,
-        Layer::BackgroundLayer,
-        Layer::DRCErrorLayer,
-        Layer::HighlightLayer,
-        Layer::GridColor1,
-        Layer::GridColor10,
-        Layer::PadHoleLayer,
-        Layer::ViaHoleLayer,
-        Layer::TopPadMaster,
-        Layer::BottomPadMaster,
-        Layer::DRCDetailLayer,
-    ];
+    /// The only layer allowed to serialise to [`V7_FALLBACK`]: `MultiLayer`,
+    /// whose fallback *is* its encoding. The system layers 75-85 have V7 ids
+    /// of their own (`PCBDOC-FORMAT.md` §5.7.2): the reader lets the V7 id win
+    /// (§5.7.1), so one written as Multi-Layer reopened on Multi-Layer. Any
+    /// other layer landing here has silently lost its identity on write.
+    const EXPECTED_V7_FALLBACK: [Layer; 1] = [Layer::MultiLayer];
 
     #[test]
     fn layer_to_id_maps_every_variant() {
@@ -4263,7 +4260,7 @@ mod tests {
     }
 
     #[test]
-    fn v7_layer_id_falls_back_only_for_system_layers() {
+    fn v7_layer_id_falls_back_only_for_multi_layer() {
         // The #282 failure mode was a real layer reaching the `_` arm and being
         // written as multi-layer. Pinning the exact fallback set means any future
         // layer that starts falling through fails here.
@@ -4278,6 +4275,46 @@ mod tests {
         }
     }
 
+    /// A track on each system layer 75-85 reopens on the same layer: the
+    /// writer gives each its own V7 id (`PCBDOC-FORMAT.md` §5.7.2, A.4), and
+    /// the reader, which lets the V7 id win (§5.7.1), maps it back.
+    #[test]
+    fn tracks_on_the_system_layers_75_to_85_keep_their_layer() {
+        let layers: Vec<Layer> = ALL_LAYERS
+            .iter()
+            .filter(|(_, id)| (75..=85).contains(id))
+            .map(|&(layer, _)| layer)
+            .collect();
+        assert_eq!(layers.len(), 11);
+        let mut fp = Footprint::new("SYS");
+        for (i, &layer) in layers.iter().enumerate() {
+            let y = f64::from(u8::try_from(i).unwrap());
+            fp.add_track(crate::altium::pcblib::Track::new(
+                0.0, y, 1.0, y, 0.1, layer,
+            ));
+        }
+        let mut lib = crate::altium::PcbLib::new();
+        lib.add(fp);
+        let mut buffer = std::io::Cursor::new(Vec::new());
+        lib.write(&mut buffer).unwrap();
+        buffer.set_position(0);
+        let back = crate::altium::PcbLib::read(buffer).unwrap();
+        let read: Vec<Layer> = back
+            .get("SYS")
+            .unwrap()
+            .tracks
+            .iter()
+            .map(|t| t.layer)
+            .collect();
+        assert_eq!(read, layers);
+        assert_eq!(v7_layer_id(75), 0x0103_0010, "Connections is CONNECT");
+        assert_eq!(
+            v7_layer_id(85),
+            0x0103_001A,
+            "DRC Detail Markers is index 26"
+        );
+    }
+
     #[test]
     fn v7_layer_ids_collide_only_between_documented_aliases() {
         // Two layers may share a v7 id only when they share an Altium layer id -
@@ -4288,7 +4325,7 @@ mod tests {
         for (layer, id) in ALL_LAYERS {
             let v7 = v7_layer_id(id);
             if v7 == V7_FALLBACK {
-                continue; // the system layers legitimately share the catch-all
+                continue; // only Multi-Layer reaches the catch-all
             }
             if let Some((prev_layer, prev_id)) = seen.insert(v7, (layer, id)) {
                 assert_eq!(
