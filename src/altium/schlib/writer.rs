@@ -109,31 +109,80 @@ fn pin_field_bytes(value: &str, encode: impl Fn(&str) -> Vec<u8>) -> Vec<u8> {
     }
 }
 
-/// Writes a binary pin record (type 1) to the output.
-///
-/// The name, designator, description and swap id part are cut to their
-/// first 254 characters, as Altium writes them, with the whole text in
-/// `PinWideText` (`SCHLIB-FORMAT.md` §7.3, §8.6).
-///
-/// # Errors
-///
-/// Returns an error if:
-/// - Pin coordinates (x, y, length, with their `PinFrac` fractions) lie
-///   beyond ±21474 units (`SCHLIB-FORMAT.md` §14.2)
-/// - The swap id pin or default value, which have no wide form, exceed 254
-///   bytes
-#[allow(clippy::too_many_lines)] // Complex binary format requires detailed validation and encoding
-pub(crate) fn write_binary_pin(
-    data: &mut Vec<u8>,
-    pin: &Pin,
-) -> crate::altium::error::AltiumResult<()> {
+/// Pin side streams are pipe-delimited. A short ASCII name, designator or
+/// description lives only in the length-prefixed binary record, where a
+/// literal pipe is safe. The swap id part has its own escape (§8.6).
+pub(crate) fn check_pin_delimiters(pin: &Pin) -> crate::altium::error::AltiumResult<()> {
     use crate::altium::error::AltiumError;
 
-    // Validation constants
-    const I16_MIN: i32 = i16::MIN as i32;
-    const I16_MAX: i32 = i16::MAX as i32;
     const MAX_STRING_LEN: usize = super::pin_aux::MAX_PIN_STRING_CHARS;
+    for (field, value, from) in [
+        ("name", &pin.name, MAX_STRING_LEN),
+        ("designator", &pin.designator, MAX_STRING_LEN),
+        ("description", &pin.description, MAX_STRING_LEN + 1),
+    ] {
+        if value.contains('|') && super::pin_aux::needs_wide(value, from) {
+            return Err(AltiumError::InvalidParameter {
+                name: format!("pin.{field}"),
+                message: format!(
+                    "Pin '{}' {field} contains '|' and is non-ASCII or {from}+ characters long: \
+                     its full text goes in PinWideText, which cannot hold a '|' in a {field} \
+                     (SCHLIB-FORMAT.md §8.6)",
+                    pin.designator
+                ),
+            });
+        }
+    }
+    // Two adjacent pipes would reopen as one literal Ž. Check the actual
+    // escape and read rules, including runs of mixed pipes and Žs.
+    let swap = &pin.part_and_sequence;
+    if swap.contains('|') && super::pin_aux::needs_wide(swap, MAX_STRING_LEN + 1) {
+        let escaped = super::pin_aux::escape_swap_id_part(swap);
+        if crate::altium::unescape_pipe_stand_in(&escaped) != *swap {
+            return Err(AltiumError::InvalidParameter {
+                name: "pin.part_and_sequence".to_string(),
+                message: format!(
+                    "Pin '{}' part_and_sequence contains a pipe sequence that PinWideText \
+                     cannot store without changing it (SCHLIB-FORMAT.md §8.6)",
+                    pin.designator
+                ),
+            });
+        }
+    }
+    if pin.pair_swap_id.contains('|') {
+        return Err(AltiumError::InvalidParameter {
+            name: "pin.pair_swap_id".to_string(),
+            message: format!(
+                "Pin '{}' pair_swap_id contains '|', which ends the value Altium stores it in",
+                pin.designator
+            ),
+        });
+    }
+    for (field, functions) in [
+        ("functions", &pin.functions),
+        ("selected_functions", &pin.selected_functions),
+    ] {
+        if let Some(function) = functions.iter().find(|f| f.contains('|')) {
+            return Err(AltiumError::InvalidParameter {
+                name: format!("pin.{field}"),
+                message: format!(
+                    "Pin '{}' {field} '{function}' contains '|', which Altium cannot store in a function name",
+                    pin.designator
+                ),
+            });
+        }
+    }
+    Ok(())
+}
 
+/// Check a pin before a backup or a write. Return the two ANSI-only fields
+/// in their wire form so the writer uses exactly the bytes checked here.
+pub(super) fn check_pin_fields(
+    pin: &Pin,
+) -> crate::altium::error::AltiumResult<(Vec<u8>, Vec<u8>)> {
+    use crate::altium::error::AltiumError;
+
+    const MAX_STRING_LEN: usize = super::pin_aux::MAX_PIN_STRING_CHARS;
     // Coordinates and length are 32-bit counts of 1/100 000 unit in Altium
     // (`SCHLIB-FORMAT.md` §14.2): keep them, with their fractions, within
     // ±21474 units.
@@ -154,11 +203,78 @@ pub(crate) fn write_binary_pin(
             });
         }
     }
+    if i16::try_from(pin.owner_part_id).is_err() {
+        return Err(AltiumError::InvalidParameter {
+            name: "pin.owner_part_id".to_string(),
+            message: format!(
+                "Pin '{}' owner_part_id {} exceeds i16 range (-32768 to 32767)",
+                pin.designator, pin.owner_part_id
+            ),
+        });
+    }
+    if u8::try_from(pin.owner_part_display_mode).is_err() {
+        return Err(AltiumError::InvalidParameter {
+            name: "pin.owner_part_display_mode".to_string(),
+            message: format!(
+                "Pin '{}' owner_part_display_mode {} must be in the range 0 to 255",
+                pin.designator, pin.owner_part_display_mode
+            ),
+        });
+    }
+    check_pin_delimiters(pin)?;
+    let encoding = crate::altium::current_ansi_encoding();
+    let encode = |field: &str, value: &str| {
+        let bytes = crate::altium::encode_ansi(value, encoding);
+        if bytes.len() > MAX_STRING_LEN {
+            return Err(AltiumError::InvalidParameter {
+                name: format!("pin.{field}"),
+                message: format!(
+                    "Pin '{}' {field} length {} exceeds maximum of {MAX_STRING_LEN} bytes",
+                    pin.designator,
+                    bytes.len(),
+                ),
+            });
+        }
+        // Use the reader's actual decoding rule. A substitution or a byte
+        // sequence read as UTF-8 would silently change this field on reload.
+        if crate::altium::decode_altium_text_in(&bytes, encoding) != value {
+            return Err(AltiumError::InvalidParameter {
+                name: format!("pin.{field}"),
+                message: format!(
+                    "Pin '{}' {field} cannot be stored losslessly in {} and has no wide form",
+                    pin.designator,
+                    encoding.name()
+                ),
+            });
+        }
+        Ok(bytes)
+    };
+    Ok((
+        encode("swap_id_group", &pin.swap_id_group)?,
+        encode("default_value", &pin.default_value)?,
+    ))
+}
 
-    // Strings are stored as Pascal short strings; validate the ENCODED byte
-    // length (what the u8 length prefix actually holds), not the UTF-8
-    // String length.
-    //
+/// Writes a binary pin record (type 1) to the output.
+///
+/// The name, designator, description and swap id part are cut to their
+/// first 254 characters, as Altium writes them, with the whole text in
+/// `PinWideText` (`SCHLIB-FORMAT.md` §7.3, §8.6).
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - Pin coordinates (x, y, length, with their `PinFrac` fractions) lie
+///   beyond ±21474 units (`SCHLIB-FORMAT.md` §14.2)
+/// - The owner part ID or display mode exceeds its binary field
+/// - A pin field cannot be written without changing its text
+#[allow(clippy::too_many_lines)] // Complex binary format requires detailed validation and encoding
+pub(crate) fn write_binary_pin(
+    data: &mut Vec<u8>,
+    pin: &Pin,
+) -> crate::altium::error::AltiumResult<()> {
+    let (swap_id_group, default_value) = check_pin_fields(pin)?;
+
     // The name is stored in the code page, `?` for a character it cannot
     // hold, with the `PinWideText` stream carrying it whole
     // (`manual/i18n5.SchLib`); a name a script authored keeps the UTF-8 bytes
@@ -172,27 +288,6 @@ pub(crate) fn write_binary_pin(
             }
         })
     };
-    // A string the record cannot hold faithfully goes whole into
-    // `PinWideText`, where a `|` would end the value: only the swap id part
-    // has a stand-in for it there (`SCHLIB-FORMAT.md` §8.6), so a name,
-    // designator or description that needs its wide form cannot hold one.
-    for (field, value, from) in [
-        ("name", &pin.name, MAX_STRING_LEN),
-        ("designator", &pin.designator, MAX_STRING_LEN),
-        ("description", &pin.description, MAX_STRING_LEN + 1),
-    ] {
-        if value.contains('|') && super::pin_aux::needs_wide(value, from) {
-            return Err(AltiumError::InvalidParameter {
-                name: format!("pin.{field}"),
-                message: format!(
-                    "Pin '{}' {field} contains '|' and is non-ASCII or {from}+ characters long: \
-                     its full text goes in PinWideText, which cannot hold a '|' in a {field} \
-                     (SCHLIB-FORMAT.md §8.6)",
-                    pin.designator
-                ),
-            });
-        }
-    }
     let name = identifier(&pin.name);
     let designator = identifier(&pin.designator);
     // The other strings are in the library's ANSI code page, the one the
@@ -200,24 +295,7 @@ pub(crate) fn write_binary_pin(
     let ansi =
         |value: &str| crate::altium::encode_ansi(value, crate::altium::current_ansi_encoding());
     let description = pin_field_bytes(&pin.description, ansi);
-    let swap_id_group = ansi(&pin.swap_id_group);
     let part_and_sequence = pin_field_bytes(&pin.part_and_sequence, ansi);
-    let default_value = ansi(&pin.default_value);
-    for (bytes, field) in [
-        (&swap_id_group, "swap_id_group"),
-        (&default_value, "default_value"),
-    ] {
-        if bytes.len() > MAX_STRING_LEN {
-            return Err(AltiumError::InvalidParameter {
-                name: format!("pin.{field}"),
-                message: format!(
-                    "Pin '{}' {field} length {} exceeds maximum of {MAX_STRING_LEN} bytes",
-                    pin.designator,
-                    bytes.len(),
-                ),
-            });
-        }
-    }
 
     let mut record = Vec::with_capacity(64);
 
@@ -228,15 +306,6 @@ pub(crate) fn write_binary_pin(
     record.push(0x00);
 
     // Owner part ID (2 bytes)
-    if pin.owner_part_id < I16_MIN || pin.owner_part_id > I16_MAX {
-        return Err(AltiumError::InvalidParameter {
-            name: "pin.owner_part_id".to_string(),
-            message: format!(
-                "Pin '{}' owner_part_id {} exceeds i16 range (±32767)",
-                pin.designator, pin.owner_part_id
-            ),
-        });
-    }
     #[allow(clippy::cast_possible_truncation)]
     let owner_part = pin.owner_part_id as i16;
     record.extend_from_slice(&owner_part.to_le_bytes());

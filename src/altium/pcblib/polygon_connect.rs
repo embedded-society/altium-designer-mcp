@@ -25,6 +25,17 @@ use crate::altium::bytes::read_i32_le as read_i32;
 /// Length of one entry.
 pub const ENTRY_LEN: usize = 30;
 
+/// v1.6.1 stamped N = 26 on a new pad but cut its block to 194 bytes
+/// before appending the override. Match only that complete, present entry.
+/// A genuine 202-byte base can have 30 at offset 194 in its delay field.
+pub(super) fn has_v161_pad_override(record: &[u8]) -> bool {
+    record.len() == 198 + ENTRY_LEN
+        && read_i32(record, 172) == Some(26)
+        && read_i32(record, 176) == Some(1)
+        && read_i32(record, 194) == Some(30)
+        && record.get(202) == Some(&1)
+}
+
 /// Where a record keeps its entries.
 pub struct Layout {
     /// Offset of the `i32` entry count.
@@ -44,6 +55,9 @@ impl Layout {
     /// offset for a via.
     fn size_at(&self, record: &[u8]) -> usize {
         self.extension_at.map_or(self.size_at, |at| {
+            if has_v161_pad_override(record) {
+                return self.size_at;
+            }
             read_i32(record, at)
                 .and_then(|n| usize::try_from(n).ok())
                 .filter(|n| (4..=64).contains(n))

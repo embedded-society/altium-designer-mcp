@@ -87,12 +87,12 @@ pub fn parse_model_data_stream(data: &[u8]) -> ModelIndex {
 
         // The length includes the record's NUL (`PCBLIB-FORMAT.md` §6.4,
         // `PCBDOC-FORMAT.md` §3.2), so the next record starts right after
-        // it: a record of 256 or 512 bytes is followed by a length whose
-        // first byte is 0, which belongs to that length. Only a record that
-        // does not end in its NUL (builds of this crate before v0.1.0 counted
-        // the text alone and wrote the NUL after it) has a NUL left to skip.
+        // it. A following record of 256 or 512 bytes has a length whose
+        // first byte is 0. An empty record leaves that byte alone too.
+        // Builds before v0.1.0 counted only the text and wrote its NUL
+        // afterwards, so skip that NUL only if the last text byte is nonzero.
         offset += record_len;
-        if raw.last() != Some(&0) && data.get(offset) == Some(&0) {
+        if raw.last().is_some_and(|&byte| byte != 0) && data.get(offset) == Some(&0) {
             offset += 1;
         }
 
@@ -230,10 +230,9 @@ mod tests {
         });
     }
 
-    /// A record whose length (NUL included) is a multiple of 256 is followed
-    /// by a length prefix whose first byte is 0. Framing by the prefix alone
-    /// (`PCBLIB-FORMAT.md` §6.4) reads both records; skipping a "spare" NUL
-    /// after the first record would eat that byte and lose every later model.
+    /// A record whose length (NUL included) is a multiple of 256 starts
+    /// with a zero byte. Skipping a "spare" NUL after the preceding record
+    /// would eat that byte and lose every later model.
     #[test]
     fn a_record_of_256_bytes_does_not_swallow_the_next_length() {
         fn record(id: &str, len: usize) -> Vec<u8> {
@@ -258,6 +257,16 @@ mod tests {
                 ids,
                 [(0, "{A}".into()), (1, "{B}".into()), (2, "{C}".into())],
                 "first record {len} bytes"
+            );
+            data.splice(..0, 0_u32.to_le_bytes());
+            let after_empty = parse_model_data_stream(&data);
+            assert_eq!(
+                after_empty
+                    .iter()
+                    .map(|r| (r.stream_index, r.id.as_str()))
+                    .collect::<Vec<_>>(),
+                [(1, "{A}"), (2, "{B}"), (3, "{C}")],
+                "empty record before {len} bytes"
             );
         }
     }

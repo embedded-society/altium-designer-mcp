@@ -326,6 +326,10 @@ impl McpServer {
 
         // Only write if something was deleted (and not dry-run)
         if deleted_count > 0 && !dry_run {
+            if let Err(e) = library.check_pin_fields() {
+                return ToolCallResult::error(e);
+            }
+
             // Create backup before destructive operation
             if let Err(e) = Self::create_backup(filepath) {
                 let result = json!({
@@ -933,6 +937,11 @@ impl McpServer {
         };
 
         if format == "json" {
+            if let Err(e) = library.ensure_complete() {
+                return ToolCallResult::error(format!(
+                    "Cannot export a partial PcbLib as JSON. {e}"
+                ));
+            }
             // Full JSON export
             let footprints: Vec<Value> = library
                 .iter()
@@ -1009,7 +1018,7 @@ impl McpServer {
 
             let csv_content = csv_lines.join("\n");
 
-            let result = json!({
+            let mut result = json!({
                 "status": "success",
                 "filepath": filepath,
                 "file_type": "PcbLib",
@@ -1017,7 +1026,7 @@ impl McpServer {
                 "component_count": library.len(),
                 "csv": csv_content,
             });
-
+            super::mark_partial_pcblib(&library, &mut result);
             ToolCallResult::text(serde_json::to_string_pretty(&result).unwrap())
         }
     }
@@ -1485,10 +1494,11 @@ impl McpServer {
             // Parse symbol via serde
             match serde_json::from_value::<Symbol>(sym_json.clone()) {
                 Ok(mut symbol) => {
-                    // The pins take the step write_schlib's take, so the
-                    // same pin JSON writes the same pin.
+                    // Apply the same pin checks and storage bits as write_schlib.
                     for pin in &mut symbol.pins {
-                        Self::normalise_schlib_pin(pin);
+                        if let Err(e) = Self::normalise_schlib_pin(pin) {
+                            return ToolCallResult::error(format!("Symbol {idx} ('{name}'): {e}"));
+                        }
                     }
                     // Range-validate fresh geometry (validate_symbol_json only
                     // checks presence; serde bypasses the create validators).

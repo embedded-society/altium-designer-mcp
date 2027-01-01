@@ -1075,6 +1075,12 @@ fn encode_pad_geometry(pad: &Pad) -> Vec<u8> {
     // pad stays 194 bytes (133-byte tail), a from-scratch pad keeps the
     // 202-byte template layout.
     block.extend_from_slice(&build_pad_extended_tail(pad));
+    if polygon_connect::has_v161_pad_override(&block) {
+        // Restore the actual base length, then use the usual conversion
+        // to reinstate the missing delay before editing or clearing the entry.
+        block[172..176].copy_from_slice(&18_u32.to_le_bytes());
+        convert_pad_extension(&mut block, 26);
+    }
     polygon_connect::write(
         &mut block,
         &polygon_connect::PAD,

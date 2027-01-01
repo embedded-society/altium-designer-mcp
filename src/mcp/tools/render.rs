@@ -63,14 +63,14 @@ impl McpServer {
         // Render the footprint
         let ascii_art = Self::render_footprint_ascii(footprint, scale, max_width, max_height);
 
-        let result = json!({
+        let mut result = json!({
             "status": "success",
             "filepath": filepath,
             "component_name": component_name,
             "scale": scale,
             "render": ascii_art,
         });
-
+        super::mark_partial_pcblib(&library, &mut result);
         ToolCallResult::text(serde_json::to_string_pretty(&result).unwrap())
     }
 

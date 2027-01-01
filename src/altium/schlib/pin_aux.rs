@@ -594,6 +594,12 @@ pub(super) fn needs_wide(value: &str, from: usize) -> bool {
     !value.is_ascii() || value.chars().count() >= from
 }
 
+/// In `SWAPIDPART` a pipe becomes `Ž` and a literal `Ž` doubles
+/// (`SCHLIB-FORMAT.md` §8.6, `SCHDOC-FORMAT.md` §4.7).
+pub(super) fn escape_swap_id_part(value: &str) -> String {
+    value.replace('Ž', "ŽŽ").replace('|', "Ž")
+}
+
 /// The pin's `PinWideText` entry (`SCHLIB-FORMAT.md` §8.6): the full text of
 /// each string the binary record cannot hold faithfully — longer than 254
 /// characters, or outside ASCII — under `NAME`, `DESIG`, `DESCRIPTION` and
@@ -621,10 +627,7 @@ fn wide_text_entry(p: &Pin) -> Option<Vec<u8>> {
         if needs_wide(value, MAX_PIN_STRING_CHARS + 1) {
             block.push_str(key);
             if key == "|SWAPIDPART=" {
-                // A pipe would end the value: the swap id part stores it as
-                // the stand-in `Ž` (`SCHLIB-FORMAT.md` §8.6), a real `Ž`
-                // doubled (`SCHDOC-FORMAT.md` §4.7).
-                block.push_str(&value.replace('Ž', "ŽŽ").replace('|', "Ž"));
+                block.push_str(&escape_swap_id_part(value));
             } else {
                 block.push_str(value);
             }

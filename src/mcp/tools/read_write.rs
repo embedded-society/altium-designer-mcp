@@ -975,6 +975,10 @@ impl McpServer {
             library.add(symbol);
         }
 
+        if let Err(e) = library.check_pin_fields() {
+            return ToolCallResult::error(e);
+        }
+
         // Create backup before destructive operation (if file exists)
         if let Err(e) = Self::create_backup(filepath) {
             return ToolCallResult::error(e);
@@ -1406,12 +1410,13 @@ impl McpServer {
 
         match PcbLib::open(filepath) {
             Ok(library) => {
-                let result = json!({
+                let mut result = json!({
                     "status": "success",
                     "filepath": filepath,
                     "pairs": library.layer_pairs(),
                     "mechanical_layers": library.mechanical_layers(),
                 });
+                super::mark_partial_pcblib(&library, &mut result);
                 ToolCallResult::text(serde_json::to_string_pretty(&result).unwrap())
             }
             Err(e) => {
@@ -1524,7 +1529,7 @@ impl McpServer {
                     })
                 };
 
-                let result = json!({
+                let mut result = json!({
                     "status": "success",
                     "filepath": filepath,
                     "file_type": "PcbLib",
@@ -1537,7 +1542,7 @@ impl McpServer {
                         "layers_used": layers_used
                     }
                 });
-
+                super::mark_partial_pcblib(&library, &mut result);
                 ToolCallResult::text(serde_json::to_string_pretty(&result).unwrap())
             }
             Err(e) => {

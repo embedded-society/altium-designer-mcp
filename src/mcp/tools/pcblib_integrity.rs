@@ -33,6 +33,21 @@ fn partial_library(dir: &std::path::Path) -> std::path::PathBuf {
 }
 
 #[test]
+fn empty_model_index_cannot_rule_out_references_in_an_incomplete_read() {
+    let dir = test_temp_dir();
+    let server = create_test_server(dir.path());
+    let file = partial_library(dir.path());
+    let result = server.call_extract_step_model(&json!({"filepath": file, "mode": "list"}));
+    assert!(result.is_error);
+    let details = parse_result_json(&result);
+    assert!(details["read_warnings"][0]
+        .as_str()
+        .unwrap()
+        .contains("Header"));
+    assert!(details["note"].as_str().unwrap().contains("partly read"));
+}
+
+#[test]
 fn partial_pcblib_reads_say_so_and_validation_explains_the_omission() {
     let dir = test_temp_dir();
     let server = create_test_server(dir.path());
@@ -41,7 +56,21 @@ fn partial_pcblib_reads_say_so_and_validation_explains_the_omission() {
     let read = parse_result_json(&server.call_read_pcblib(&json!({ "filepath": file })));
     assert_eq!(read["footprints"][0]["pads"].as_array().unwrap().len(), 2);
     let list = parse_result_json(&server.call_list_components(&json!({ "filepath": file })));
-    for result in [read, list] {
+    let args = json!({"filepath": file, "component_name":"H"});
+    let component = parse_result_json(&server.call_get_component(&args));
+    assert_eq!(component["component"]["pads"].as_array().unwrap().len(), 2);
+    for result in [
+        read,
+        list,
+        component,
+        parse_result_json(&server.call_render_footprint(&args)),
+        parse_result_json(&server.call_get_layer_pairs(&args)),
+        parse_result_json(&server.call_component_exists(&json!({
+            "filepath": file, "component_names": ["H"]
+        }))),
+        parse_result_json(&McpServer::extract_pcblib_style(path)),
+        parse_result_json(&McpServer::export_pcblib(path, "csv", false)),
+    ] {
         assert_eq!(result["status"], "partial", "{result}");
         let warning = result["read_warnings"][0].as_str().unwrap();
         assert!(
@@ -49,12 +78,39 @@ fn partial_pcblib_reads_say_so_and_validation_explains_the_omission() {
             "{warning}"
         );
     }
+    let search = parse_result_json(&server.call_search_components(&json!({
+        "filepaths": [file], "pattern": "H"
+    })));
+    assert_eq!(search["status"], "partial");
+    assert_eq!(search["matches_found"], 1);
+    assert!(search["errors"][0].as_str().unwrap().contains("Header"));
     for validation in [
         parse_result_json(&McpServer::validate_pcblib(path)),
         McpServer::post_write_validation_pcblib(path).unwrap(),
     ] {
         assert_eq!(validation["status"], "invalid", "{validation}");
         assert_eq!(validation["issues"][0]["kind"], "incomplete_read");
+    }
+}
+
+#[test]
+fn incomplete_footprints_cannot_be_exported_as_backups_or_compared_as_equal() {
+    let dir = test_temp_dir();
+    let file = partial_library(dir.path());
+    let path = file.to_str().unwrap();
+    let clean = dir.path().join("Clean.PcbLib");
+    create_test_pcblib(&clean);
+    let other = clean.to_str().unwrap();
+    for result in [
+        McpServer::export_pcblib(path, "json", false),
+        McpServer::export_pcblib(path, "json", true),
+        McpServer::diff_pcblibs(path, other),
+        McpServer::diff_pcblibs(other, path),
+        McpServer::compare_footprints(path, "H", other, "CHIP_0402", true, 0.001),
+        McpServer::compare_footprints(other, "CHIP_0402", path, "H", false, 0.001),
+    ] {
+        let text = get_result_text(&result);
+        assert!(result.is_error && text.contains("Header"), "{text}");
     }
 }
 

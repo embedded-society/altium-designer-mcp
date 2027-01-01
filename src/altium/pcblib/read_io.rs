@@ -1299,6 +1299,67 @@ mod tests {
         data
     }
 
+    /// v1.6.1 put the entry size at 194 even on a pad marked N = 26.
+    /// A genuine 202-byte base can have the same four bytes there as part
+    /// of its delay. Both overrides must survive an unrelated append.
+    #[test]
+    fn a_v161_pad_override_is_repaired_without_moving_a_current_one() {
+        use crate::altium::framing::read_block;
+        use crate::altium::pcblib::{Footprint, Pad, PolygonConnect, PowerPlaneConnectStyle};
+        use std::io::Cursor;
+
+        let mut fp = Footprint::new("P");
+        let mut pad = Pad::smd("1", 0.0, 0.0, 1.0, 1.0);
+        pad.polygon_connect = Some(PolygonConnect {
+            style: PowerPlaneConnectStyle::Direct,
+            ..PolygonConnect::default()
+        });
+        fp.add_pad(pad);
+        fp.add_pad(Pad::smd("2", 2.0, 0.0, 1.0, 1.0));
+        let mut lib = PcbLib::new();
+        lib.add(fp);
+        let bytes = written(&mut lib);
+        let data = stream_of(&bytes, "/P/Data");
+        let mut prefix = read_block(&data, 0).unwrap().1 + 1; // name and pad type
+        for _ in 0..4 {
+            prefix = read_block(&data, prefix).unwrap().1;
+        }
+        assert_eq!(read_block(&data, prefix).unwrap().0.len(), 236);
+        let start = prefix + 4;
+        for legacy in [true, false] {
+            let mut input = data.clone();
+            input[start + 180..start + 184].copy_from_slice(&1.5_f32.to_le_bytes());
+            input[start + 194..start + 202].copy_from_slice(&1.5_f64.to_le_bytes());
+            input[start + 222] = 0x7d; // unmodelled entry byte
+            if !legacy {
+                input[start + 194..start + 198].copy_from_slice(&30_u32.to_le_bytes());
+            }
+            let expected = input[start + 172..start + 236].to_vec();
+            if legacy {
+                input.drain(start + 194..start + 202);
+                input[prefix..start].copy_from_slice(&228_u32.to_le_bytes());
+            }
+            let file = with_stream(bytes.clone(), "/P/Data", &input);
+            let mut back = PcbLib::read(Cursor::new(file)).unwrap();
+            let pads = &back.get("P").unwrap().pads;
+            assert_eq!(pads.len(), 2);
+            assert_eq!(pads[1].polygon_connect, None);
+            let connect = pads[0].polygon_connect.expect("override");
+            assert_eq!(connect.style, PowerPlaneConnectStyle::Direct);
+
+            back.add(Footprint::new("OTHER"));
+            let saved = written(&mut back);
+            let stream = stream_of(&saved, "/P/Data");
+            let block = read_block(&stream, prefix).unwrap().0;
+            assert_eq!(&block[172..], expected, "legacy = {legacy}");
+            let reread = PcbLib::read(Cursor::new(saved)).unwrap();
+            assert_eq!(
+                reread.get("P").unwrap().pads[0].polygon_connect,
+                Some(connect)
+            );
+        }
+    }
+
     /// A region of 8 000 vertices has a block of about 128 000 bytes. Every
     /// block is sized from its own prefix (`PCBLIB-FORMAT.md` §1.4, §8.1), so
     /// the region and the track after it read back whole.

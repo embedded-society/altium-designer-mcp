@@ -529,6 +529,7 @@ impl Persist for crate::altium::PcbLib {
 
 impl Persist for crate::altium::SchLib {
     fn check_record_text(&self) -> Result<(), String> {
+        self.check_pin_fields()?;
         self.iter()
             .try_for_each(crate::altium::schlib::Symbol::check_record_text)
     }

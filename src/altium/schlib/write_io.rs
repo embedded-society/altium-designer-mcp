@@ -13,16 +13,31 @@ impl SchLib {
     ///
     /// Returns an error if the read was incomplete or the library cannot be written.
     pub fn write<W: Read + Write + Seek>(&self, writer: W) -> AltiumResult<()> {
+        self.with_library_encoding(|| self.write_scoped(writer))
+    }
+
+    /// Check every pin in the destination code page before making a backup.
+    pub(crate) fn check_pin_fields(&self) -> Result<(), String> {
+        self.with_library_encoding(|| {
+            for symbol in self.iter() {
+                for pin in &symbol.pins {
+                    writer::check_pin_fields(pin)
+                        .map_err(|e| format!("Symbol '{}': {e}", symbol.name))?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn with_library_encoding<T>(&self, action: impl FnOnce() -> T) -> T {
         // ANSI text goes back in the code page the library was read in
         // (`SCHLIB-FORMAT.md` §3.3).
         match self
             .ansi_code_page
             .and_then(crate::altium::ansi_encoding_for)
         {
-            Some(encoding) => {
-                crate::altium::with_ansi_encoding(encoding, || self.write_scoped(writer))
-            }
-            None => self.write_scoped(writer),
+            Some(encoding) => crate::altium::with_ansi_encoding(encoding, action),
+            None => action(),
         }
     }
 

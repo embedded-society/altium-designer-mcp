@@ -60,7 +60,7 @@ pub const DOCUMENT_KINDS: &[&str] = &["schlib", "pcblib", "ckt", "mdl", "lib", "
 /// and is written absolute, as Altium writes it (§7.4).
 #[must_use]
 pub fn relative_to_libpkg(libpkg_path: &Path, document: &str) -> String {
-    let target = normalise(document);
+    let target = host_path_text(Path::new(document));
     if root_of(&target).is_none() {
         // Already relative to the package folder (`PRJPCB-FORMAT.md` §7.2).
         return join(&segments(&target));
@@ -87,18 +87,17 @@ pub fn build_libpkg(libpkg_path: &Path, documents: &[String]) -> String {
 
 /// The package's document list as it is written.
 ///
-/// Each document's path is relative to the package, in the given order, a
-/// document listed again
-/// (the same path after relativisation, compared without regard to case as
-/// Windows does) dropped (`LIBPKG-FORMAT.md` §6.3: a writer MUST NOT list a
-/// document twice).
+/// Keep the first spelling of each document in the given order. Resolve
+/// links for comparison and ignore case as Windows does
+/// (`LIBPKG-FORMAT.md` §6.3: a writer MUST NOT list a document twice).
 #[must_use]
 pub fn package_documents(libpkg_path: &Path, documents: &[String]) -> Vec<String> {
+    let base = package_folder(libpkg_path);
     let mut seen = std::collections::HashSet::new();
     documents
         .iter()
         .map(|doc| relative_to_libpkg(libpkg_path, doc))
-        .filter(|rel| seen.insert(rel.to_lowercase()))
+        .filter(|rel| seen.insert(document_key(&base, rel)))
         .collect()
 }
 
@@ -113,9 +112,9 @@ pub fn encode_libpkg(text: &str) -> Vec<u8> {
     out
 }
 
-/// Decodes an existing `.LibPkg` as `PRJPCB-FORMAT.md` §2.2 specifies: UTF-8
-/// when the BOM is present; without it UTF-8 when the bytes are valid UTF-8,
-/// else Windows-1252 (the Western ANSI code page).
+/// Decodes an existing `.LibPkg` as UTF-8 (`PRJPCB-FORMAT.md` §2.2).
+/// For a file without a BOM whose bytes are invalid UTF-8, fall back
+/// to the configured ANSI code page.
 ///
 /// # Errors
 ///
@@ -133,12 +132,7 @@ pub fn decode_libpkg(bytes: &[u8]) -> Result<String, String> {
         });
     }
     Ok(std::str::from_utf8(bytes).map_or_else(
-        |_| {
-            encoding_rs::WINDOWS_1252
-                .decode_without_bom_handling(bytes)
-                .0
-                .into_owned()
-        },
+        |_| crate::altium::decode_ansi(bytes, crate::altium::current_ansi_encoding()),
         str::to_string,
     ))
 }
@@ -172,15 +166,15 @@ pub fn looks_like_libpkg(text: &str) -> bool {
 pub fn update_libpkg(existing: &str, libpkg_path: &Path, documents: &[String]) -> String {
     let sections = parse_sections(existing);
     let new_docs = package_documents(libpkg_path, documents);
+    let base = package_folder(libpkg_path);
 
     // The first section of each old document, by its path folded for
     // comparison; later duplicates are dropped as Altium does (§6.3).
     let mut by_path: std::collections::HashMap<String, &Section> = std::collections::HashMap::new();
     for section in sections.iter().filter(|s| s.is_document()) {
         if let Some(path) = section.value("DocumentPath") {
-            by_path
-                .entry(relative_to_libpkg(libpkg_path, path).to_lowercase())
-                .or_insert(section);
+            let rel = relative_to_libpkg(libpkg_path, path);
+            by_path.entry(document_key(&base, &rel)).or_insert(section);
         }
     }
     let document_sections: Vec<Vec<String>> = new_docs
@@ -189,7 +183,7 @@ pub fn update_libpkg(existing: &str, libpkg_path: &Path, documents: &[String]) -
         .map(|(i, rel)| {
             let mut lines = vec![format!("[Document{}]", i + 1)];
             let path_line = format!("DocumentPath={rel}");
-            match by_path.get(&rel.to_lowercase()) {
+            match by_path.get(&document_key(&base, rel)) {
                 Some(old) => {
                     let mut placed = false;
                     for line in &old.lines {
@@ -390,13 +384,38 @@ fn host_path_text(path: &Path) -> String {
         .map_or_else(|| text.clone(), str::to_string)
 }
 
-/// An existing file or folder's canonical absolute path, Windows-style.
-fn absolute_existing(path: &str) -> Option<String> {
-    let host = PathBuf::from(path);
-    if !host.exists() {
+/// Convert Altium separators before filesystem lookups. A Windows drive
+/// or UNC share has no native equivalent on Unix, so keep it lexical.
+fn native_path(path: &str) -> Option<PathBuf> {
+    if cfg!(not(windows)) && root_of(path).is_some_and(|root| root != "\\") {
         return None;
     }
-    host.canonicalize().ok().map(|p| host_path_text(&p))
+    Some(PathBuf::from(
+        path.replace('\\', std::path::MAIN_SEPARATOR_STR),
+    ))
+}
+
+/// Canonicalise the document or, if it is yet to be created, its folder.
+fn absolute_existing(path: &str) -> Option<String> {
+    let host = native_path(path)?;
+    let resolved = host
+        .canonicalize()
+        .ok()
+        .or_else(|| Some(host.parent()?.canonicalize().ok()?.join(host.file_name()?)))?;
+    Some(host_path_text(&resolved))
+}
+
+/// Match a relative path through a linked folder to the same file supplied
+/// as an absolute path, without changing the spelling written to the package.
+/// Other roots are already absolute. Foreign paths stay lexical.
+fn document_key(base: &str, rel: &str) -> String {
+    if root_of(rel).is_none() {
+        let path = format!(r"{}\{rel}", base.trim_end_matches('\\'));
+        if let Some(target) = absolute_existing(&path) {
+            return relative_path(base, &target).to_lowercase();
+        }
+    }
+    rel.to_lowercase()
 }
 
 /// The folder holding the package, absolute where it can be made so: through
@@ -404,16 +423,21 @@ fn absolute_existing(path: &str) -> Option<String> {
 /// symbolic link resolve), else the path's own folder when it is already a
 /// Windows absolute path, else made absolute against the working folder.
 fn package_folder(libpkg_path: &Path) -> String {
-    let full = normalise(&libpkg_path.to_string_lossy());
-    let folder = full.rfind('\\').map_or("", |i| &full[..i]).to_string();
-    let folder_or_cwd = if folder.is_empty() { "." } else { &folder };
-    if let Some(canonical) = absolute_existing(folder_or_cwd) {
-        return canonical;
-    }
-    if root_of(&folder).is_some() {
-        return folder;
-    }
-    std::path::absolute(folder_or_cwd).map_or(folder, |p| host_path_text(&p))
+    let mut full = host_path_text(libpkg_path);
+    let Some(package) = native_path(&full) else {
+        // Keep the separator of a drive root even for a foreign path.
+        if let Some(i) = full.rfind('\\') {
+            full.truncate(i + 1);
+        }
+        return full;
+    };
+    // Path::parent keeps the root separator. A bare C: on Windows
+    // resolves against the working directory on that drive.
+    let folder = crate::util::parent_dir(&package).unwrap_or_else(|| Path::new("."));
+    let resolved = folder
+        .canonicalize()
+        .or_else(|_| std::path::absolute(folder));
+    host_path_text(resolved.as_deref().unwrap_or(folder))
 }
 
 /// Relativizes the absolute `target` against the absolute folder `base`.
@@ -521,6 +545,77 @@ mod tests {
     }
 
     #[test]
+    fn a_package_in_the_drive_root_keeps_its_neighbours() {
+        let pkg = Path::new(r"C:\Test.LibPkg");
+        assert_eq!(package_folder(pkg), r"C:\");
+        assert_eq!(relative_to_libpkg(pkg, r"C:\A.SchLib"), "A.SchLib");
+        assert_eq!(relative_to_libpkg(pkg, r"C:\lib\B.PcbLib"), r"lib\B.PcbLib");
+        assert_eq!(
+            relative_to_libpkg(pkg, r"\\?\C:\lib\B.PcbLib"),
+            r"lib\B.PcbLib"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_package_folders_keep_document_settings() {
+        assert_eq!(
+            relative_to_libpkg(Path::new("/P.LibPkg"), "/A.SchLib"),
+            "A.SchLib"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("tree").join("libraries");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let doc = real.join("A.SchLib");
+        std::fs::write(&doc, b"sample").unwrap();
+        let pkg = link.join("P.LibPkg");
+        assert_eq!(relative_to_libpkg(&pkg, &doc.to_string_lossy()), "A.SchLib");
+        let new = link.join("Later.PcbLib");
+        assert_eq!(
+            relative_to_libpkg(&pkg, &new.to_string_lossy()),
+            "Later.PcbLib"
+        );
+        let existing = format!(
+            "[Design]\r\nVersion=1.0\r\n\r\n[Document1]\r\nDocumentPath={}\r\nDocumentUniqueId=ABCDEFGH\r\n",
+            doc.display()
+        );
+        let text = update_libpkg(&existing, &pkg, &["A.SchLib".to_string()]);
+        assert!(text.contains("DocumentPath=A.SchLib\r\nDocumentUniqueId=ABCDEFGH\r\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_inside_the_package_folder_match_absolute_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("P.LibPkg");
+        let real = dir.path().join("libraries");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, dir.path().join("linked")).unwrap();
+        std::fs::write(real.join("A.SchLib"), b"sample").unwrap();
+
+        // The second document has yet to be created. Its folder still resolves.
+        for name in ["A.SchLib", "Later.PcbLib"] {
+            let link = format!(r"linked\{name}");
+            let absolute = real.join(name).to_string_lossy().into_owned();
+            let existing = format!(
+                "[Design]\r\nVersion=1.0\r\n\r\n[Document1]\r\nDocumentPath={link}\r\nDocumentUniqueId=ABCDEFGH\r\n"
+            );
+            let text = update_libpkg(&existing, &pkg, &[absolute.clone(), link.clone()]);
+            assert!(text.contains(&format!(
+                "DocumentPath=libraries\\{name}\r\nDocumentUniqueId=ABCDEFGH\r\n"
+            )));
+            assert!(!text.contains("[Document2]"));
+            let linked = update_libpkg(&text, &pkg, &[link.clone(), absolute]);
+            assert!(linked.contains(&format!(
+                "DocumentPath={link}\r\nDocumentUniqueId=ABCDEFGH\r\n"
+            )));
+            assert!(!linked.contains("[Document2]"));
+        }
+    }
+
+    #[test]
     fn build_has_design_and_documents() {
         let pkg = Path::new(r"C:\lib\TestLib.LibPkg");
         let docs = vec![
@@ -552,6 +647,19 @@ mod tests {
         assert_eq!(package_documents(pkg, &docs), ["A.SchLib", "B.PcbLib"]);
         let text = build_libpkg(pkg, &docs);
         assert!(!text.contains("[Document3]"), "{text}");
+    }
+
+    #[test]
+    fn updating_a_bomless_package_honours_the_configured_ansi_page() {
+        let original = b"[Design]\r\nVersion=1.0\r\n\r\n[Document1]\r\n\
+                         DocumentPath=\xC8ip.SchLib\r\nDocumentUniqueId=ABCDEFGH\r\nNote=\xC8ip\r\n\r\n";
+        let decoded = crate::altium::with_ansi_encoding(encoding_rs::WINDOWS_1250, || {
+            decode_libpkg(original).unwrap()
+        });
+        let updated = update_libpkg(&decoded, Path::new("P.LibPkg"), &["Čip.SchLib".to_string()]);
+        assert!(updated
+            .contains("DocumentPath=Čip.SchLib\r\nDocumentUniqueId=ABCDEFGH\r\nNote=Čip\r\n"));
+        assert_eq!(decode_libpkg(&encode_libpkg(&updated)).unwrap(), updated);
     }
 
     #[test]

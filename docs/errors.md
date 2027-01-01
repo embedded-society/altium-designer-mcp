@@ -240,8 +240,12 @@ raw (an alias name) and every PcbLib text field — the PCB editor writes a `|` 
 reads the text back cut (measured in AD24; `scripts/samples/manual/pipe.PcbLib`) — is refused by
 field: `Symbol 'X' aliases[] contains '|', the separator of Altium's record format, which cannot
 hold it (Altium's own schematic editor stores it as '¦', U+00A6 — send that character if it is
-what you mean)`. Strings kept in binary fields — a pad designator, a PCB text's string, a pin's
-name and designator — may carry one.
+what you mean)`. A pad designator or a PCB text string can contain a pipe.
+
+Short ASCII pin names, designators and descriptions can also contain a pipe.
+The SchLib writer refuses a pipe in these fields when their full text needs
+`PinWideText`. This applies to any non-ASCII text, names and designators of
+254 characters or more, and descriptions of 255 characters or more.
 
 ### Component Names Are Case-Insensitive
 

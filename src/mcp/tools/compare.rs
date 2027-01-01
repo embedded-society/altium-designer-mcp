@@ -225,11 +225,11 @@ impl McpServer {
         use crate::altium::PcbLib;
 
         // Read libraries
-        let lib_a = match PcbLib::open(filepath_a) {
+        let lib_a = match PcbLib::open_complete(filepath_a) {
             Ok(lib) => lib,
             Err(e) => return ToolCallResult::error(format!("Failed to read '{filepath_a}': {e}")),
         };
-        let lib_b = match PcbLib::open(filepath_b) {
+        let lib_b = match PcbLib::open_complete(filepath_b) {
             Ok(lib) => lib,
             Err(e) => return ToolCallResult::error(format!("Failed to read '{filepath_b}': {e}")),
         };

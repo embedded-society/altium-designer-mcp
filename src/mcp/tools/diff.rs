@@ -213,7 +213,7 @@ impl McpServer {
         use std::collections::HashSet;
 
         // Read both libraries
-        let lib_a = match PcbLib::open(filepath_a) {
+        let lib_a = match PcbLib::open_complete(filepath_a) {
             Ok(lib) => lib,
             Err(e) => {
                 let result = json!({
@@ -224,7 +224,7 @@ impl McpServer {
             }
         };
 
-        let lib_b = match PcbLib::open(filepath_b) {
+        let lib_b = match PcbLib::open_complete(filepath_b) {
             Ok(lib) => lib,
             Err(e) => {
                 let result = json!({

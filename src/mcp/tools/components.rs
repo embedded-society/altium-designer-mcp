@@ -1411,6 +1411,10 @@ impl McpServer {
         // Perform the reordering
         let new_order = library.reorder(order);
 
+        if let Err(e) = library.check_pin_fields() {
+            return ToolCallResult::error(e);
+        }
+
         // Create backup before destructive operation
         if let Err(e) = Self::create_backup(filepath) {
             return ToolCallResult::error(e);

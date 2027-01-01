@@ -9,6 +9,18 @@ marked *unmodelled* rather than omitted.
 > **Note:** Cross-referenced against AltiumSharp, pyAltiumLib and Altium-authored sample libraries.
 > See [References](#references) for links.
 
+## Incomplete reads
+
+When a footprint contains more records than its `Header` declares, the reader
+shows the declared records. A truncated record also leaves only the preceding
+records available for inspection. Check `status` and `read_warnings` before
+using a result. A CSV summary, a single footprint or a rendered preview may
+show only part of the library. `validate_library` reports `incomplete_read`.
+
+The server refuses a JSON export, a comparison or an edit based on an
+incomplete read. For example, appending an unrelated footprint cannot
+silently discard a pad that lies beyond another footprint's declared count.
+
 ## File Structure
 
 PcbLib files are OLE Compound Documents (CFB format, **OLE v3 with 512-byte sectors**) containing:
@@ -539,6 +551,12 @@ Several primitives carry a derived 32-bit "v7 saved layer id" alongside the laye
 | 37 / 38 (solder) | `0x0103000A` / `0x0103000B` |
 | 55 / 56 / 73 | `0x0103000C` / `0x0103000D` / `0x0103000E` |
 | 74 (multi-layer) + fallback | `0x0103000F` |
+| 75-85 (special layers) | `0x01030010`-`0x0103001A` |
+
+Version 1.6.1 could write a special layer byte (75-85) alongside the V7 id for Multi-Layer.
+The reader gives that V7 id precedence. A track with byte 81 (Pad Hole Layer) and
+`0x0103000F` therefore reads as Multi-Layer, with 81 preserved in `raw_layer_id`.
+Check the intended layer against the original design before editing such a track.
 
 ## Common Header (13 bytes)
 
@@ -655,8 +673,11 @@ set, and a polygon-connect entry moves with the end of the block.
 | 142-157 | 16 | Identity GUID B (`identity_guid_b`; as GUID A) | yes |
 | 162-165 | 4 | Hole positive tolerance (i32; `0x7FFFFFFF` = unset) | yes |
 | 166-169 | 4 | Hole negative tolerance (i32; `0x7FFFFFFF` = unset) | yes |
-| 172 | 1 | Format marker (`0x1A` PcbLib / `0x12` PcbDoc) | template |
+| 172-175 | 4 | Extension length *N* (u32, 18 for AD24 or 26 for Altium Designer 26) | framing |
+| 176-179 | 4 | Polygon-connect entry count | framing |
+| 180-183 | 4 | Pad-to-die delay (f32) | replay |
 | 185 | 1 | Reserved marker (`0x03` in the from-scratch template; AD24 writes `0x01`, kept as read) | template / replay |
+| 194-201 | 8 | Pad-to-die delay (f64, only when *N* = 26) | replay or conversion |
 
 All remaining bytes of the tail are reserved / cache values replayed verbatim — from `raw_tail`
 for a read pad, from the template for one built from scratch.
@@ -670,7 +691,14 @@ entry size of 30, making the block 228 bytes long; a pad with the box unticked c
 neither the size nor the entry, and takes the style from the design rules. A via keeps the
 same entry the same way, at other offsets (see [Via](#via-0x03)). The bytes
 @67-85 above are the *power-plane* connection and do not change with this box.
-Established by `manual/thermal_relief.PcbLib`, seven pads that each change one or two settings:
+
+Version 1.6.1 could write *N* = 26 but place a single override after only 194 bytes.
+The reader recognises this 228-byte block by the count of one, the entry size of 30
+at offset 194 and the present flag at 202. On rewrite the writer restores the missing
+eight-byte delay from the single-precision value at 180 and moves the entry size to 202.
+
+The seven pads in `manual/thermal_relief.PcbLib` establish the AD24 offsets below.
+Each changes one or two settings.
 
 | Offset | Size | Field | Modelled (`polygon_connect`) |
 |--------|------|-------|------------------------------|

@@ -58,6 +58,19 @@ impl McpServer {
             }
         };
 
+        // A skipped component body can hide a model reference. The other
+        // modes get their models directly from the independent model index.
+        if mode == "extract_by_footprint" && !library.read_warnings().is_empty() {
+            let result = json!({
+                "status": "error",
+                "filepath": filepath,
+                "footprint": footprint_name,
+                "error": "Cannot determine all STEP model references from an incomplete PcbLib.",
+                "read_warnings": library.read_warnings(),
+            });
+            return ToolCallResult::error(serde_json::to_string_pretty(&result).unwrap());
+        }
+
         // Get all embedded models
         let models: Vec<_> = library.models().collect();
 
@@ -103,7 +116,12 @@ impl McpServer {
                 result["note"] = json!("Component bodies reference model IDs, but the corresponding model data was not found in /Library/Models/. The models may have been removed or the library may be using external references.");
             }
 
-            if external_refs.is_empty() && component_body_refs.is_empty() {
+            if !library.read_warnings().is_empty() {
+                result["read_warnings"] = json!(library.read_warnings());
+                result["note"] = json!(
+                    "The library was only partly read. Some model references may be missing."
+                );
+            } else if external_refs.is_empty() && component_body_refs.is_empty() {
                 result["note"] = json!("No 3D model references of any kind found in this library.");
             }
 
@@ -991,11 +1009,7 @@ mod tests {
             );
         }
 
-        #[test]
-        fn extract_by_footprint_multiple_models_lists() {
-            let dir = test_temp_dir();
-            let server = create_test_server(dir.path());
-            let path = dir.path().join("Multi.PcbLib");
+        fn create_two_body_pcblib(path: &std::path::Path) {
             let mut lib = PcbLib::new();
             let mut fp = Footprint::new("QFN16");
             fp.add_pad(Pad::smd("1", -1.0, 0.0, 0.3, 0.8));
@@ -1012,7 +1026,15 @@ mod tests {
                 "modelB.step",
                 MODEL_B_DATA.to_vec(),
             ));
-            lib.save(&path).unwrap();
+            lib.save(path).unwrap();
+        }
+
+        #[test]
+        fn extract_by_footprint_multiple_models_lists() {
+            let dir = test_temp_dir();
+            let server = create_test_server(dir.path());
+            let path = dir.path().join("Multi.PcbLib");
+            create_two_body_pcblib(&path);
 
             let r = server.call_extract_step_model(&json!({
                 "filepath": path.to_string_lossy(),
@@ -1023,6 +1045,38 @@ mod tests {
             let p = parse_result_json(&r);
             assert_eq!(p["status"], "list");
             assert_eq!(p["model_count"], 2);
+        }
+
+        #[test]
+        fn extract_by_footprint_refuses_a_body_beyond_the_header_count() {
+            let dir = test_temp_dir();
+            let server = create_test_server(dir.path());
+            let path = dir.path().join("Partial.PcbLib");
+            let out = dir.path().join("models");
+            create_two_body_pcblib(&path);
+            // Count the pad and first body only. Extracting that one model
+            // would leave the caller with an incomplete set.
+            let mut cfb = cfb::open_rw(&path).unwrap();
+            crate::altium::write_stream(&mut cfb, "QFN16/Header", &2u32.to_le_bytes()).unwrap();
+            drop(cfb);
+
+            let result = server.call_extract_step_model(&json!({
+                "filepath": path,
+                "mode": "extract_by_footprint",
+                "footprint_name": "QFN16",
+                "output_path": out,
+            }));
+            assert!(result.is_error, "{}", get_result_text(&result));
+            let details = parse_result_json(&result);
+            let warning = details["read_warnings"][0].as_str().unwrap();
+            assert!(
+                warning.contains("QFN16") && warning.contains("Header"),
+                "{warning}"
+            );
+            assert!(!out.exists());
+
+            let list = server.call_extract_step_model(&json!({"filepath": path, "mode": "list"}));
+            assert_eq!(parse_result_json(&list)["total_count"], 2);
         }
 
         #[test]

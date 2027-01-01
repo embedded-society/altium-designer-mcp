@@ -2791,25 +2791,31 @@ impl McpServer {
     #[allow(clippy::too_many_lines)] // Pin parsing with symbol attributes requires many lines
     pub(crate) fn parse_schlib_pin(json: &Value) -> Result<crate::altium::schlib::Pin, String> {
         use crate::altium::schlib::{
-            Pin, PinElectricalType, PinOrientation, PinSymbol, PinTextSettings,
+            Pin, PinElectricalType, PinFrac, PinOrientation, PinSymbol, PinTextSettings,
         };
 
         let designator = json
             .get("designator")
             .and_then(Value::as_str)
             .ok_or("Pin is missing its 'designator' string")?;
-        let name = json
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or(designator);
+        let pin_field = |key: &str| format!("Pin '{designator}' {key}");
+        let text = |key: &str, default: &str| match json.get(key) {
+            None | Some(Value::Null) => Ok(default.to_string()),
+            Some(Value::String(value)) => Ok(value.clone()),
+            Some(other) => Err(format!("{} must be a string, got {other}", pin_field(key))),
+        };
+        let name = text("name", designator)?;
         let integer = |key: &str| {
             json_i32(json, key)
                 .ok_or_else(|| format!("Pin '{designator}' is missing an integer '{key}'"))
         };
         let x = integer("x")?;
         let y = integer("y")?;
-        let length = json_i32(json, "length").unwrap_or(10);
-        let pin_field = |key: &str| format!("Pin '{designator}' {key}");
+        let optional_integer = |key: &str, default| match json.get(key) {
+            None | Some(Value::Null) => Ok(default),
+            Some(_) => integer(key),
+        };
+        let length = optional_integer("length", 10)?;
 
         let orientation: PinOrientation = enum_field(
             json,
@@ -2838,7 +2844,7 @@ impl McpServer {
             .get("show_designator")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let owner_part_id = json_i32(json, "owner_part_id").unwrap_or(1);
+        let owner_part_id = optional_integer("owner_part_id", 1)?;
 
         // The four decorations, each by its serde name, a synonym or the
         // id Altium stores (read_schlib emits an id it does not name as one).
@@ -2866,45 +2872,28 @@ impl McpServer {
         // AI can set them, matching the names `read_schlib` exposes (serialised
         // straight from the `Pin` struct). `colour` is a BGR integer; absent keys
         // keep the from-scratch defaults (`part_and_sequence` defaults to "|&|").
-        let description = json
-            .get("description")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
+        let description = text("description", "")?;
         let colour = json.get("colour").and_then(Value::as_u64).unwrap_or(0) as u32;
         let graphically_locked = json
             .get("graphically_locked")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let swap_id_group = json
-            .get("swap_id_group")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let part_and_sequence = json
-            .get("part_and_sequence")
-            .and_then(Value::as_str)
-            .unwrap_or("|&|")
-            .to_string();
-        let default_value = json
-            .get("default_value")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
+        let swap_id_group = text("swap_id_group", "")?;
+        let part_and_sequence = text("part_and_sequence", "|&|")?;
+        let default_value = text("default_value", "")?;
         // Pin binary-record display mode (own byte, distinct from the shape flag).
-        let owner_part_display_mode = json_i32(json, "owner_part_display_mode").unwrap_or(0);
+        let owner_part_display_mode = optional_integer("owner_part_display_mode", 0)?;
         // Symbol line width; 0 (default) writes no PinSymbolLineWidth aux stream.
         let symbol_line_width = json_i32(json, "symbol_line_width").unwrap_or(0);
         // Fractional pin coordinates ({x,y,length} in 1/100000 DXP units); an
         // all-zero or absent object writes no PinFrac aux stream.
-        let frac = json.get("frac").and_then(|f| {
-            let pf = crate::altium::schlib::PinFrac {
-                x: json_i32(f, "x").unwrap_or(0),
-                y: json_i32(f, "y").unwrap_or(0),
-                length: json_i32(f, "length").unwrap_or(0),
-            };
-            (!pf.is_zero()).then_some(pf)
-        });
+        let frac = json
+            .get("frac")
+            .filter(|f| !f.is_null())
+            .map(|f| serde_json::from_value::<PinFrac>(f.clone()))
+            .transpose()
+            .map_err(|e| format!("{} is not valid: {e}", pin_field("frac")))?
+            .filter(|f| !f.is_zero());
         // Both fields are always serialised by read_schlib (no skip_serializing_if),
         // so a read-modify-write round-trip must accept and preserve them rather than
         // reset them to a hard-coded default. `is_not_accessible` defaults false (the
@@ -2925,24 +2914,16 @@ impl McpServer {
             .and_then(|v| u32::try_from(v).ok())
             .filter(|&page| crate::altium::ansi_encoding_for(page).is_some());
 
-        // The pin's functions and preselected functions, in order. A `|`
-        // would end the field Altium stores each in, so it is refused rather
-        // than written broken.
+        // Validate the contents alongside pins from import_library below.
         let function_names = |key: &str| -> Result<Vec<String>, String> {
             match json.get(key) {
                 None | Some(Value::Null) => Ok(Vec::new()),
                 Some(Value::Array(items)) => items
                     .iter()
-                    .map(|item| match item.as_str() {
-                        Some("") => {
-                            Err(format!("{} cannot hold an empty function", pin_field(key)))
-                        }
-                        Some(f) if f.contains('|') => Err(format!(
-                            "{} '{f}' contains '|', which Altium cannot store in a function name",
-                            pin_field(key)
-                        )),
-                        Some(f) => Ok(f.to_string()),
-                        None => Err(format!("{} must hold strings, got {item}", pin_field(key))),
+                    .map(|item| {
+                        item.as_str().map(str::to_string).ok_or_else(|| {
+                            format!("{} must hold strings, got {item}", pin_field(key))
+                        })
                     })
                     .collect(),
                 Some(other) => Err(format!(
@@ -2965,21 +2946,15 @@ impl McpServer {
         };
         let name_text = text_settings("name_text")?;
         let designator_text = text_settings("designator_text")?;
-        let package_length = json
-            .get("package_length")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let pair_swap_id = json
-            .get("pair_swap_id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        if pair_swap_id.contains('|') {
-            return Err(format!(
-                "{} contains '|', which ends the value Altium stores it in",
-                pin_field("pair_swap_id")
-            ));
-        }
+        let package_length = json.get("package_length").map_or(Ok(0), |value| {
+            value.as_i64().ok_or_else(|| {
+                format!(
+                    "{} must be a signed 64-bit integer, got {value}",
+                    pin_field("package_length")
+                )
+            })
+        })?;
+        let pair_swap_id = text("pair_swap_id", "")?;
         // Conglomerate bit 0x80 a third-party file set (§7.1), as
         // read_schlib reported it; no other bit belongs here (0x40 is
         // `graphically_locked`).
@@ -2989,31 +2964,9 @@ impl McpServer {
             .and_then(|v| u8::try_from(v).ok())
             .unwrap_or(0)
             & 0x80;
-        // The fraction has the sign of its whole part and stays below one
-        // unit (`SCHDOC-FORMAT.md` §4.2).
-        if let Some(frac) = frac {
-            for (key, whole, part) in [
-                ("x", x, frac.x),
-                ("y", y, frac.y),
-                ("length", length, frac.length),
-            ] {
-                if part.unsigned_abs() >= 100_000 {
-                    return Err(format!(
-                        "{} frac.{key} = {part} must lie within ±99999 (1/100000 unit)",
-                        pin_field("frac")
-                    ));
-                }
-                if (whole > 0 && part < 0) || (whole < 0 && part > 0) {
-                    return Err(format!(
-                        "{} frac.{key} = {part} must have the sign of {key} = {whole}",
-                        pin_field("frac")
-                    ));
-                }
-            }
-        }
 
         let mut pin = Pin {
-            name: name.to_string(),
+            name,
             designator: designator.to_string(),
             x,
             y,
@@ -3051,7 +3004,7 @@ impl McpServer {
             side_entries: json_named_bytes(json, "side_entries"),
             unknown_conglomerate_bits,
         };
-        Self::normalise_schlib_pin(&mut pin);
+        Self::normalise_schlib_pin(&mut pin)?;
         Ok(pin)
     }
 
@@ -3065,7 +3018,39 @@ impl McpServer {
     /// (`SCHLIB-FORMAT.md` §8.5: the margin with bit 0x01, font and colour
     /// with 0x10). Of the conglomerate bits only 0x80 is carried as unknown
     /// (§7.1: 0x40 is `graphically_locked`).
-    pub(crate) fn normalise_schlib_pin(pin: &mut crate::altium::schlib::Pin) {
+    pub(crate) fn normalise_schlib_pin(pin: &mut crate::altium::schlib::Pin) -> Result<(), String> {
+        crate::altium::schlib::writer::check_pin_delimiters(pin).map_err(|e| e.to_string())?;
+        let pin_field = |key: &str| format!("Pin '{}' {key}", pin.designator);
+        for (key, functions) in [
+            ("functions", &pin.functions),
+            ("selected_functions", &pin.selected_functions),
+        ] {
+            if functions.iter().any(String::is_empty) {
+                return Err(format!("{} cannot hold an empty function", pin_field(key)));
+            }
+        }
+        // The fraction has the sign of its whole part and stays below one
+        // unit (`SCHDOC-FORMAT.md` §4.2).
+        if let Some(frac) = pin.frac {
+            for (key, whole, part) in [
+                ("x", pin.x, frac.x),
+                ("y", pin.y, frac.y),
+                ("length", pin.length, frac.length),
+            ] {
+                if part.unsigned_abs() >= 100_000 {
+                    return Err(format!(
+                        "{} frac.{key} = {part} must lie within ±99999 (1/100000 unit)",
+                        pin_field("frac")
+                    ));
+                }
+                if (whole > 0 && part < 0) || (whole < 0 && part > 0) {
+                    return Err(format!(
+                        "{} frac.{key} = {part} must have the sign of {key} = {whole}",
+                        pin_field("frac")
+                    ));
+                }
+            }
+        }
         for settings in [&mut pin.name_text, &mut pin.designator_text] {
             if settings.margin != 0 {
                 settings.conglomerate |= 0x01;
@@ -3075,6 +3060,7 @@ impl McpServer {
             }
         }
         pin.unknown_conglomerate_bits &= 0x80;
+        Ok(())
     }
 
     /// Parses a schematic rectangle from JSON.
@@ -5206,6 +5192,25 @@ mod tests {
                 let mut json = pad_json();
                 json.as_object_mut().unwrap().remove(field);
                 rejects(McpServer::parse_pad(&json), field);
+            }
+        }
+
+        #[test]
+        fn parse_schlib_pin_refuses_invalid_types_instead_of_defaulting() {
+            for (field, invalid) in [
+                ("frac", json!({"x": "50000"})),
+                ("package_length", json!("100")),
+                ("package_length", json!(1.5)),
+                ("package_length", json!(null)),
+                ("package_length", json!(u64::MAX)),
+                ("pair_swap_id", json!(1)),
+                ("default_value", json!(false)),
+                ("owner_part_display_mode", json!(4_294_967_296_u64)),
+            ] {
+                let mut pin = json!({"designator": "1", "x": 0, "y": 0});
+                pin[field] = invalid;
+                let err = McpServer::parse_schlib_pin(&pin).unwrap_err();
+                assert!(err.contains(field), "{field}: {err}");
             }
         }
 

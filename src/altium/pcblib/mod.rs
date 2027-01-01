@@ -2441,8 +2441,7 @@ mod tests {
 
     #[test]
     fn binary_roundtrip_pad_polygon_connect() {
-        // A from-scratch pad with an override is written in AD24's layout: the
-        // 194-byte block and the 34-byte override after it.
+        // A new pad uses the 202-byte base followed by its 34-byte override.
         use super::PolygonConnect;
 
         let connect = PolygonConnect {

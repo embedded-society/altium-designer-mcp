@@ -969,9 +969,9 @@ impl Symbol {
         self.primitive_order.push(SchPrimitiveKind::IeeeSymbol);
     }
 
-    /// The strings the writer never places raw in a pipe-delimited record: a
-    /// pin is a binary record with length-prefixed strings, an extra
-    /// stream's name is an OLE storage name, and the text fields (the
+    /// Strings exempt from the general record separator check. Pin strings
+    /// have their own rules for binary records and side streams. An extra
+    /// stream's name is an OLE storage name. The text fields (the
     /// symbol's name, description and designator; parameter names, values
     /// and descriptions; label and text frame text; image file names;
     /// footprint link names, paths and descriptions) are written with the
@@ -1203,6 +1203,43 @@ mod tests {
     fn stream_of(bytes: &[u8], path: &str) -> Option<Vec<u8>> {
         let mut cfb = cfb::CompoundFile::open(Cursor::new(bytes.to_vec())).ok()?;
         crate::altium::read_stream_opt(&mut cfb, path)
+    }
+
+    #[test]
+    fn pin_checks_and_writes_use_the_destination_code_page() {
+        let mut pin = Pin::new("A|B", "1", 0, 0, 10, PinOrientation::Left);
+        pin.swap_id_group = "Ж1".to_string();
+        pin.default_value = "ноль".to_string();
+        pin.part_and_sequence = "Б|&|2".to_string();
+        let mut symbol = Symbol::new("A");
+        symbol.add_pin(pin.clone());
+        let mut lib = SchLib::new();
+        lib.add(symbol);
+
+        lib.ansi_code_page = Some(1251);
+        let mut out = Cursor::new(Vec::new());
+        crate::altium::with_ansi_encoding(encoding_rs::WINDOWS_1252, || {
+            lib.check_pin_fields().unwrap();
+            lib.write(&mut out).unwrap();
+        });
+        let read = crate::altium::with_ansi_encoding(encoding_rs::WINDOWS_1251, || {
+            SchLib::read(Cursor::new(out.into_inner())).unwrap()
+        });
+        let actual = &read.get("A").unwrap().pins[0];
+        assert_eq!(actual.name, pin.name);
+        assert_eq!(actual.swap_id_group, pin.swap_id_group);
+        assert_eq!(actual.part_and_sequence, pin.part_and_sequence);
+        assert_eq!(actual.default_value, pin.default_value);
+
+        lib.ansi_code_page = Some(1252);
+        crate::altium::with_ansi_encoding(encoding_rs::WINDOWS_1251, || {
+            assert!(lib
+                .check_pin_fields()
+                .unwrap_err()
+                .contains("swap_id_group"));
+            let err = lib.write(Cursor::new(Vec::new())).unwrap_err();
+            assert!(err.to_string().contains("swap_id_group"), "{err}");
+        });
     }
 
     #[test]

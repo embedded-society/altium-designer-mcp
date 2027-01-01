@@ -9,12 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-These changes bring the PcbLib, SchLib and LibPkg code in line with the
-unofficial format specifications published with
+These changes improve how PcbLib, SchLib and LibPkg files survive an edit.
+They follow the unofficial format specifications published with
 [ALT-View](https://github.com/kipman725/ALT-View) (PCBLIB-FORMAT.md v0.8,
 PCBDOC-FORMAT.md v0.15, SCHLIB-FORMAT.md v0.7, SCHDOC-FORMAT.md v2.5,
-LIBPKG-FORMAT.md v0.7). They come from a review of this crate against those
-specifications.
+LIBPKG-FORMAT.md v0.7) and Altium-authored fixtures.
 
 ### Fixed
 
@@ -32,8 +31,10 @@ specifications.
   `0xFFFF`, unique ids are written for pads only, new footprints in a
   current-era library get primitive GUIDs and pad unique ids, heights have at
   most four decimals and the footprint TOC carries its Unicode twins.
-  Records past the `Header` count or cut short are reported (`status:
-  "partial"`, `read_warnings`), and no tool rewrites such a library.
+  Inspection tools flag records past the `Header` count or cut short as
+  partial reads. Edits that rely on the read, JSON exports and comparisons
+  require a complete library. Appending a footprint also preserves polygon
+  connection overrides written by v1.6.1.
   Primitives on layers 75-85 keep their layer instead of reopening on
   Multi-Layer. New custom pads get identities like other pads, and newly
   embedded STEP bodies get a GUID.
@@ -60,6 +61,9 @@ specifications.
   with a blank line and checks its input. An update keeps a document's other
   keys whatever spelling its old path has (`.\`, `..`, absolute), refuses a
   file with a BOM that is not valid UTF-8, and saves through a temporary file.
+  Legacy files without a BOM use the configured ANSI code page when
+  their text is not valid UTF-8. Document paths respect drive roots and
+  linked folders.
 
 ### Changed
 
@@ -68,10 +72,12 @@ specifications.
 - `net_index`, `polygon_index`, `component_index` and non-pad `unique_id`
   values are accepted but no longer stored in a PcbLib.
 - SchLib pins take `name_text`, `designator_text`, `package_length`,
-  `pair_swap_id` and `side_entries`; `graphically_locked` is stored as bit
-  0x40 of the pin record. A pin name, designator or description that needs
+  `pair_swap_id` and `side_entries`. Pin locking uses bit 0x40 of the
+  pin record. A pin name, designator or description that needs
   `PinWideText` is refused if it contains `|`, and pin side streams whose
   names collide with another stream of the component are refused.
+  A swap group or default value that the destination code page cannot
+  represent now stops the write before the backup.
 
 ## [1.6.1] - 2026-12-27
 
