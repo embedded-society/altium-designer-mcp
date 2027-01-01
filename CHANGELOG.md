@@ -9,75 +9,81 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-These changes improve how PcbLib, SchLib and LibPkg files survive an edit.
-They follow the unofficial format specifications published with
-[ALT-View](https://github.com/kipman725/ALT-View) (PCBLIB-FORMAT.md v0.8,
-PCBDOC-FORMAT.md v0.15, SCHLIB-FORMAT.md v0.7, SCHDOC-FORMAT.md v2.5,
-LIBPKG-FORMAT.md v0.7) and Altium-authored fixtures.
+## [1.6.2] - 2027-01-01
 
-### Fixed
+This patch keeps custom pad copper, polygon connections and pin text
+with the right components when you edit a library. It also warns you
+when a footprint could only be read in part.
 
-- **PcbLib.** A custom pad's copper `PADINDEX` counts every record of the
-  footprint, read and written, so the copper stays on its pad when other
-  records come first. Large regions and bodies read whole instead of
-  truncating the footprint. `Library/Models/Data` is framed by its length
-  prefixes, so a 256-byte record no longer drops the later models. The V7
-  layer id decides the layer, and Mechanical 33 and above are refused rather
-  than read as Mechanical 16. Every text that is not plain ANSI gets its
-  `WideStrings` entry. STEP checksums are written. The footprint `Header`
-  count, the name block and the `FileHeader` text are honoured on read.
-  Layer kinds follow `LayerKindMapping`, kept equal with the V9, V8 and V6
-  keys. One pad block length per library. Common-header indices are always
-  `0xFFFF`, unique ids are written for pads only, new footprints in a
-  current-era library get primitive GUIDs and pad unique ids, heights have at
-  most four decimals and the footprint TOC carries its Unicode twins.
-  Inspection tools flag records past the `Header` count or cut short as
-  partial reads. Edits that rely on the read, JSON exports and comparisons
-  require a complete library. Appending a footprint also preserves polygon
-  connection overrides written by v1.6.1.
-  Primitives on layers 75-85 keep their layer instead of reopening on
-  Multi-Layer. New custom pads get identities like other pads, and newly
-  embedded STEP bodies get a GUID.
-- **SchLib.** Coordinates are limited to ±21474. Pin side streams
-  (`PinTextData`, `PinPackageLength`, `PinMiscData`,
-  `PinVerticalMarginData` and the rest) are decoded per pin and renumbered
-  with their pins. Footprint model names and paths keep their `%UTF8%`
-  twins. Copying a symbol into another library maps its fonts. `PinWideText`
-  uses `DESCRIPTION`, long pin strings are cut to 254 characters with the
-  full text in `PinWideText`, and a pin is recognised by its first byte.
-  Pipes and their stand-ins read as `|`. New components get a `UniqueID` and
-  a computed `AllPinCount`. Storage names, the collision suffix, directory
-  order and header key order follow Altium's. Damaged pins stop their
-  stream, 8-byte `PinFrac` entries are read, the ANSI code page is detected
-  from the header, unknown root streams are kept and a `CompCount` past the
-  header is clamped. Each `PinWideText` value is restored on its own, so a
-  long ASCII name or designator beside a scripted name keeps its full
-  length. Pin descriptions, swap ids and default values are written in the
-  library's ANSI code page, the one they are read with. `import_library`
-  keeps pin text margins, fonts and colours as `write_schlib` does, and
-  `render_symbol` resolves a label's `=Name` reference in every display mode.
-- **LibPkg.** `write_libpkg` writes UTF-8 with BOM, lists each document once,
-  writes paths relative to the package folder with `\`, ends every section
-  with a blank line and checks its input. An update keeps a document's other
-  keys whatever spelling its old path has (`.\`, `..`, absolute), refuses a
-  file with a BOM that is not valid UTF-8, and saves through a temporary file.
-  Legacy files without a BOM use the configured ANSI code page when
-  their text is not valid UTF-8. Document paths respect drive roots and
-  linked folders.
+**Before upgrading**, check any scripts that update an existing
+`.LibPkg`. Pass `"overwrite": true` to `write_libpkg` to replace the document
+list. The tool makes a timestamped `.bak` copy first and keeps the other
+sections and document settings. Creating a new package needs no extra flag.
 
-### Changed
+### PcbLib
 
-- `write_libpkg` refuses an existing file unless `overwrite` is true. With
-  it, the tool keeps a `.bak` and replaces only the document sections.
-- `net_index`, `polygon_index`, `component_index` and non-pad `unique_id`
-  values are accepted but no longer stored in a PcbLib.
-- SchLib pins take `name_text`, `designator_text`, `package_length`,
-  `pair_swap_id` and `side_entries`. Pin locking uses bit 0x40 of the
-  pin record. A pin name, designator or description that needs
-  `PinWideText` is refused if it contains `|`, and pin side streams whose
-  names collide with another stream of the component are refused.
-  A swap group or default value that the destination code page cannot
-  represent now stops the write before the backup.
+- Custom pad copper stays attached to its pad even when other records
+  precede it. Appending a footprint preserves polygon connection overrides
+  written by v1.6.1.
+- The reader handles large regions and component bodies, and keeps reading
+  models after a 256-byte record. Embedded STEP bodies get a GUID and
+  the writer calculates STEP checksums.
+- If a record is cut short or the data runs past the footprint's `Header`
+  count, inspect `read_warnings` and run `validate_library`. Edits that
+  depend on the missing data, JSON exports, comparisons and STEP extraction
+  by footprint require a complete read.
+- Special layers 75–85 survive a round trip. If a legacy layer byte
+  conflicts with a V7 layer ID, the V7 ID takes precedence. For tracks
+  written by v1.6.1 that show Multi-Layer with a `raw_layer_id` of 75–85,
+  check the intended layer against the original design before editing.
+  Mechanical layers above 32 are rejected.
+- Layer mappings stay consistent across format versions. New footprints
+  in modern libraries get primitive GUIDs, and new pads, including custom
+  pads, get unique IDs. The writer uses one pad block length per library,
+  records heights to four decimal places at most and preserves Unicode
+  text in the footprint index and `WideStrings`.
+- The tools still accept `net_index`, `polygon_index`, `component_index`
+  and non-pad `unique_id` values, but omit them from the saved library.
+
+### SchLib
+
+- Pin text, package lengths and swap data follow their pins when the
+  order changes. Pins accept `name_text`, `designator_text`,
+  `package_length`, `pair_swap_id` and `side_entries`. Pin locking now
+  uses the same flag as Altium.
+- Long pin names and designators retain their full text alongside Unicode
+  values. A literal `|` is still valid in a short ASCII name. If the
+  name, designator or description needs `PinWideText`, the writer rejects
+  a literal `|` to avoid changing the text.
+- The reader detects the library's ANSI code page. A swap group or
+  default value that cannot be represented in that code page stops the
+  write before backup. The writer also rejects conflicting pin stream
+  names and coordinates outside ±21,474 schematic units.
+- `import_library` preserves pin text margins, fonts and colours.
+  Copying a symbol between libraries maps its fonts to the destination.
+  `render_symbol` resolves parameter references such as `=Value` in
+  every display mode.
+- Footprint model names and paths retain their Unicode values. New
+  components get a `UniqueID` and a calculated `AllPinCount`. The reader
+  handles eight-byte `PinFrac` entries, keeps unknown root streams and
+  stops at a damaged pin.
+
+### LibPkg
+
+- Equivalent document paths now share one entry and keep their settings,
+  including paths through linked folders. The writer uses relative paths
+  where possible, writes UTF-8 with a byte order mark and saves through
+  a temporary file.
+- The reader rejects invalid UTF-8 after a UTF-8 byte order mark. For
+  older files without the mark, it falls back to the configured ANSI
+  code page if the text is invalid UTF-8.
+
+### Acknowledgements
+
+Thank you to [@kipman725](https://github.com/kipman725) for
+[#662](https://github.com/embedded-society/altium-designer-mcp/pull/662),
+the [ALT-View format notes](https://github.com/kipman725/ALT-View),
+the regression tests and the checks in Altium Designer 26.
 
 ## [1.6.1] - 2026-12-27
 
