@@ -230,15 +230,22 @@ accepted name matches is refused the same way —
 — with names matched in any case, with or without separators, plus the documented
 synonyms (`tristate` for `hi_z`).
 
-No text field may contain `|`: it is the separator of Altium's pipe-delimited records,
-and the format has no way to escape it, so the text would come back cut at that point.
-Altium's own editors confirm the rule — the schematic editor stores such a `|` as `¦`
-(U+00A6), the PCB editor writes it raw and then reads the text back cut (measured in
-AD24; `scripts/samples/manual/pipe.*`) — so both writers and the write tools refuse it by
-field: `Symbol 'X' parameters[].value contains '|', the separator of Altium's record
-format, which cannot hold it (Altium's own schematic editor stores it as '¦', U+00A6 —
-send that character if it is what you mean)`. Strings kept in binary fields — a pad
-designator, a PCB text's string, a pin's name and designator — may carry one.
+A `|` is the separator of Altium's pipe-delimited records, and the format has no way to
+escape it. The schematic editor stores one in a text field with stand-ins — `¦` (U+00A6) in
+the `%UTF8%` twin and byte `0x8E` in the plain key — and reads them back as `|`
+(SCHDOC-FORMAT.md §4.7; `scripts/samples/manual/pipe.SchLib`), so the SchLib writer does the
+same for its text fields (symbol names, descriptions and designators, parameter names, values
+and descriptions, label and text-frame text, image file names, footprint links). Text it writes
+raw (an alias name) and every PcbLib text field — the PCB editor writes a `|` raw and then
+reads the text back cut (measured in AD24; `scripts/samples/manual/pipe.PcbLib`) — is refused by
+field: `Symbol 'X' aliases[] contains '|', the separator of Altium's record format, which cannot
+hold it (Altium's own schematic editor stores it as '¦', U+00A6 — send that character if it is
+what you mean)`. A pad designator or a PCB text string can contain a pipe.
+
+Short ASCII pin names, designators and descriptions can also contain a pipe.
+The SchLib writer refuses a pipe in these fields when their full text needs
+`PinWideText`. This applies to any non-ASCII text, names and designators of
+254 characters or more, and descriptions of 255 characters or more.
 
 ### Component Names Are Case-Insensitive
 

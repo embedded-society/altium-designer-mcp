@@ -9,6 +9,135 @@ use serde_json::json;
 use std::fs;
 
 #[test]
+fn write_and_import_refuse_lossy_pins_before_backup() {
+    let dir = test_temp_dir();
+    let server = create_test_server(dir.path());
+    let file = dir.path().join("Pins.SchLib");
+    let original = server.call_write_schlib(&json!({
+        "filepath": file, "symbols": [{"name": "ORIGINAL"}]
+    }));
+    assert!(!original.is_error, "{}", get_result_text(&original));
+    let before = fs::read(&file).unwrap();
+
+    crate::altium::with_ansi_encoding(encoding_rs::WINDOWS_1252, || {
+        for (field, invalid) in [
+            ("pair_swap_id", json!("PR|1")),
+            ("part_and_sequence", json!("Ω||A")),
+            ("part_and_sequence", json!("A|Ž")),
+            ("part_and_sequence", json!(format!("{}||", "D".repeat(253)))),
+            ("functions", json!(["TX|RX"])),
+            ("selected_functions", json!([""])),
+            ("frac", json!({"x": -1})),
+            ("frac", json!({"y": 100_000})),
+            ("owner_part_id", json!(32_768)),
+            ("owner_part_display_mode", json!(256)),
+            ("name", json!("Ω|A")),
+            ("description", json!(format!("{}|", "D".repeat(254)))),
+            ("swap_id_group", json!("Ж1")),
+            ("default_value", json!("ноль")),
+            ("default_value", json!("X".repeat(255))),
+        ] {
+            let mut pin = json!({
+                "name": "A", "designator": "1", "x": 1, "y": 0, "length": 10
+            });
+            pin[field] = invalid;
+            let symbols = json!([{"name": "NEW", "pins": [pin]}]);
+            for result in [
+                server.call_write_schlib(&json!({"filepath": file, "symbols": symbols})),
+                server.call_import_library(&json!({
+                    "output_path": file, "json_data": {"file_type": "SchLib", "symbols": symbols}
+                })),
+            ] {
+                let message = get_result_text(&result);
+                assert!(
+                    result.is_error && message.contains(field),
+                    "{field}: {message}"
+                );
+            }
+        }
+    });
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "backup made");
+    assert_eq!(fs::read(file).unwrap(), before);
+}
+
+#[test]
+fn write_and_import_keep_unambiguous_swap_parts_and_package_lengths() {
+    let dir = test_temp_dir();
+    let server = create_test_server(dir.path());
+    let written = dir.path().join("Written.SchLib");
+    let imported = dir.path().join("Imported.SchLib");
+    let cases = [("Б|&|2", i64::MAX), ("Ž|", i64::MIN), ("A||B", 1)];
+    let pins: Vec<_> = cases
+        .iter()
+        .enumerate()
+        .map(|(i, (part, length))| {
+            json!({
+                "name": "A", "designator": i.to_string(), "x": 0, "y": i, "length": 10,
+                "part_and_sequence": part, "package_length": length
+            })
+        })
+        .collect();
+    let symbols = json!([{"name": "PART", "pins": pins}]);
+    let write = server.call_write_schlib(&json!({"filepath": written, "symbols": symbols}));
+    let import = server.call_import_library(&json!({
+        "output_path": imported, "json_data": {"file_type": "SchLib", "symbols": symbols}
+    }));
+    for (result, file) in [(write, written), (import, imported)] {
+        assert!(!result.is_error, "{}", get_result_text(&result));
+        let library = crate::altium::SchLib::open_complete(file).unwrap();
+        let pins = &library.get("PART").unwrap().pins;
+        assert_eq!(pins.len(), cases.len());
+        for (pin, (part, length)) in pins.iter().zip(cases) {
+            assert_eq!(pin.part_and_sequence, part);
+            assert_eq!(pin.package_length, length);
+        }
+    }
+}
+
+#[test]
+fn surviving_unencodable_pin_prevents_backup_on_other_edits() {
+    let dir = test_temp_dir();
+    let server = create_test_server(dir.path());
+    let file = dir.path().join("Existing.SchLib");
+    crate::altium::with_ansi_encoding(encoding_rs::WINDOWS_1252, || {
+        let original = server.call_write_schlib(&json!({
+            "filepath": file, "symbols": [
+                {"name": "KEEP", "pins": [{
+                    "name":"A", "designator":"1", "x":1, "y":0, "default_value":"XYZ"
+                }]},
+                {"name": "OTHER"}
+            ]
+        }));
+        assert!(!original.is_error, "{}", get_result_text(&original));
+        // A third-party writer stored UTF-8 in the pin's ANSI-only field.
+        let mut data = component_streams(&file)["KEEP"]["Data"].clone();
+        let start = data.windows(4).position(|w| w == b"\x03XYZ").unwrap() + 1;
+        data[start..start + 3].copy_from_slice("零".as_bytes());
+        let mut cfb = cfb::open_rw(&file).unwrap();
+        crate::altium::write_stream(&mut cfb, "KEEP/Data", &data).unwrap();
+        drop(cfb);
+        let before = fs::read(&file).unwrap();
+        for result in [
+            server.call_reorder_components(
+                &json!({"filepath": file, "component_order": ["OTHER", "KEEP"]}),
+            ),
+            server.call_delete_component(&json!({"filepath": file, "component_names": ["OTHER"]})),
+            server.call_bulk_rename(
+                &json!({"filepath": file, "pattern": "OTHER", "replacement": "NEW"}),
+            ),
+        ] {
+            let message = get_result_text(&result);
+            assert!(
+                result.is_error && message.contains("default_value"),
+                "{message}"
+            );
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "backup made");
+            assert_eq!(fs::read(&file).unwrap(), before);
+        }
+    });
+}
+
+#[test]
 fn append_keeps_fractional_arc_radii_and_the_original_symbol_stream() {
     let dir = test_temp_dir();
     let server = create_test_server(dir.path());

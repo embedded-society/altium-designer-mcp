@@ -52,6 +52,7 @@
 //! | 45 | Model | Footprint model reference |
 
 pub(crate) mod coord;
+mod fonts;
 pub(crate) mod pin_aux;
 pub mod primitives;
 mod read_io;
@@ -69,6 +70,22 @@ use std::path::Path;
 
 use super::{AltiumError, AltiumResult};
 pub use primitives::*;
+
+/// A component's `AllPinCount` (`SCHLIB-FORMAT.md` §6, `SCHDOC-FORMAT.md` §6.1).
+///
+/// The number of distinct pin designators among
+/// the pins of display mode 0, so a pin repeated in every part of a
+/// multi-part symbol (a shared VCC) and the pins of alternate display modes
+/// count once.
+#[must_use]
+pub fn all_pin_count(pins: &[Pin]) -> u32 {
+    let distinct: std::collections::HashSet<&str> = pins
+        .iter()
+        .filter(|p| p.owner_part_display_mode == 0)
+        .map(|p| p.designator.as_str())
+        .collect();
+    u32::try_from(distinct.len()).unwrap_or(u32::MAX)
+}
 
 /// Test-only re-export of [`pin_aux::apply_pin_wide_text`], so the golden
 /// fidelity test can resolve a `PinWideText` stream through the same fold the
@@ -144,6 +161,16 @@ pub struct SchLib {
     /// for a renamed component, so a design that still names the old
     /// reference finds the symbol. Empty for a library built in memory.
     aliases: Vec<Alias>,
+    /// Streams at the root of the file this crate does not read, by name,
+    /// as read: a pass-through writer keeps them (`SCHLIB-FORMAT.md` §14.5).
+    /// The third-party placeholder `\x01Sh33tJ5` is not among them (§2.2:
+    /// readers ignore it).
+    root_streams: Vec<(String, Vec<u8>)>,
+    /// The ANSI code page detected when the library was read
+    /// (`SCHLIB-FORMAT.md` §3.3; see `SchLib::read`), which a rewrite writes
+    /// its ANSI text in; `None` for a library that showed none or was built
+    /// in memory, which uses the server's.
+    ansi_code_page: Option<u32>,
 }
 
 /// Bound both the number of messages and the length of names from the file.
@@ -601,9 +628,11 @@ pub struct Symbol {
     pub storage_name: Option<String>,
 
     /// `AllPinCount` as stored. Altium keeps a stale value here — a 32-pin
-    /// UI-drawn MCU stores 1, a one-pin header 2 — so it is carried rather
-    /// than recomputed; `None` (a symbol built from scratch) writes the pin
-    /// count.
+    /// UI-drawn MCU stores 1, a one-pin header 2 — and `SCHDOC-FORMAT.md`
+    /// §6.1 says a stored value is kept as read, so it is carried rather
+    /// than recomputed; `None` (a symbol built from scratch) writes
+    /// [`all_pin_count`] of its pins. Set it to `None` (or to
+    /// [`Symbol::computed_all_pin_count`]) to have the count follow the pins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub all_pin_count: Option<u32>,
 
@@ -766,6 +795,13 @@ impl Symbol {
     /// a clone that will live beside its source.
     pub fn reset_identities(&mut self) {
         self.designator_unique_id = None;
+        // The component's own identity (`SCHLIB-FORMAT.md` §5.5) is renewed
+        // in its header as read.
+        for (key, value) in &mut self.header_params {
+            if key.eq_ignore_ascii_case("UniqueID") {
+                *value = crate::util::generate_unique_id();
+            }
+        }
         macro_rules! clear {
             ($($list:ident),* $(,)?) => { $( for item in &mut self.$list { item.unique_id = None; } )* };
         }
@@ -802,6 +838,13 @@ impl Symbol {
             renew(&mut model.datafile_link_records);
             renew(&mut model.implementation_records);
         }
+    }
+
+    /// `AllPinCount` as `SCHLIB-FORMAT.md` §6 defines it for this symbol's
+    /// pins ([`all_pin_count`]).
+    #[must_use]
+    pub fn computed_all_pin_count(&self) -> u32 {
+        all_pin_count(&self.pins)
     }
 
     pub fn add_pin(&mut self, pin: Pin) {
@@ -926,10 +969,25 @@ impl Symbol {
         self.primitive_order.push(SchPrimitiveKind::IeeeSymbol);
     }
 
-    /// The strings the writer never places in a pipe-delimited record: a
-    /// pin is a binary record with length-prefixed strings, and an extra
-    /// stream's name is an OLE storage name.
-    pub const RECORD_TEXT_EXEMPT: &'static [&'static str] = &["pins[]", "extra_streams"];
+    /// Strings exempt from the general record separator check. Pin strings
+    /// have their own rules for binary records and side streams. An extra
+    /// stream's name is an OLE storage name. The text fields (the
+    /// symbol's name, description and designator; parameter names, values
+    /// and descriptions; label and text frame text; image file names;
+    /// footprint link names, paths and descriptions) are written with the
+    /// pipe stand-ins of `SCHDOC-FORMAT.md` §4.7 (`¦` in the `%UTF8%` twin,
+    /// byte `0x8E` in the plain key), as Altium writes them.
+    pub const RECORD_TEXT_EXEMPT: &'static [&'static str] = &[
+        "pins[]",
+        "extra_streams",
+        "name",
+        "description",
+        "designator",
+        "value",
+        "text",
+        "file_name",
+        "library_path",
+    ];
 
     /// Refuses text the record format cannot hold: a `|` in any string the
     /// writer would place between the separators of a text record (see
@@ -1129,6 +1187,369 @@ impl Symbol {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ============ spec-compliance fixes (SCHLIB-FORMAT.md v0.6) ============
+
+    fn write_read(lib: &SchLib) -> (SchLib, Vec<u8>) {
+        let mut out = Cursor::new(Vec::new());
+        lib.write(&mut out).expect("write");
+        let bytes = out.into_inner();
+        (
+            SchLib::read(Cursor::new(bytes.clone())).expect("read"),
+            bytes,
+        )
+    }
+
+    fn stream_of(bytes: &[u8], path: &str) -> Option<Vec<u8>> {
+        let mut cfb = cfb::CompoundFile::open(Cursor::new(bytes.to_vec())).ok()?;
+        crate::altium::read_stream_opt(&mut cfb, path)
+    }
+
+    #[test]
+    fn pin_checks_and_writes_use_the_destination_code_page() {
+        let mut pin = Pin::new("A|B", "1", 0, 0, 10, PinOrientation::Left);
+        pin.swap_id_group = "Ж1".to_string();
+        pin.default_value = "ноль".to_string();
+        pin.part_and_sequence = "Б|&|2".to_string();
+        let mut symbol = Symbol::new("A");
+        symbol.add_pin(pin.clone());
+        let mut lib = SchLib::new();
+        lib.add(symbol);
+
+        lib.ansi_code_page = Some(1251);
+        let mut out = Cursor::new(Vec::new());
+        crate::altium::with_ansi_encoding(encoding_rs::WINDOWS_1252, || {
+            lib.check_pin_fields().unwrap();
+            lib.write(&mut out).unwrap();
+        });
+        let read = crate::altium::with_ansi_encoding(encoding_rs::WINDOWS_1251, || {
+            SchLib::read(Cursor::new(out.into_inner())).unwrap()
+        });
+        let actual = &read.get("A").unwrap().pins[0];
+        assert_eq!(actual.name, pin.name);
+        assert_eq!(actual.swap_id_group, pin.swap_id_group);
+        assert_eq!(actual.part_and_sequence, pin.part_and_sequence);
+        assert_eq!(actual.default_value, pin.default_value);
+
+        lib.ansi_code_page = Some(1252);
+        crate::altium::with_ansi_encoding(encoding_rs::WINDOWS_1251, || {
+            assert!(lib
+                .check_pin_fields()
+                .unwrap_err()
+                .contains("swap_id_group"));
+            let err = lib.write(Cursor::new(Vec::new())).unwrap_err();
+            assert!(err.to_string().contains("swap_id_group"), "{err}");
+        });
+    }
+
+    #[test]
+    fn all_pin_count_counts_distinct_designators_of_display_mode_zero() {
+        // `SCHLIB-FORMAT.md` §6: a VCC repeated in each part counts once and
+        // the pins of an alternate display mode do not count.
+        let mut symbol = Symbol::new("DUAL");
+        for part in 1..=2 {
+            for designator in ["1", "2", "3", "8"] {
+                let mut pin = Pin::new("P", designator, 0, 0, 10, PinOrientation::Left);
+                pin.owner_part_id = part;
+                symbol.add_pin(pin);
+            }
+        }
+        let mut alternate = Pin::new("P", "9", 0, 0, 10, PinOrientation::Left);
+        alternate.owner_part_display_mode = 1;
+        symbol.add_pin(alternate);
+        assert_eq!(all_pin_count(&symbol.pins), 4);
+        assert_eq!(symbol.computed_all_pin_count(), 4);
+        let header = super::writer::encode_data_stream(&symbol).unwrap();
+        let text = String::from_utf8_lossy(&header);
+        assert!(text.contains("|AllPinCount=4"), "{text}");
+    }
+
+    #[test]
+    fn pin_side_data_stays_with_its_pin_when_a_pin_is_deleted() {
+        // §14.5: side-stream entries are renumbered with their pins.
+        let mut symbol = Symbol::new("SIDE");
+        for i in 0..3 {
+            symbol.add_pin(Pin::new(
+                format!("P{i}"),
+                i.to_string(),
+                0,
+                i * 10,
+                10,
+                PinOrientation::Left,
+            ));
+        }
+        symbol.pins[2].name_text.conglomerate = 0x11;
+        symbol.pins[2].name_text.margin = 500_000;
+        symbol.pins[2].name_text.font_id = 1;
+        symbol.pins[2].name_text.color = 0xFF;
+        symbol.pins[2].name_text.vertical_margin = Some(0);
+        symbol.pins[2].package_length = 1_000_000;
+        symbol.pins[2].pair_swap_id = "PR1".to_string();
+        let mut lib = SchLib::new();
+        lib.add(symbol);
+        let (mut back, _) = write_read(&lib);
+        let pins = &back.get("SIDE").unwrap().pins;
+        assert_eq!(
+            pins[2].name_text,
+            lib.get("SIDE").unwrap().pins[2].name_text
+        );
+        assert_eq!(pins[2].package_length, 1_000_000);
+        assert_eq!(pins[2].pair_swap_id, "PR1");
+
+        back.get_mut("SIDE").unwrap().pins.remove(0);
+        let (again, bytes) = write_read(&back);
+        let pins = &again.get("SIDE").unwrap().pins;
+        assert_eq!(pins[1].designator, "2");
+        assert_eq!(pins[1].package_length, 1_000_000);
+        assert_eq!(pins[1].pair_swap_id, "PR1");
+        assert_eq!(pins[1].name_text.margin, 500_000);
+        assert_eq!(pins[0].package_length, 0);
+        for stream in [
+            "PinTextData",
+            "PinPackageLength",
+            "PinMiscData",
+            "PinVerticalMarginData",
+        ] {
+            assert!(
+                stream_of(&bytes, &format!("/SIDE/{stream}")).is_some(),
+                "{stream}"
+            );
+        }
+        // The read pin reports them in read_schlib's JSON.
+        let json = serde_json::to_value(&pins[1]).unwrap();
+        assert_eq!(json["package_length"], 1_000_000);
+        assert_eq!(json["name_text"]["margin"], 500_000);
+    }
+
+    #[test]
+    fn footprint_link_names_and_paths_outside_ascii_keep_their_twins() {
+        // `SCHDOC-FORMAT.md` §4.6: `ModelName`, `ModelDatafile*` are twinned,
+        // and a reader takes the twin.
+        let mut symbol = Symbol::new("LINK");
+        let mut model = FootprintModel::new("\u{4e2d}\u{6587}0402");
+        model.library_path = Some("C:\\\u{0411}\u{0438}\u{0431}\\Lib.PcbLib".to_string());
+        symbol.add_footprint(model);
+        let mut lib = SchLib::new();
+        lib.add(symbol);
+        let (back, bytes) = write_read(&lib);
+        let link = &back.get("LINK").unwrap().footprints[0];
+        assert_eq!(link.name, "\u{4e2d}\u{6587}0402");
+        assert_eq!(
+            link.library_path.as_deref(),
+            Some("C:\\\u{0411}\u{0438}\u{0431}\\Lib.PcbLib")
+        );
+        let data = String::from_utf8_lossy(&stream_of(&bytes, "/LINK/Data").unwrap()).into_owned();
+        for key in [
+            "%UTF8%ModelName=",
+            "%UTF8%ModelDatafile0=",
+            "%UTF8%ModelDatafileEntity0=",
+        ] {
+            assert!(data.contains(key), "{key}: {data}");
+        }
+        // A rewrite of the read library keeps them.
+        let (again, _) = write_read(&back);
+        assert_eq!(again.get("LINK").unwrap().footprints[0].name, link.name);
+    }
+
+    #[test]
+    fn storage_names_follow_altiums_derivation() {
+        // `SCHLIB-FORMAT.md` §2.3.1: `/ \ : ? * " < > ! |` become `_`, a
+        // trailing space is removed, names colliding after the 31-unit cut
+        // take the first 30 units and a counter; a short name stored under
+        // its derived name has no `SectionKeys` entry.
+        let e31 = "E".repeat(31);
+        let names = [
+            "a<b>c".to_string(),
+            "q?\"x\"".to_string(),
+            "Tail ".to_string(),
+            format!("{e31}1"),
+            format!("{e31}2"),
+            e31.clone(),
+        ];
+        let mut lib = SchLib::new();
+        for name in &names {
+            lib.add(Symbol::new(name));
+        }
+        let symbols: Vec<&Symbol> = lib.iter().collect();
+        let plan = SchLib::storage_plan(&symbols);
+        let e30 = "E".repeat(30);
+        assert_eq!(
+            plan,
+            [
+                "a_b_c".to_string(),
+                "q__x_".to_string(),
+                "Tail".to_string(),
+                e31,
+                format!("{e30}1"),
+                format!("{e30}2"),
+            ]
+        );
+        let (back, bytes) = write_read(&lib);
+        for name in &names {
+            assert!(back.get(name).is_some(), "{name}");
+        }
+        let keys = crate::altium::decode_windows1252(&stream_of(&bytes, "/SectionKeys").unwrap());
+        assert!(keys.contains("|KeyCount=3|"), "{keys}");
+        assert!(!keys.contains("a<b>c") && !keys.contains("Tail"), "{keys}");
+    }
+
+    #[test]
+    fn unknown_root_streams_are_kept_and_the_placeholder_dropped() {
+        // §14.5 keeps unknown top-level streams; §2.2: `\x01Sh33tJ5` is a
+        // third-party placeholder readers ignore.
+        let mut lib = SchLib::new();
+        lib.add(Symbol::new("R"));
+        let mut out = Cursor::new(Vec::new());
+        lib.write(&mut out).unwrap();
+        out.set_position(0);
+        let mut cfb = cfb::CompoundFile::open(out).unwrap();
+        crate::altium::write_stream(&mut cfb, "/Future", b"later").unwrap();
+        crate::altium::write_stream(&mut cfb, "/\u{1}Sh33tJ5", b"7262").unwrap();
+        cfb.flush().unwrap();
+        let bytes = cfb.into_inner().into_inner();
+        let read = SchLib::read(Cursor::new(bytes)).unwrap();
+        let (_, rewritten) = write_read(&read);
+        assert_eq!(
+            stream_of(&rewritten, "/Future").as_deref(),
+            Some(&b"later"[..])
+        );
+        assert!(stream_of(&rewritten, "/\u{1}Sh33tJ5").is_none());
+    }
+
+    #[test]
+    fn the_ansi_code_page_is_detected_from_the_header_twins() {
+        // §3.3, §7.3: a pin string without a wide entry is in the writing
+        // machine's code page, found from the header's twinned names.
+        let mut lib = SchLib::new();
+        let mut symbol = Symbol::new("\u{7535}\u{963b}");
+        symbol.add_pin(Pin::new(
+            "\u{7535}\u{6e90}",
+            "1",
+            0,
+            0,
+            10,
+            PinOrientation::Left,
+        ));
+        lib.add(symbol);
+        let mut out = Cursor::new(Vec::new());
+        crate::altium::with_ansi_encoding(encoding_rs::GBK, || lib.write(&mut out)).unwrap();
+        out.set_position(0);
+        // Drop the wide text: the name now lives only in the GBK record.
+        let mut cfb = cfb::CompoundFile::open(out).unwrap();
+        let storage = cfb
+            .read_root_storage()
+            .filter(cfb::Entry::is_storage)
+            .map(|e| e.name().to_string())
+            .next()
+            .unwrap();
+        cfb.remove_stream(format!("/{storage}/PinWideText"))
+            .unwrap();
+        cfb.flush().unwrap();
+        let read = SchLib::read(Cursor::new(cfb.into_inner().into_inner())).unwrap();
+        assert_eq!(read.ansi_code_page, Some(936));
+        assert_eq!(
+            read.get("\u{7535}\u{963b}").unwrap().pins[0].name,
+            "\u{7535}\u{6e90}"
+        );
+    }
+
+    #[test]
+    fn a_copied_symbol_takes_its_fonts_into_the_target_table() {
+        // §4.2: `FontID` refers to the library's own table.
+        let mut source = SchLib::new();
+        source.file_header = super::writer::file_header_template("AAAAAAAA", 1);
+        for segment in &mut source.file_header {
+            if segment.starts_with("FontIdCount=") {
+                *segment = "FontIdCount=2".to_string();
+            }
+        }
+        let at = source
+            .file_header
+            .iter()
+            .position(|s| s.starts_with("FontName1="))
+            .unwrap();
+        source.file_header.splice(
+            at + 1..=at,
+            [
+                "Size2=12".to_string(),
+                "Bold2=T".to_string(),
+                "FontName2=Arial".to_string(),
+            ],
+        );
+        let mut symbol = Symbol::new("F");
+        let mut param = Parameter::new("Value", "X");
+        param.font_id = 2;
+        symbol.add_parameter(param);
+        symbol.add_pin(Pin::new("P", "1", 0, 0, 10, PinOrientation::Left));
+        symbol.pins[0].name_text.conglomerate = 0x10;
+        symbol.pins[0].name_text.font_id = 2;
+        let mut target = SchLib::new();
+        target.import_symbol_fonts(&mut symbol, &source);
+        // The target (the template's one font) gains Arial 12 bold as font 2.
+        assert_eq!(symbol.parameters[0].font_id, 2);
+        assert_eq!(symbol.pins[0].name_text.font_id, 2);
+        assert!(target.file_header.iter().any(|s| s == "FontIdCount=2"));
+        assert!(target.file_header.iter().any(|s| s == "FontName2=Arial"));
+        // A target that already holds the font at another id maps to it.
+        let mut other = SchLib::new();
+        other.file_header = super::writer::file_header_template("BBBBBBBB", 1)
+            .into_iter()
+            .flat_map(|segment| match segment.as_str() {
+                "Size1=10" => vec!["Size1=12".to_string(), "Bold1=T".to_string()],
+                "FontName1=Times New Roman" => vec!["FontName1=Arial".to_string()],
+                _ => vec![segment],
+            })
+            .collect();
+        let mut symbol2 = Symbol::new("G");
+        let mut param = Parameter::new("Value", "X");
+        param.font_id = 2;
+        symbol2.add_parameter(param);
+        other.import_symbol_fonts(&mut symbol2, &source);
+        assert_eq!(symbol2.parameters[0].font_id, 1);
+        assert!(other.file_header.iter().any(|s| s == "FontIdCount=1"));
+    }
+
+    #[test]
+    fn a_value_with_a_delete_character_is_twinned() {
+        // `SCHDOC-FORMAT.md` §4.6: any character above `~`, U+007F included.
+        let mut symbol = Symbol::new("DEL");
+        symbol.description = "a\u{7f}b".to_string();
+        let data = super::writer::encode_data_stream(&symbol).unwrap();
+        let text = crate::altium::decode_windows1252(&data);
+        assert!(text.contains("%UTF8%ComponentDescription="), "{text}");
+    }
+
+    #[test]
+    fn an_upper_case_library_gets_an_upper_case_component_list() {
+        // §1.4, §8.1: E0 and E1 keys are upper case; a rebuilt list follows.
+        let read: Vec<String> = [
+            "HEADER=Protel for Windows - Schematic Library Editor Binary File Version 5.0",
+            "WEIGHT=3",
+            "COMPCOUNT=1",
+            "LIBREF0=OLD",
+            "PARTCOUNT0=2",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        let symbol = Symbol::new("NEW");
+        let header = super::writer::encode_file_header(&[&symbol], "AAAAAAAA", 2, &read, &[]);
+        let text = crate::altium::decode_windows1252(&header);
+        assert!(
+            text.contains("|WEIGHT=2|COMPCOUNT=1|LIBREF0=NEW|PARTCOUNT0=2"),
+            "{text}"
+        );
+        // And its pin side streams count their entries under `WEIGHT`.
+        let mut lib = SchLib::new();
+        lib.file_header = read;
+        let mut symbol = Symbol::new("NEW");
+        symbol.add_pin(Pin::new("P", "1", 0, 0, 10, PinOrientation::Left));
+        symbol.pins[0].package_length = 5;
+        lib.add(symbol);
+        let (_, bytes) = write_read(&lib);
+        let stream = stream_of(&bytes, "/NEW/PinPackageLength").unwrap();
+        assert!(stream.windows(8).any(|w| w == b"|WEIGHT="));
+    }
 
     /// Every kind reports one style per record, and a record's colours land
     /// in the right slot: strokes for outlines and pins, fills for fillable
@@ -2616,14 +3037,14 @@ mod tests {
 
     #[test]
     fn streams_this_crate_does_not_read_go_back_as_they_were() {
-        // Altium keeps streams beside Data this crate does not read (a
-        // `PinTextData`); a rewrite carries them verbatim rather than dropping
+        // Streams beside Data this crate does not read (a future
+        // `PinFutureData` not in the side-stream framing); a rewrite carries them verbatim rather than dropping
         // what it does not understand, and a reopen offers them back the same
         // way.
         let mut symbol = Symbol::new("U1");
         symbol.add_pin(Pin::new("1", "A", -10, 0, 10, PinOrientation::Right));
         symbol.extra_streams = vec![
-            ("PinTextData".to_string(), vec![0x01, 0x00, 0xFF, 0x7E]),
+            ("PinFutureData".to_string(), vec![0x01, 0x00, 0xFF, 0x7E]),
             ("Future".to_string(), b"|FUTURE=1".to_vec()),
         ];
         let mut lib = SchLib::new();
@@ -2634,7 +3055,7 @@ mod tests {
         buffer.set_position(0);
         let mut cfb = cfb::CompoundFile::open(buffer).expect("cfb");
         let mut stream = cfb
-            .open_stream("/U1/PinTextData")
+            .open_stream("/U1/PinFutureData")
             .expect("the stream is written");
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(&mut stream, &mut bytes).expect("read");
@@ -2650,7 +3071,7 @@ mod tests {
             carried,
             vec![
                 ("Future".to_string(), b"|FUTURE=1".to_vec()),
-                ("PinTextData".to_string(), vec![0x01, 0x00, 0xFF, 0x7E]),
+                ("PinFutureData".to_string(), vec![0x01, 0x00, 0xFF, 0x7E]),
             ]
         );
         // The streams this crate reads are not doubled up as extras.
@@ -3118,13 +3539,13 @@ mod tests {
         let section_keys = crate::altium::read_stream_opt(&mut cfb, "/SectionKeys").expect("keys");
         let text = crate::altium::decode_windows1252(&section_keys);
         let utf8 = crate::altium::encode_utf8_param_value(&long);
-        assert!(
-            text.contains("|KeyCount=2|LibRef0=R/C|SectionKey0=R_C|"),
-            "{text}"
-        );
+        // `R/C` is stored under the name §2.3 derives (`R_C`), so it has no
+        // entry, as in Altium's files (`SCHLIB-FORMAT.md` §2.3).
+        assert!(text.contains("|KeyCount=1|"), "{text}");
+        assert!(!text.contains("R/C"), "{text}");
         assert!(
             text.contains(&format!(
-                "|%UTF8%LibRef1={utf8}|||LibRef1={}|SectionKey1={}",
+                "|%UTF8%LibRef0={utf8}|||LibRef0={}|SectionKey0={}",
                 "????????_".repeat(4),
                 "_".repeat(31)
             )),
@@ -3231,5 +3652,97 @@ mod tests {
         let mut buffer = std::io::Cursor::new(Vec::new());
         lib.write(&mut buffer).expect("write");
         buffer.into_inner()
+    }
+
+    /// A pin read back from a library holding only `pin`.
+    fn round_trip_pin(pin: Pin) -> Pin {
+        let mut symbol = Symbol::new("WIDE");
+        symbol.add_pin(pin);
+        let read = SchLib::read(Cursor::new(library_bytes(symbol))).expect("read");
+        read.get("WIDE").expect("symbol").pins[0].clone()
+    }
+
+    /// Each `PinWideText` value is applied on its own (`SCHLIB-FORMAT.md`
+    /// §7.3, §8.6): a long ASCII designator or name beside a scripted name
+    /// widened through a code page comes back whole, in either field.
+    #[test]
+    fn long_ascii_pin_strings_survive_beside_a_scripted_name() {
+        let long = "D".repeat(255);
+        for swap in [false, true] {
+            let (name, designator) = if swap {
+                (long.clone(), "\u{3a9}".to_string())
+            } else {
+                ("\u{3a9}".to_string(), long.clone())
+            };
+            let mut pin = Pin::new(&name, &designator, 0, 0, 10, PinOrientation::Left);
+            pin.name_code_page = Some(1250);
+            pin.description = "\u{b5}A typ".to_string();
+            let read = round_trip_pin(pin);
+            assert_eq!(read.name, name, "swap {swap}");
+            assert_eq!(read.designator, designator, "swap {swap}");
+            assert_eq!(read.description, "\u{b5}A typ", "swap {swap}");
+            assert!(read.name_code_page.is_some(), "swap {swap}");
+        }
+        // Without a scripted name, each wide value is applied too.
+        let mut pin = Pin::new("\u{7535}\u{963b}", &long, 0, 0, 10, PinOrientation::Left);
+        pin.description = "\u{b5}A typ".to_string();
+        let read = round_trip_pin(pin);
+        assert_eq!(read.name, "\u{7535}\u{963b}");
+        assert_eq!(read.designator, long);
+        assert_eq!(read.description, "\u{b5}A typ");
+        assert_eq!(read.name_code_page, None);
+    }
+
+    /// A `|` would end a `PinWideText` value (`SCHLIB-FORMAT.md` §8.6), so a
+    /// pin string that needs its wide form refuses one at write time instead
+    /// of reopening cut at the pipe.
+    #[test]
+    fn a_wide_pin_string_with_a_pipe_is_refused_at_write() {
+        let mut lib = SchLib::new();
+        let mut symbol = Symbol::new("PIPE");
+        let mut pin = Pin::new("\u{3a9}|CLK", "1", 0, 0, 10, PinOrientation::Left);
+        pin.description = "\u{b5}A|typ".to_string();
+        symbol.add_pin(pin);
+        lib.add(symbol);
+        let err = lib
+            .write(&mut Cursor::new(Vec::new()))
+            .expect_err("a pipe in a wide name is refused");
+        assert!(err.to_string().contains("pin.name"), "{err}");
+    }
+
+    /// Pin side streams are named beside the component's other streams,
+    /// which compare case-insensitively (`SCHLIB-FORMAT.md` §2.3): a carried
+    /// side stream may not take the name of `Data`, of a side stream written
+    /// beside it, or of a carried stream.
+    #[test]
+    fn colliding_pin_side_stream_names_are_refused() {
+        let write = |symbol: Symbol| {
+            let mut lib = SchLib::new();
+            lib.add(symbol);
+            lib.write(&mut Cursor::new(Vec::new()))
+        };
+        for name in ["data", "pinfrac", "", "a/b", &"P".repeat(32)] {
+            let mut symbol = Symbol::new("SIDE");
+            let mut pin = Pin::new("A", "1", 0, 0, 10, PinOrientation::Left);
+            pin.frac = Some(PinFrac {
+                x: 5,
+                ..PinFrac::default()
+            });
+            pin.side_entries = vec![(name.to_string(), vec![1, 2, 3])];
+            symbol.add_pin(pin);
+            assert!(write(symbol).is_err(), "{name:?} accepted");
+        }
+        let mut symbol = Symbol::new("SIDE");
+        let mut first = Pin::new("A", "1", 0, 0, 10, PinOrientation::Left);
+        first.side_entries = vec![("PinExtra".to_string(), vec![1])];
+        let mut second = Pin::new("B", "2", 0, 10, 10, PinOrientation::Left);
+        second.side_entries = vec![("PINEXTRA".to_string(), vec![2])];
+        symbol.add_pin(first);
+        symbol.add_pin(second);
+        assert!(write(symbol.clone()).is_err(), "case twins accepted");
+        symbol.pins[1].side_entries[0].0 = "PinExtra".to_string();
+        write(symbol.clone()).expect("one stream, two entries");
+        symbol.extra_streams = vec![("pinextra".to_string(), vec![0])];
+        assert!(write(symbol).is_err(), "carried stream collision accepted");
     }
 }

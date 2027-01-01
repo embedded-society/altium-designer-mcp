@@ -63,14 +63,14 @@ impl McpServer {
         // Render the footprint
         let ascii_art = Self::render_footprint_ascii(footprint, scale, max_width, max_height);
 
-        let result = json!({
+        let mut result = json!({
             "status": "success",
             "filepath": filepath,
             "component_name": component_name,
             "scale": scale,
             "render": ascii_art,
         });
-
+        super::mark_partial_pcblib(&library, &mut result);
         ToolCallResult::text(serde_json::to_string_pretty(&result).unwrap())
     }
 
@@ -316,7 +316,11 @@ impl McpServer {
             .map(|pin| (pin, Caption::pin(pin)))
             .collect();
         let labels = visible!(labels).filter(|label| !label.is_hidden);
-        let parameters = visible!(parameters).filter(|param| !param.hidden);
+        // Parameters have no display mode: they are shared by every mode
+        // (`SCHLIB-FORMAT.md` §9.3), so only their part is matched.
+        let parameters = symbol.parameters.iter().filter(|param| {
+            !param.hidden && !param.display_flags.disabled && view.includes(param.owner_part_id, -1)
+        });
         let captions: Vec<_> = labels
             .clone()
             .map(|label| Caption::label(label, symbol, view))
@@ -922,6 +926,87 @@ mod tests {
             );
             assert_eq!(picture.contains("HIDE"), show, "{render}");
             assert_eq!(picture.contains('4'), show, "{render}");
+        }
+    }
+
+    /// Parameters and the designator have no display mode
+    /// (`SCHLIB-FORMAT.md` §9.3): an alternate mode shows them too.
+    #[test]
+    fn render_symbol_shows_parameters_in_every_display_mode() {
+        use crate::altium::schlib::{Parameter, Pin, PinOrientation, Symbol};
+        use crate::altium::SchLib;
+
+        let dir = test_temp_dir();
+        let server = create_test_server(dir.path());
+        let mut symbol = Symbol::new("MODES");
+        symbol.display_mode_count = 2;
+        symbol.designator = "U?".to_string();
+        symbol.add_pin(Pin::new("A", "1", 0, 0, 10, PinOrientation::Left));
+        let mut alt = Pin::new("B", "1", 0, 0, 10, PinOrientation::Left);
+        alt.owner_part_display_mode = 1;
+        symbol.add_pin(alt);
+        let mut value = Parameter::new("Value", "QWERTY");
+        value.x = 20.0;
+        value.y = 20.0;
+        symbol.add_parameter(value);
+        let mut lib = SchLib::new();
+        lib.add(symbol);
+        let path = dir.path().join("Modes.SchLib");
+        lib.save(&path).unwrap();
+        for mode in [0, 1] {
+            let result = server.call_render_symbol(&json!({
+                "filepath": path.to_string_lossy(),
+                "component_name": "MODES",
+                "display_mode": mode,
+                "scale": 4.0,
+            }));
+            assert!(!result.is_error, "{}", get_result_text(&result));
+            let render = parse_result_json(&result)["render"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(render.contains("QWERTY"), "mode {mode}: {render}");
+            assert!(render.contains("U?"), "mode {mode}: {render}");
+        }
+    }
+
+    /// A label's `=Name` reference resolves in every display mode: the
+    /// parameters it names are shared by all modes (`SCHLIB-FORMAT.md` §9.3).
+    #[test]
+    fn render_symbol_resolves_label_references_in_every_display_mode() {
+        use crate::altium::schlib::{Label, Parameter, Symbol};
+        use crate::altium::SchLib;
+
+        let dir = test_temp_dir();
+        let server = create_test_server(dir.path());
+        let mut symbol = Symbol::new("REFS");
+        symbol.display_mode_count = 2;
+        let mut value = Parameter::new("Value", "4k7");
+        value.hidden = true;
+        symbol.add_parameter(value);
+        for mode in [0, 1] {
+            let mut label = Label::new(0.0, 0.0, "=Value");
+            label.display_flags.owner_part_display_mode = mode;
+            symbol.labels.push(label);
+        }
+        let mut lib = SchLib::new();
+        lib.add(symbol);
+        let path = dir.path().join("Refs.SchLib");
+        lib.save(&path).unwrap();
+        for mode in [0, 1] {
+            let result = server.call_render_symbol(&json!({
+                "filepath": path.to_string_lossy(),
+                "component_name": "REFS",
+                "display_mode": mode,
+                "scale": 4.0,
+            }));
+            assert!(!result.is_error, "{}", get_result_text(&result));
+            let render = parse_result_json(&result)["render"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(render.contains("4k7"), "mode {mode}: {render}");
+            assert!(!render.contains("=Value"), "mode {mode}: {render}");
         }
     }
 

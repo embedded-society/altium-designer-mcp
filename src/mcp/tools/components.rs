@@ -71,7 +71,7 @@ impl McpServer {
         use crate::altium::PcbLib;
 
         // Read the library
-        let mut library = match PcbLib::open(filepath) {
+        let mut library = match PcbLib::open_complete(filepath) {
             Ok(lib) => lib,
             Err(e) => return ToolCallResult::error(format!("Failed to read library: {e}")),
         };
@@ -286,7 +286,7 @@ impl McpServer {
         use crate::altium::PcbLib;
 
         // Read the library
-        let mut library = match PcbLib::open(filepath) {
+        let mut library = match PcbLib::open_complete(filepath) {
             Ok(lib) => lib,
             Err(e) => return ToolCallResult::error(format!("Failed to read library: {e}")),
         };
@@ -530,7 +530,7 @@ impl McpServer {
         use crate::altium::PcbLib;
 
         // Read the source library
-        let source_library = match PcbLib::open(source_filepath) {
+        let source_library = match PcbLib::open_complete(source_filepath) {
             Ok(lib) => lib,
             Err(e) => return ToolCallResult::error(format!("Failed to read source library: {e}")),
         };
@@ -600,7 +600,7 @@ impl McpServer {
 
         // Read or create the target library
         let mut target_library = if std::path::Path::new(target_filepath).exists() {
-            match PcbLib::open(target_filepath) {
+            match PcbLib::open_complete(target_filepath) {
                 Ok(lib) => lib,
                 Err(e) => {
                     return ToolCallResult::error(format!("Failed to read target library: {e}"))
@@ -752,6 +752,9 @@ impl McpServer {
             ));
         }
 
+        // Its FontIDs refer to the source library's font table; remap them
+        // into the target's (`SCHLIB-FORMAT.md` §4.2).
+        target_library.import_symbol_fonts(&mut new_symbol, &source_library);
         // Add the symbol to target library
         target_library.add(new_symbol);
 
@@ -902,7 +905,7 @@ impl McpServer {
 
         // Read or create target library
         let mut target_library = if std::path::Path::new(target_filepath).exists() {
-            match PcbLib::open(target_filepath) {
+            match PcbLib::open_complete(target_filepath) {
                 Ok(lib) => lib,
                 Err(e) => {
                     return ToolCallResult::error(format!("Failed to read target library: {e}"))
@@ -933,7 +936,7 @@ impl McpServer {
         let mut source_details: Vec<Value> = Vec::new();
 
         for source_path in source_paths {
-            let source_library = match PcbLib::open(source_path) {
+            let source_library = match PcbLib::open_complete(source_path) {
                 Ok(lib) => lib,
                 Err(e) => {
                     return ToolCallResult::error(format!(
@@ -1185,6 +1188,8 @@ impl McpServer {
                 if dry_run {
                     simulated_names.insert(crate::altium::folded_name(&sym_to_add.name));
                 } else {
+                    // FontIDs refer to the source's font table (§4.2).
+                    target_library.import_symbol_fonts(&mut sym_to_add, &source_library);
                     target_library.add(sym_to_add);
                 }
                 source_merged += 1;
@@ -1296,7 +1301,7 @@ impl McpServer {
         use crate::altium::PcbLib;
 
         // Read the library
-        let mut library = match PcbLib::open(filepath) {
+        let mut library = match PcbLib::open_complete(filepath) {
             Ok(lib) => lib,
             Err(e) => {
                 let result = json!({
@@ -1405,6 +1410,10 @@ impl McpServer {
 
         // Perform the reordering
         let new_order = library.reorder(order);
+
+        if let Err(e) = library.check_pin_fields() {
+            return ToolCallResult::error(e);
+        }
 
         // Create backup before destructive operation
         if let Err(e) = Self::create_backup(filepath) {
@@ -1795,12 +1804,13 @@ mod tests {
             "the original keeps its identity"
         );
         assert_eq!(orig.pads[0].unique_id.as_deref(), Some("ORIGPAD1"));
-        assert!(
-            copy.guid.is_none(),
-            "the copy has no inherited footprint identity"
-        );
-        assert!(
-            copy.pads[0].guid.is_none(),
+        // The copy is written as a new footprint: fresh identities of its
+        // own (`PCBLIB-FORMAT.md` §7.5, §7.5.1), none inherited.
+        assert!(copy.guid.is_some(), "the copy gets a footprint identity");
+        assert_ne!(copy.guid, orig.guid, "no inherited footprint identity");
+        assert!(copy.pads[0].guid.is_some(), "the copy's pad gets a GUID");
+        assert_ne!(
+            copy.pads[0].guid, orig.pads[0].guid,
             "no inherited primitive identity"
         );
         assert_ne!(copy.pads[0].unique_id, orig.pads[0].unique_id);

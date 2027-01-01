@@ -14,11 +14,13 @@ impl PcbLib {
     ///
     /// # Errors
     ///
-    /// Returns an error if the library cannot be serialised.
+    /// Returns an error if the read was incomplete (see
+    /// [`Self::ensure_complete`]) or the library cannot be serialised.
     pub fn write(
         &mut self,
         writer: impl std::io::Read + std::io::Write + std::io::Seek,
     ) -> AltiumResult<()> {
+        self.ensure_complete()?;
         // A library read from disk is written back in the code page it was
         // authored in; one built in memory, in the server's.
         let encoding = self.ansi_encoding();
@@ -26,6 +28,7 @@ impl PcbLib {
     }
 
     /// The body of [`Self::write`], run under the library's ANSI encoding.
+    #[allow(clippy::too_many_lines)] // one storage after another, in file order
     fn write_scoped(
         &mut self,
         writer: impl std::io::Read + std::io::Write + std::io::Seek,
@@ -72,6 +75,9 @@ impl PcbLib {
 
         // Convert model_3d references to ComponentBody + EmbeddedModel before writing
         self.prepare_3d_models_for_writing()?;
+        // Identities after the bodies exist, so a freshly embedded STEP body
+        // is given its GUID with the rest of a new footprint (§7.5).
+        self.assign_new_identities();
 
         let mut cfb = crate::altium::create_ole(writer)?;
 
@@ -158,10 +164,16 @@ impl PcbLib {
         // Write embedded 3D models if present (under /Library/Models/)
         self.write_models(&mut cfb)?;
 
-        // Write each footprint using its OLE-safe name
-        for (footprint, ole_name) in self.footprints.iter().zip(ole_names.iter()) {
-            Self::write_footprint(&mut cfb, footprint, ole_name)?;
-        }
+        // Write each footprint using its OLE-safe name, every pad in the one
+        // block length the library's pads share (`PCBLIB-FORMAT.md` §10
+        // item 5).
+        let pad_extension = writer::library_pad_extension(&self.footprints);
+        writer::with_pad_extension(pad_extension, || {
+            for (footprint, ole_name) in self.footprints.iter().zip(ole_names.iter()) {
+                Self::write_footprint(&mut cfb, footprint, ole_name)?;
+            }
+            AltiumResult::Ok(())
+        })?;
 
         // Write the root FileVersionInfo metadata storage: as read, else
         // Altium's own.
@@ -287,6 +299,7 @@ impl PcbLib {
                 |n| n.to_string_lossy().to_string(),
             );
 
+            let checksum = writer::step_checksum(&step_data);
             self.models
                 .push(EmbeddedModel::new(&guid, &filename, step_data));
             // Read-back aliases name physical layers. Resolving M4 as Top
@@ -296,9 +309,15 @@ impl PcbLib {
                 Some(layer) if layer != Layer::Top3DBody || m6_is_bottom => layer,
                 _ => top_body,
             };
-            footprint
-                .component_bodies
-                .push(Self::embedded_body(model_3d, extent, guid, filename, layer));
+            let mut body = Self::embedded_body(model_3d, extent, guid, filename, layer, checksum);
+            // A footprint that already has its identities (read from a file,
+            // or saved before) gives the body it gains a GUID of its own; a
+            // new footprint gets all of its identities together after this
+            // pass (`assign_new_identities`, `PCBLIB-FORMAT.md` §7.5).
+            if footprint.guid.is_some() {
+                body.guid = Some(format!("{{{}}}", Uuid::new_v4().to_string().to_uppercase()));
+            }
+            footprint.component_bodies.push(body);
 
             tracing::debug!(
                 footprint = %footprint.name,
@@ -307,7 +326,31 @@ impl PcbLib {
             );
         }
 
+        self.fill_model_checksums();
         Ok(())
+    }
+
+    /// Gives every embedded body whose `MODEL.CHECKSUM` is 0 the checksum of
+    /// the model it names (`PCBLIB-FORMAT.md` §6.4, §10 item 6: write the
+    /// checksum). A body that already carries a checksum keeps it, so a
+    /// library read from Altium goes back as it was read.
+    fn fill_model_checksums(&mut self) {
+        let checksums: std::collections::HashMap<String, u32> = self
+            .models
+            .iter()
+            .filter(|model| !model.data.is_empty())
+            .map(|model| (model.id.to_lowercase(), writer::step_checksum(&model.data)))
+            .collect();
+        for body in self
+            .footprints
+            .iter_mut()
+            .flat_map(|footprint| &mut footprint.component_bodies)
+            .filter(|body| body.embedded && body.model_checksum == 0)
+        {
+            if let Some(&checksum) = checksums.get(&body.model_id.to_lowercase()) {
+                body.model_checksum = i64::from(checksum);
+            }
+        }
     }
 
     /// The `ComponentBody` for a freshly embedded `model_3d` on `layer`.
@@ -321,6 +364,7 @@ impl PcbLib {
         guid: String,
         filename: String,
         layer: Layer,
+        checksum: u32,
     ) -> ComponentBody {
         ComponentBody {
             model_id: guid,
@@ -357,7 +401,8 @@ impl PcbLib {
             },
             unique_id: None,
             guid: None,
-            model_checksum: 0, // Fresh embed; Altium computes the real checksum on save.
+            // `MODEL.CHECKSUM` is written unsigned (`PCBLIB-FORMAT.md` §6.4).
+            model_checksum: i64::from(checksum),
             name: " ".to_string(),
             kind: 0,
             sub_poly_index: -1,
@@ -622,7 +667,9 @@ impl PcbLib {
     }
 
     /// The `/Library/ComponentParamsTOC/Data` stream this crate builds: one
-    /// CRLF-terminated line per footprint, in the library's ANSI code page.
+    /// line per footprint in the library's ANSI code page, each ending in CR LF
+    /// as in every Altium-written TOC (the last line too: `PCBLIB-FORMAT.md`
+    /// §6.3 counts that CR LF as part of the line's `Description`).
     pub(crate) fn component_params_toc_stream(&self) -> Vec<u8> {
         use std::fmt::Write as _;
 
@@ -631,7 +678,7 @@ impl PcbLib {
             // Height as the footprint's HEIGHT parameter states it, without
             // the unit: an Altium-written TOC lists `Height=35.4331` for a
             // footprint of `HEIGHT=35.4331mil` (`Height=0` at zero).
-            let height = writer::format_mil_coord(fp.height);
+            let height = writer::format_height_mil(fp.height);
             let _ = write!(
                 toc,
                 "Name={}|Pad Count={}|Height={}|Description={}\r\n",
@@ -641,11 +688,28 @@ impl PcbLib {
                 fp.description
             );
         }
+        // A library with Unicode names wraps the lines in `|UNICODE=EXISTS`
+        // and adds the twins of the first name and the last description
+        // (`PCBLIB-FORMAT.md` §6.3).
+        let mut bytes = crate::altium::encode_ansi(&toc, self.ansi_encoding());
+        if let Some((name, description)) =
+            writer::toc_unicode_twins(&self.footprints, self.ansi_encoding())
+        {
+            let mut tail = String::new();
+            if let Some(name) = name {
+                let _ = write!(tail, "|UNICODE__NAME={name}");
+            }
+            if let Some(description) = description {
+                let _ = write!(tail, "|UNICODE__DESCRIPTION={description}");
+            }
+            tail.push_str("|UNICODE=EXISTS");
+            let mut wrapped = b"|UNICODE=EXISTS".to_vec();
+            wrapped.append(&mut bytes);
+            wrapped.extend_from_slice(tail.as_bytes());
+            bytes = wrapped;
+        }
         let mut stream = Vec::new();
-        crate::altium::framing::write_cstring_param_block(
-            &mut stream,
-            &crate::altium::encode_ansi(&toc, self.ansi_encoding()),
-        );
+        crate::altium::framing::write_cstring_param_block(&mut stream, &bytes);
         stream
     }
 
@@ -660,8 +724,8 @@ impl PcbLib {
     ) -> AltiumResult<()> {
         use uuid::Uuid;
 
-        // LayerKindMapping: the library's own, as read; else an empty mapping,
-        // [u32 textLen][UTF-16LE "1.0\0"][u32 signature=0][u32 count=0].
+        // LayerKindMapping: the library's own, as read; else the mapping of
+        // the `MECHKIND` keys written (see below).
         // Only what the caller declared contributes a Layer Type, merged into
         // what was read so untouched layers keep theirs. A layer the library
         // merely uses (a courtyard primitive on Mechanical 4) is not a
@@ -669,20 +733,39 @@ impl PcbLib {
         // A layer that left the pair that gave it a type has that type removed.
         // With nothing declared the stream is written exactly as read: a
         // library Altium wrote must come back byte for byte.
+        //
+        // `PCBLIB-FORMAT.md` §9.2: writers keep the mapping equal to the
+        // `MECHKIND` keys, and Altium builds an empty mapping from the keys. So
+        // a library built in memory gets the mapping of the keys it is written
+        // with, and a declaration merged into an empty mapping starts from the
+        // keys the library was read with, not from nothing.
         let stack = self.stack_overrides();
         let entries = super::layer_stack::layer_kind_entries(&stack);
         let cleared = super::layer_stack::layer_kind_cleared(&stack);
-        let lkm = if entries.is_empty() && cleared.is_empty() {
-            self.metadata
-                .layer_kind_mapping
-                .clone()
-                .unwrap_or_else(Self::empty_layer_kind_mapping)
-        } else {
-            super::layer_stack::merge_layer_kind_mapping(
-                self.metadata.layer_kind_mapping.as_deref(),
-                &entries,
-                &cleared,
-            )
+        let read = self.metadata.layer_kind_mapping.as_deref();
+        let lkm = match read {
+            None => {
+                let block = crate::altium::decode_windows1252(&self.library_params());
+                super::layer_kind::encode_layer_kind_mapping(
+                    &super::layer_stack::layer_kind_entries_from_keys(&block),
+                )
+            }
+            Some(bytes) if entries.is_empty() && cleared.is_empty() => bytes.to_vec(),
+            Some(bytes) if super::layer_stack::decode_layer_kind_mapping(bytes).is_empty() => {
+                let block = self
+                    .metadata
+                    .library_params
+                    .as_deref()
+                    .map(crate::altium::decode_windows1252)
+                    .unwrap_or_default();
+                let base = super::layer_kind::encode_layer_kind_mapping(
+                    &super::layer_stack::layer_kind_entries_from_keys(&block),
+                );
+                super::layer_stack::merge_layer_kind_mapping(Some(&base), &entries, &cleared)
+            }
+            Some(bytes) => {
+                super::layer_stack::merge_layer_kind_mapping(Some(bytes), &entries, &cleared)
+            }
         };
         Self::write_meta_storage(cfb, "/Library/LayerKindMapping", 1, &lkm)?;
 
@@ -816,19 +899,6 @@ impl PcbLib {
             &self.carried_layer_pairs(),
         );
         crate::altium::encode_windows1252(&rewritten)
-    }
-
-    /// An empty `LayerKindMapping` stream, for a library that carries none:
-    /// `[u32 textLen][UTF-16LE "1.0\0"][u32 signature=0][u32 count=0]`.
-    fn empty_layer_kind_mapping() -> Vec<u8> {
-        let text16: Vec<u8> = "1.0\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let mut lkm = Vec::with_capacity(text16.len() + 12);
-        #[allow(clippy::cast_possible_truncation)]
-        lkm.extend_from_slice(&(text16.len() as u32).to_le_bytes());
-        lkm.extend_from_slice(&text16);
-        lkm.extend_from_slice(&0u32.to_le_bytes()); // signature
-        lkm.extend_from_slice(&0u32.to_le_bytes()); // entry count
-        lkm
     }
 
     /// The value of `key` in a raw `|KEY=VALUE|` block, as wire text.
@@ -1168,6 +1238,29 @@ mod tests {
         cfb.flush().expect("flush");
     }
 
+    /// `PCBLIB-FORMAT.md` §9.2: a new library's `LayerKindMapping` names the
+    /// kinds its `MECHKIND` keys name, not none.
+    #[test]
+    fn a_new_library_maps_the_layer_kinds_its_keys_name() {
+        use crate::altium::pcblib::layer_stack::{
+            decode_layer_kind_mapping, layer_kind_entries_from_keys,
+        };
+        let dir = temp_dir();
+        let path = dir.path().join("New.PcbLib");
+        let mut lib = PcbLib::new();
+        let mut fp = Footprint::new("FP");
+        fp.add_pad(Pad::smd("1", 0.0, 0.0, 1.0, 1.0));
+        lib.add(fp);
+        lib.save(&path).expect("save");
+
+        let mapping = read_stream(&path, "/Library/LayerKindMapping/Data").expect("mapping");
+        let mapped = decode_layer_kind_mapping(&mapping);
+        let params = read_stream(&path, "/Library/Data").expect("params");
+        let keys = layer_kind_entries_from_keys(&crate::altium::decode_windows1252(&params));
+        assert_eq!(mapped.len(), 6, "{mapped:?}");
+        assert_eq!(mapped, keys);
+    }
+
     #[test]
     fn a_footprints_sub_storage_is_not_a_footprint_and_its_streams_go_back() {
         let dir = temp_dir();
@@ -1251,6 +1344,120 @@ mod tests {
             read_stream(&rewritten, "/FP/ExtendedPrimitiveInformation/Data").is_none(),
             "a stream naming primitive 0 must not be attached to a changed sequence"
         );
+    }
+
+    /// The main-block length of every pad of `lib` after a write and read.
+    fn pad_block_lengths(lib: &mut PcbLib) -> Vec<usize> {
+        let mut buffer = std::io::Cursor::new(Vec::new());
+        lib.write(&mut buffer).unwrap();
+        buffer.set_position(0);
+        let back = PcbLib::read(buffer).unwrap();
+        back.footprints
+            .iter()
+            .flat_map(|fp| &fp.pads)
+            .map(|pad| 61 + pad.raw_tail.as_ref().map_or(0, Vec::len))
+            .collect()
+    }
+
+    /// One library holds one era's pad blocks (`PCBLIB-FORMAT.md` §8.1,
+    /// §10 item 5): a footprint added to a library whose pads are all 194
+    /// bytes (AD24, `pipe.PcbLib`) gets 194-byte pads too, and a library that
+    /// mixes 194 and 202 is written all 202, the current era. Thermal-relief
+    /// pads keep their entries (`thermal_relief.PcbLib`: 194 and 228).
+    #[test]
+    fn every_pad_of_a_library_is_written_in_one_block_length() {
+        use crate::altium::pcblib::{Footprint, Pad};
+        let new_footprint = || {
+            let mut fp = Footprint::new("NEW_ONE");
+            fp.add_pad(Pad::smd("1", 0.0, 0.0, 1.0, 1.0));
+            fp
+        };
+        let mut lib = PcbLib::open("scripts/samples/manual/pipe.PcbLib").unwrap();
+        assert_eq!(pad_block_lengths(&mut lib), [194]);
+        lib.add(new_footprint());
+        assert_eq!(pad_block_lengths(&mut lib), [194, 194]);
+
+        let mut lib = PcbLib::open("scripts/samples/manual/thermal_relief.PcbLib").unwrap();
+        let before = pad_block_lengths(&mut lib);
+        lib.add(new_footprint());
+        let mut after = pad_block_lengths(&mut lib);
+        assert_eq!(after.pop(), Some(194));
+        assert_eq!(after, before, "an all-N=18 library is left as read");
+
+        let mut lib = PcbLib::open("scripts/samples/manual/test_pads.PcbLib").unwrap();
+        let aged = PcbLib::open("scripts/samples/manual/pipe.PcbLib").unwrap();
+        lib.add(aged.footprints[0].clone());
+        let lengths = pad_block_lengths(&mut lib);
+        assert!(lengths.iter().all(|&n| n == 202), "{lengths:?}");
+    }
+
+    /// The conversion keeps every field: an AD24 pad raised to the 202-byte
+    /// form reads back with the same geometry and settings.
+    #[test]
+    fn a_pad_raised_to_the_current_block_keeps_its_fields() {
+        let mut lib = PcbLib::open("scripts/samples/manual/test_pads.PcbLib").unwrap();
+        let aged = PcbLib::open("scripts/samples/manual/thermal_relief.PcbLib").unwrap();
+        let originals: Vec<_> = aged
+            .footprints
+            .iter()
+            .flat_map(|fp| fp.pads.clone())
+            .collect();
+        for fp in &aged.footprints {
+            let mut fp = fp.clone();
+            fp.storage_name = None;
+            lib.add(fp);
+        }
+        let mut buffer = std::io::Cursor::new(Vec::new());
+        lib.write(&mut buffer).unwrap();
+        buffer.set_position(0);
+        let back = PcbLib::read(buffer).unwrap();
+        let raised: Vec<_> = aged
+            .footprints
+            .iter()
+            .flat_map(|fp| back.get(&fp.name).unwrap().pads.clone())
+            .collect();
+        assert_eq!(raised.len(), originals.len());
+        for (a, b) in originals.iter().zip(&raised) {
+            let tail = b.raw_tail.as_ref().unwrap();
+            assert_eq!(u32::from_le_bytes(tail[111..115].try_into().unwrap()), 26);
+            assert_eq!(a.polygon_connect, b.polygon_connect, "{}", a.designator);
+            let mut a = a.clone();
+            let mut b = b.clone();
+            a.raw_tail = None;
+            b.raw_tail = None;
+            assert_eq!(a, b);
+        }
+    }
+
+    /// `PCBLIB-FORMAT.md` §6.3: Altium's TOC of a library with Unicode names
+    /// is the one this crate builds, `|UNICODE=EXISTS` wrapper and twins
+    /// included; every line, the last too, ends in CR LF in every Altium
+    /// sample.
+    #[test]
+    fn the_toc_carries_the_unicode_twins_altium_writes() {
+        let path = "scripts/samples/manual/i18n4.PcbLib";
+        let altium = read_stream(
+            std::path::Path::new(path),
+            "/Library/ComponentParamsTOC/Data",
+        )
+        .expect("toc");
+        let lib = PcbLib::open(path).expect("read");
+        assert_eq!(
+            String::from_utf8_lossy(&lib.component_params_toc_stream()),
+            String::from_utf8_lossy(&altium)
+        );
+        for sample in ["layer_kinds", "test_pads", "plane_and_via"] {
+            let path = format!("scripts/samples/manual/{sample}.PcbLib");
+            let lib = PcbLib::open(&path).expect("read");
+            let built = lib.component_params_toc_stream();
+            assert!(built.ends_with(b"\r\n\0"), "{sample}");
+            let altium = read_stream(
+                std::path::Path::new(&path),
+                "/Library/ComponentParamsTOC/Data",
+            )
+            .expect("toc");
+            assert_eq!(built, altium, "{sample}");
+        }
     }
 
     #[test]
@@ -1599,8 +1806,8 @@ mod tests {
         let params =
             crate::altium::read_stream_opt(&mut cfb, "/TALL/Parameters").expect("Parameters");
         assert!(
-            crate::altium::decode_windows1252(&params).contains("|HEIGHT=98.425197mil|"),
-            "2.5 mm in mils"
+            crate::altium::decode_windows1252(&params).contains("|HEIGHT=98.4252mil|"),
+            "2.5 mm in mils, at most 4 decimals (`PCBLIB-FORMAT.md` §7.3)"
         );
         let reread = PcbLib::open(&path).expect("read back");
         let tall = reread.get("TALL").expect("TALL");

@@ -9,6 +9,18 @@ marked *unmodelled* rather than omitted.
 > **Note:** Cross-referenced against AltiumSharp, pyAltiumLib and Altium-authored sample libraries.
 > See [References](#references) for links.
 
+## Incomplete reads
+
+When a footprint contains more records than its `Header` declares, the reader
+shows the declared records. A truncated record also leaves only the preceding
+records available for inspection. Check `status` and `read_warnings` before
+using a result. A CSV summary, a single footprint or a rendered preview may
+show only part of the library. `validate_library` reports `incomplete_read`.
+
+The server refuses a JSON export, a comparison or an edit based on an
+incomplete read. For example, appending an unrelated footprint cannot
+silently discard a pad that lies beyond another footprint's declared count.
+
 ## File Structure
 
 PcbLib files are OLE Compound Documents (CFB format, **OLE v3 with 512-byte sectors**) containing:
@@ -129,6 +141,12 @@ Within each string block the 4-byte and 1-byte lengths are the SAME value (redun
 
 > **Note:** Component metadata (names, descriptions) is stored in `/Library/Data`, not in `FileHeader`.
 
+On read, the text decides whether the file is read (`PCBLIB-FORMAT.md` §2.3, §11 item 1): a
+compound file without a `FileHeader` stream, a header with the `.PcbDoc` text (`PCB 6.0 Binary
+File`, on which Altium Designer loads no primitives) and a header without the library text are
+refused with an error. The f64 and the token are not checked; shorter forms that hold the text
+(40 and 32 bytes) are read.
+
 ## `/Library/Data` Stream
 
 Contains library-level parameters and the component directory:
@@ -167,12 +185,21 @@ no kind. `read_pcblib` reports the enabled layers and any with a kind as
 `mechanical_layers`, and the pairs as `pairs` on `get_layer_pairs`. The legacy
 `LAYER{id}MECHKIND` / `LAYER_V8_{n}MECHKIND` keys and the binary
 `/Library/LayerKindMapping/Data` stream also record Layer Types. The reader gets the top and
-bottom layer numbers from `MECHPAIR{n}L1/L2` and their names and kinds from the V9 cache.
+bottom layer numbers from `MECHPAIR{n}L1/L2` and their names from the V9 cache. Their kinds
+come from `LayerKindMapping`, which governs when it and the `MECHKIND` keys disagree
+(`PCBLIB-FORMAT.md` §9.2): a layer the mapping does not list has no kind. Only when the mapping
+is empty does the reader take the kinds from the V9 `MECHKIND` keys, as Altium does. Mechanical
+layers above 32 are not listed.
 
 **Authoring a stack.** `write_pcblib`'s `mechanical_layers` / `layer_pairs` rewrite only
 the entries they name — a layer's `NAME`, `MECHENABLED` and `MECHKIND`, the pair's
 `MECHPAIR{n}L1/L2` records, and the `LayerKindMapping` entries the Layer Type resolves from
-— leaving every other entry of the block as it was read. A pair the declaration does not
+— leaving every other entry of the block as it was read. A layer's `NAME`, `MECHENABLED` and
+`MECHKIND` are written in the V8 (`LAYER_V8_{k}…`, matched by `LAYERID`) and V6
+(`LAYER{56+n}…`, Mechanical 1-16) tables too, where the block holds them, so the kinds of all
+three families stay equal (`PCBLIB-FORMAT.md` §9.2). A library built in memory is written with a
+`LayerKindMapping` equal to its `MECHKIND` keys, and a declaration merged into a library whose
+mapping is empty starts from the kinds of its keys. A pair the declaration does not
 replace keeps its `MECHPAIR` records, and a layer a primitive merely uses keeps its name and
 enabled flag: only the two layers of a pair that was replaced lose their Layer Type, since
 nothing backs it any more. Altium registers a pair only when its `MECHPAIR` records sit inside
@@ -270,7 +297,8 @@ no pipe).
 
 **Header:** `[record_count:4 LE u32]`
 
-**Data:** Block-prefixed records, one per primitive **that carries a unique id**:
+**Data:** Block-prefixed records, one per **pad** that carries a unique id (`PCBLIB-FORMAT.md`
+§7.5.1: only pads have an entry, and a footprint without pads has no such storage):
 
 ```text
 [block_len:4]["|PRIMITIVEINDEX=0|PRIMITIVEOBJECTID=Pad|UNIQUEID=ABCD1234" + \x00]
@@ -279,7 +307,7 @@ no pipe).
 | Field | Description |
 |-------|-------------|
 | `PRIMITIVEINDEX` | Single **global 0-based ordinal** over ALL primitives, in Data-stream order |
-| `PRIMITIVEOBJECTID` | Primitive type name (Pad, Via, Track, Arc, Text, Region, Fill, ComponentBody) |
+| `PRIMITIVEOBJECTID` | Primitive type name; `Pad` in every record Altium writes. The reader accepts other names; the writer writes pads only, so a `unique_id` given to any other primitive is not stored |
 | `UNIQUEID` | 8-character alphanumeric identifier, **often empty** |
 
 > **Note:** `PRIMITIVEINDEX` is NOT a per-type index. Every primitive consumes an ordinal in the
@@ -312,6 +340,13 @@ not a per-kind index: across the 22 golden footprints the ordinals are a permuta
 once the kind-85 record (always ordinal 0) is set aside, and `PRIMPROPS` has its regions at 0, 4,
 5 and 6 with a pad at 1 and texts at 2 and 3. Both streams are therefore meaningless unless the
 Data stream keeps the primitive order the file was written with.
+
+A library whose pads use the current 202-byte main block (era A6, `PCBLIB-FORMAT.md` §1.4) has
+both streams for every footprint. When such a library is written, a footprint built in memory with
+no identity at all gets a fresh GUID for itself and each primitive and a fresh 8-character unique
+id (`A-Z`, `0-9`) for each pad; the values are kept in the footprint, so saving the library again
+writes the same ones. Footprints read from a file, and every footprint of a library on the older
+194-byte block, keep what they have.
 
 Altium stores the records in an order of its own, not ordinal order. A footprint read from a file
 gets its stream back as read while it holds exactly the records the primitives carry; once one
@@ -346,6 +381,15 @@ There is **NO end-of-stream marker**. Altium reads exactly the primitive count d
 component `Header` stream; a trailing `0x00` byte is mis-read as a record with object-id 0 and
 breaks the stream (issue #68). Never emit one.
 
+The reader follows `PCBLIB-FORMAT.md` §7.1 and §11 item 3: it reads records with the block
+lengths from their prefixes until it has read the `Header` count or reaches the end of the
+stream, whichever comes first, and ignores trailing bytes too short for a record (under 5). An
+unknown record type, or a record a parser cannot read, fails the read of the library with an
+error naming the footprint, the record and its offset, instead of dropping the rest of the
+footprint. A last record whose blocks run past the end of the stream ends the read with a
+warning. The name block names the footprint: when it differs from `PATTERN`, the name block wins
+(`PCBLIB-FORMAT.md` §2.6), with a warning.
+
 ### Record Types
 
 | ID | Type | Description |
@@ -371,7 +415,7 @@ Every sub-block is length-prefixed:
 
 | Block Type | Maximum Size |
 |------------|--------------|
-| Standard block | 100,000 bytes |
+| Standard block | no limit beyond the stream's own length |
 | UniqueID record | 10,000 bytes |
 | String field | 255 bytes |
 
@@ -379,7 +423,7 @@ Every sub-block is length-prefixed:
 
 | Primitive | Reader minimum | Writer output | Notes |
 |-----------|----------------|---------------|-------|
-| Pad geometry (Block 4) | 52 bytes | 202 bytes | Altium rejects pads with a shorter main block |
+| Pad geometry (Block 4) | 52 bytes | 202 bytes (194 in a library whose pads all have 194) | Altium rejects pads with a shorter main block |
 | Pad size/shape (Block 5) | — | 0, 320, 576 or 636 + 15 bytes per entry | See [Pad](#pad-0x02) |
 | Track | 33 bytes | 49 bytes | Extended tail from offset 33 |
 | Arc | 45 bytes | 60 bytes | Extended tail from offset 45 |
@@ -507,6 +551,12 @@ Several primitives carry a derived 32-bit "v7 saved layer id" alongside the laye
 | 37 / 38 (solder) | `0x0103000A` / `0x0103000B` |
 | 55 / 56 / 73 | `0x0103000C` / `0x0103000D` / `0x0103000E` |
 | 74 (multi-layer) + fallback | `0x0103000F` |
+| 75-85 (special layers) | `0x01030010`-`0x0103001A` |
+
+Version 1.6.1 could write a special layer byte (75-85) alongside the V7 id for Multi-Layer.
+The reader gives that V7 id precedence. A track with byte 81 (Pad Hole Layer) and
+`0x0103000F` therefore reads as Multi-Layer, with 81 preserved in `raw_layer_id`.
+Check the intended layer against the original design before editing such a track.
 
 ## Common Header (13 bytes)
 
@@ -568,14 +618,23 @@ Pads have 6 blocks:
 | 1 | Reserved — a 1-byte block containing `0x00` |
 | 2 | Marker string `\|&\|0` (`WriteStringBlock`) |
 | 3 | Reserved — a 1-byte block containing `0x00` |
-| 4 | Main geometry block (202 bytes from scratch; AD24 writes 194 — see below) |
+| 4 | Main geometry block (202 bytes from scratch; AD24 writes 194 — see below; one length per library) |
 | 5 | Size/shape block (empty, 651 bytes, or the legacy 320/576-byte per-layer form) |
 
 **Block 4 — main geometry.** Offsets 0-60 are typed geometry; the bytes from 61 on are the
 extended tail. A pad built from scratch gets the 141-byte tail of `PAD_EXTENDED_TAIL_TEMPLATE`
 (captured from a standard Altium pad; 202 bytes in all); AD24 itself writes a 133-byte tail (194
 bytes in all) with two bytes differing, so a read pad's tail is carried as `raw_tail` and
-replayed as the base — length included — with the modelled fields overlaid:
+replayed as the base with the modelled fields overlaid.
+
+The length is 176 + *N*, with *N* the extension length stored @172 (`PCBDOC-FORMAT.md` §6.16.5:
+18 for 194 bytes, 26 for 202). A library uses one era's block lengths for all its pads
+(`PCBLIB-FORMAT.md` §8.1, §10 item 5), so the writer picks one *N* per library: 18 when every
+pad read from the file has *N* = 18 (an AD24 library), else 26, the length new pads get and to
+which Altium Designer 26 rewrites every pad. A pad of the other length is converted: the bytes of
+the longer form that the shorter one lacks are filled from the fields both share (the f32 delay
+@180 becomes the f64 @194 of the 26 form; the paste percentage @186 starts at 0), *N* @172 is
+set, and a polygon-connect entry moves with the end of the block.
 
 | Offset | Size | Field | Modelled |
 |--------|------|-------|----------|
@@ -614,20 +673,32 @@ replayed as the base — length included — with the modelled fields overlaid:
 | 142-157 | 16 | Identity GUID B (`identity_guid_b`; as GUID A) | yes |
 | 162-165 | 4 | Hole positive tolerance (i32; `0x7FFFFFFF` = unset) | yes |
 | 166-169 | 4 | Hole negative tolerance (i32; `0x7FFFFFFF` = unset) | yes |
-| 172 | 1 | Format marker (`0x1A` PcbLib / `0x12` PcbDoc) | template |
+| 172-175 | 4 | Extension length *N* (u32, 18 for AD24 or 26 for Altium Designer 26) | framing |
+| 176-179 | 4 | Polygon-connect entry count | framing |
+| 180-183 | 4 | Pad-to-die delay (f32) | replay |
 | 185 | 1 | Reserved marker (`0x03` in the from-scratch template; AD24 writes `0x01`, kept as read) | template / replay |
+| 194-201 | 8 | Pad-to-die delay (f64, only when *N* = 26) | replay or conversion |
 
 All remaining bytes of the tail are reserved / cache values replayed verbatim — from `raw_tail`
 for a read pad, from the template for one built from scratch.
 
-**Polygon-connect override (@176, @194-227).** AD24 writes a 194-byte main block for every pad.
+**Polygon-connect override (@176, @176+*N*…).** AD24 writes a 194-byte main block (*N* = 18)
+for every pad; the offsets below are for that block, and for *N* = 26 the entry size and the
+entry sit 8 bytes later (entry size @202, entry @206-235, 236 bytes in all).
 A pad whose Pad Stack → Thermal Relief box is ticked carries its own polygon-connect style (the
 "Edit Polygon Connect Style" dialog) as one 30-byte entry, counted @176 and stored after an
 entry size of 30, making the block 228 bytes long; a pad with the box unticked counts 0, has
 neither the size nor the entry, and takes the style from the design rules. A via keeps the
 same entry the same way, at other offsets (see [Via](#via-0x03)). The bytes
 @67-85 above are the *power-plane* connection and do not change with this box.
-Established by `manual/thermal_relief.PcbLib`, seven pads that each change one or two settings:
+
+Version 1.6.1 could write *N* = 26 but place a single override after only 194 bytes.
+The reader recognises this 228-byte block by the count of one, the entry size of 30
+at offset 194 and the present flag at 202. On rewrite the writer restores the missing
+eight-byte delay from the single-precision value at 180 and moves the entry size to 202.
+
+The seven pads in `manual/thermal_relief.PcbLib` establish the AD24 offsets below.
+Each changes one or two settings.
 
 | Offset | Size | Field | Modelled (`polygon_connect`) |
 |--------|------|-------|------------------------------|
@@ -646,9 +717,9 @@ Established by `manual/thermal_relief.PcbLib`, seven pads that each change one o
 | 226 | 1 | Min Distance checkbox (bool) | `min_distance_enabled` |
 | 227 | 1 | Reserved (`0`) | replayed |
 
-The writer adds the entry to a pad that gains an override, counting it @176: a from-scratch
-pad's 202-byte template is first cut to AD24's 194 bytes. It removes the size and the entry
-and counts 0 when the override is cleared. An override added to an unticked pad this way matches the bytes Altium wrote
+The writer adds the entry to a pad that gains an override, counting it @176 and placing the
+size and the entry at 176 + *N* and 180 + *N* of the pad's own block. It removes the size and
+the entry and counts 0 when the override is cleared. An override added to an unticked pad this way matches the bytes Altium wrote
 for the same settings (`samples_manual_pad_polygon_connect_edits`).
 
 **Parsing thresholds:**
@@ -708,8 +779,20 @@ For a radius of 100%, the reader checks the flag at 531 and shape id 9 at 532.
 
 In the [Altium 26.12.2 sample](../scripts/samples/manual/test_pads.PcbLib)
 the pad stays a round 1 mil anchor. The copper is a same-layer region
-with a one-based `PADINDEX`. Keep the record in the region list. A free
+whose `PADINDEX` names the pad. Keep the record in the region list. A free
 region merely touching a pad does not establish a link.
+
+`PADINDEX` in the file is the pad's **record index + 1** over all records of
+the footprint's `Data` stream (`PCBLIB-FORMAT.md` §7.6), not its position
+among the pads: a footprint whose first record is a track has its first pad
+at `PADINDEX=2`. In memory and in the JSON of `read_pcblib`/`write_pcblib`
+the field is the pad's ordinal + 1 (the first pad is 1), whatever other
+records come before it. The reader converts the file value once, and the
+writer converts back from the order it writes, so the link follows its pad
+when records are inserted, deleted or reordered. A file value that names a
+record that is not a pad is dropped with a warning and the region reads as
+plain copper. Footprints written with their pads first, as from JSON, store
+the same numbers in both forms.
 
 The indices in the following streams are zero-based primitive positions.
 
@@ -1111,7 +1194,7 @@ order is carried as `param_key_order`, as for regions, because Altium interleave
 > **Note:** Height values can be in "mil" or "mm" units on read. The tool parses both formats;
 > mil values are converted using 1 mil = 0.0254 mm.
 
-**V7_LAYER mapping** (any `MECHANICAL1`-`MECHANICAL32` token is valid; the common pairs):
+**V7_LAYER mapping** (the common pairs):
 
 | V7_LAYER | Layer |
 |----------|-------|
@@ -1122,11 +1205,13 @@ order is carried as `param_key_order`, as for regions, because Altium interleave
 | MECHANICAL6 | Top 3D Body |
 | MECHANICAL7 | Bottom 3D Body |
 
-The body's layer on read is the header layer byte at offset 0, except that a mechanical byte
-defers to a `V7_LAYER` token past the sixteen it can hold (`MECHANICAL20` under byte 72 is
-Mechanical 20). An unmapped byte reads as Multi-Layer and is carried as `raw_layer_id` together
-with its token, so the pair round-trips. There is no token fallback for an absent byte — a block
-without the byte has no parameter string to fall back to either.
+The body's layer on read follows `PCBDOC-FORMAT.md` §5.7.1/§5.7.2: a `V7_LAYER` token
+`MECHANICAL<n>` names the layer (`MECHANICAL20` under byte 72 is Mechanical 20), and so does
+`CONNECT`; otherwise the header layer byte at offset 0 does. Other tokens do not override the
+byte, because an Altium sample (`footprints.PcbLib`) has a keep-out region with byte 56 and
+`V7_LAYER=TOP`. A token for Mechanical 33 or above, which this crate cannot hold, fails the read
+of the footprint instead of putting the primitive on another layer. An unmapped byte reads as
+Multi-Layer and is carried as `raw_layer_id` together with its token, so the pair round-trips.
 
 ### Via (0x03)
 
@@ -1231,12 +1316,12 @@ Altium compresses with stock zlib at the default level (6), as this crate does, 
 back byte for byte; one another writer compressed keeps its bytes while they still inflate to its
 data.
 
-**Checksum algorithm** (`PcbModel.ComputeChecksum` in AltiumSharp): a position-weighted byte sum
-over the **uncompressed** model bytes — weight 1 for byte 0, weight `i` for byte `i` — modulo
-2^32, stored as a signed i32. `CHECKSUM=0` is explicitly tolerated by Altium, and this crate
-writes 0 rather than recomputing for a body it builds (the body's value is round-tripped
-verbatim on read-modify-write, and the index record follows it; a recomputed checksum that
-disagreed between the two would be worse than 0/0).
+**Checksum algorithm** (`PCBLIB-FORMAT.md` §6.4): a position-weighted byte sum over the
+**uncompressed** model bytes — weight 1 for byte 0, weight `i` for byte `i` — modulo 2^32,
+stored signed in `/Library/Models/Data` and unsigned in the body's `MODEL.CHECKSUM`. It matches
+the values Altium wrote for every model in the samples. A model this crate embeds gets its
+checksum in both places; a body read from a file keeps its value, and a body read with 0 is
+given its model's checksum when the library is written.
 
 ## Primitive Writing Order
 
@@ -1271,8 +1356,11 @@ There is **no** end marker after the last primitive (issue #68).
 - **WideStrings stream**: per-component, block-prefixed; inline `.Designator` and `.Comment` are detected
 - **3D model embedding**: zlib-compressed STEP files, referenced by GUID
 - **Pad hole shapes**: Round (0), Square (1), Slot (2) — stored at offset 262 of the 651-byte size/shape block, NOT in the main geometry block
-- **Net information**: modelled via the common-header indices; used in board files, not library files
-- **Unique IDs**: 8-character alphanumeric or empty, keyed by a global 0-based `PRIMITIVEINDEX` over all primitives in Data order — the ordinal `PrimitiveGuids` also uses
+- **Net information**: the net, polygon and component indices of the common header (bytes 3-8) are always
+  written as `0xFFFF`, and bytes 9-12 as `0xFF` (`PCBLIB-FORMAT.md` §5, §10 item 3); `net_index`,
+  `polygon_index` and `component_index` given in JSON are read back as `65535`, `65535` and `-1`
+- **Unique IDs**: 8-character alphanumeric or empty, pads only, keyed by a global 0-based `PRIMITIVEINDEX`
+  over all primitives in Data order — the ordinal `PrimitiveGuids` also uses
 - **Default layer mapping**: an unmapped layer byte reads as Multi-Layer (74) and is carried as `raw_layer_id`, so a rewrite stores the byte as read
 - **Default stack mode**: unknown stack mode IDs default to Simple (0)
 - **Internal OLE entries filtered on read**: FileHeader, Library, Models, Textures, ModelsNoEmbed, PadViaLibrary, LayerKindMapping,
@@ -1280,6 +1368,9 @@ There is **no** end marker after the last primitive (issue #68).
 
 ## References
 
+- [ALT-View](https://github.com/kipman725/ALT-View) `PCBLIB-FORMAT.md` (v0.8) and `PCBDOC-FORMAT.md`
+  (v0.15) - the format specifications that the `PCBLIB-FORMAT.md §…` and `PCBDOC-FORMAT.md §…`
+  references in this document and in the code cite
 - [AltiumSharp](https://github.com/issus/AltiumSharp) - C# library for Altium files (MIT)
 - [pyAltiumLib](https://github.com/ChrisHoyer/pyAltiumLib) - Python library for reading Altium files
 - [python-altium](https://github.com/vadmium/python-altium) - Altium format documentation

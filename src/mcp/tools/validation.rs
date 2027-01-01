@@ -164,9 +164,10 @@ impl McpServer {
         Ok(())
     }
 
-    /// Maximum coordinate value for `SchLib` (uses i16 internally).
-    /// `i16::MAX` = 32767, but we use 32000 as a conservative limit.
-    const MAX_SCHLIB_COORDINATE: i32 = 32000;
+    /// Maximum coordinate value for `SchLib`: Altium holds coordinates as
+    /// 32-bit counts of 1/100 000 unit, so a writer MUST keep them within
+    /// ±21474 units (`SCHLIB-FORMAT.md` §14.2).
+    const MAX_SCHLIB_COORDINATE: i32 = crate::altium::schlib::writer::MAX_COORDINATE;
 
     /// Validates that a `SchLib` coordinate is within the safe range. Graphic
     /// primitives carry f64 (off-grid) coordinates, so this takes f64 and also

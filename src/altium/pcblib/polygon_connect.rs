@@ -6,12 +6,15 @@
 //!
 //! | Record | Count (`i32`) | Entry size (`i32`) | Entries |
 //! |--------|---------------|--------------------|---------|
-//! | Pad main block | @176 | @194 | @198 |
+//! | Pad main block | @176 | @176 + *N* | @180 + *N* |
 //! | Via block | @300 | @304 | @308 |
 //!
-//! A pad without an entry ends at 194 bytes, with no entry size; a via always
-//! carries the entry size, and every via field that follows its entries moves
-//! along by 30 bytes per entry. Only the first entry is modelled; every
+//! *N* is the pad's main-block extension length, the `u32` at 172
+//! (`PCBDOC-FORMAT.md` §6.16.5): 18 in an AD24 pad (194 bytes without an
+//! entry), 26 in the pad Altium Designer 26 writes (202 bytes). A pad without
+//! an entry ends at 176 + *N*, with no entry size; a via always carries the
+//! entry size, and every via field that follows its entries moves along by
+//! 30 bytes per entry. Only the first entry is modelled; every
 //! sample holds at most one (`manual/thermal_relief.PcbLib` for pads,
 //! `manual/plane_and_via.PcbLib` for vias).
 
@@ -22,23 +25,57 @@ use crate::altium::bytes::read_i32_le as read_i32;
 /// Length of one entry.
 pub const ENTRY_LEN: usize = 30;
 
+/// v1.6.1 stamped N = 26 on a new pad but cut its block to 194 bytes
+/// before appending the override. Match only that complete, present entry.
+/// A genuine 202-byte base can have 30 at offset 194 in its delay field.
+pub(super) fn has_v161_pad_override(record: &[u8]) -> bool {
+    record.len() == 198 + ENTRY_LEN
+        && read_i32(record, 172) == Some(26)
+        && read_i32(record, 176) == Some(1)
+        && read_i32(record, 194) == Some(30)
+        && record.get(202) == Some(&1)
+}
+
 /// Where a record keeps its entries.
 pub struct Layout {
     /// Offset of the `i32` entry count.
     count_at: usize,
-    /// Offset of the `i32` entry size (30).
+    /// Offset of the `i32` entry size (30), when the record has no
+    /// extension length; see `extension_at`.
     size_at: usize,
-    /// Offset of the first entry.
-    entries_at: usize,
+    /// Offset of the `u32` extension length *N* whose end the entry size
+    /// follows (the pad's @172, `PCBDOC-FORMAT.md` §6.16.5), if any.
+    extension_at: Option<usize>,
     /// Whether the entry size is written only while there are entries.
     size_only_with_entries: bool,
 }
 
-/// A pad's main block.
+impl Layout {
+    /// Offset of the entry size in `record`: 176 + *N* for a pad, a fixed
+    /// offset for a via.
+    fn size_at(&self, record: &[u8]) -> usize {
+        self.extension_at.map_or(self.size_at, |at| {
+            if has_v161_pad_override(record) {
+                return self.size_at;
+            }
+            read_i32(record, at)
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| (4..=64).contains(n))
+                .map_or(self.size_at, |n| at + 4 + n)
+        })
+    }
+
+    /// Offset of the first entry in `record`.
+    fn entries_at(&self, record: &[u8]) -> usize {
+        self.size_at(record) + 4
+    }
+}
+
+/// A pad's main block; 194 = 176 + 18 where the block holds no *N*.
 pub const PAD: Layout = Layout {
     count_at: 176,
     size_at: 194,
-    entries_at: 198,
+    extension_at: Some(172),
     size_only_with_entries: true,
 };
 
@@ -46,7 +83,7 @@ pub const PAD: Layout = Layout {
 pub const VIA: Layout = Layout {
     count_at: 300,
     size_at: 304,
-    entries_at: 308,
+    extension_at: None,
     size_only_with_entries: false,
 };
 
@@ -82,12 +119,13 @@ pub const VIA_ENTRY_TEMPLATE: [u8; ENTRY_LEN] = [
 #[must_use]
 pub fn entry_count(record: &[u8], layout: &Layout) -> usize {
     let count = read_i32(record, layout.count_at).and_then(|n| usize::try_from(n).ok());
+    let entries_at = layout.entries_at(record);
     let fits = |n: usize| {
         n.checked_mul(ENTRY_LEN)
-            .and_then(|bytes| bytes.checked_add(layout.entries_at))
+            .and_then(|bytes| bytes.checked_add(entries_at))
             .is_some_and(|end| record.len() >= end)
     };
-    match (count, read_i32(record, layout.size_at)) {
+    match (count, read_i32(record, layout.size_at(record))) {
         (Some(n), Some(30)) if n > 0 && fits(n) => n,
         _ => 0,
     }
@@ -100,7 +138,8 @@ pub fn read(record: &[u8], layout: &Layout) -> Option<PolygonConnect> {
     if entry_count(record, layout) == 0 {
         return None;
     }
-    let entry = record.get(layout.entries_at..layout.entries_at + ENTRY_LEN)?;
+    let entries_at = layout.entries_at(record);
+    let entry = record.get(entries_at..entries_at + ENTRY_LEN)?;
     if *entry.get(4)? != 1 {
         return None;
     }
@@ -120,8 +159,8 @@ pub fn read(record: &[u8], layout: &Layout) -> Option<PolygonConnect> {
 /// `template` when the record holds none. With `None`, takes the entries out
 /// when the first is a present one, so the primitive follows the design rules
 /// as it does in Altium with the box unticked. A pad record is first cut to
-/// 194 bytes, where AD24 ends a pad without an entry — the from-scratch
-/// template runs to 202.
+/// 176 + *N* bytes, where a pad without an entry ends (194 in AD24, 202 in
+/// Altium Designer 26), and the entry size follows there.
 pub fn write(
     record: &mut Vec<u8>,
     layout: &Layout,
@@ -129,30 +168,29 @@ pub fn write(
     template: &[u8; ENTRY_LEN],
 ) {
     let count = entry_count(record, layout);
+    let size_at = layout.size_at(record);
+    let entries_at = layout.entries_at(record);
     let Some(connect) = connect else {
-        if count > 0 && record[layout.entries_at + 4] == 1 {
+        if count > 0 && record[entries_at + 4] == 1 {
             let from = if layout.size_only_with_entries {
-                layout.size_at
+                size_at
             } else {
-                layout.entries_at
+                entries_at
             };
-            record.drain(from..layout.entries_at + count * ENTRY_LEN);
+            record.drain(from..entries_at + count * ENTRY_LEN);
             set_count(record, layout, 0);
         }
         return;
     };
     if count == 0 {
         if layout.size_only_with_entries {
-            record.resize(layout.size_at, 0);
+            record.resize(size_at, 0);
             record.extend_from_slice(&30_i32.to_le_bytes());
         }
-        record.splice(
-            layout.entries_at..layout.entries_at,
-            template.iter().copied(),
-        );
+        record.splice(entries_at..entries_at, template.iter().copied());
         set_count(record, layout, 1);
     }
-    let entry = &mut record[layout.entries_at..layout.entries_at + ENTRY_LEN];
+    let entry = &mut record[entries_at..entries_at + ENTRY_LEN];
     entry[4] = 1;
     entry[5] = connect.style.to_id();
     entry[6..10].copy_from_slice(&from_mm(connect.air_gap).to_le_bytes());
@@ -178,8 +216,8 @@ mod tests {
     /// without overflow.
     #[test]
     fn a_count_the_record_has_no_room_for_holds_no_entries() {
-        let mut record = vec![0u8; PAD.entries_at + ENTRY_LEN];
-        record[PAD.size_at..PAD.size_at + 4].copy_from_slice(&30_i32.to_le_bytes());
+        let mut record = vec![0u8; 198 + ENTRY_LEN];
+        record[194..198].copy_from_slice(&30_i32.to_le_bytes());
         for (count, held) in [(1, 1), (2, 0), (i32::MAX, 0), (-1, 0)] {
             record[PAD.count_at..PAD.count_at + 4].copy_from_slice(&count.to_le_bytes());
             assert_eq!(entry_count(&record, &PAD), held, "count {count}");
@@ -190,16 +228,16 @@ mod tests {
     /// bytes still ride in the record as read, and a rewrite replays them.
     #[test]
     fn an_entry_that_is_not_present_reads_as_none() {
-        let mut record = vec![0u8; PAD.entries_at + ENTRY_LEN];
+        let mut record = vec![0u8; 198 + ENTRY_LEN];
         record[PAD.count_at..PAD.count_at + 4].copy_from_slice(&1_i32.to_le_bytes());
-        record[PAD.size_at..PAD.size_at + 4].copy_from_slice(&30_i32.to_le_bytes());
-        record[PAD.entries_at..].copy_from_slice(&PAD_ENTRY_TEMPLATE);
+        record[194..198].copy_from_slice(&30_i32.to_le_bytes());
+        record[198..].copy_from_slice(&PAD_ENTRY_TEMPLATE);
         assert!(
             read(&record, &PAD).is_some(),
             "the template entry is present"
         );
 
-        record[PAD.entries_at + 4] = 0;
+        record[198 + 4] = 0;
         assert_eq!(read(&record, &PAD), None);
     }
 }

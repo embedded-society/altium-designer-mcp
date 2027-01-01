@@ -655,7 +655,10 @@ pub fn folded_name(name: &str) -> String {
 /// Whether `candidate` is already taken in `used_names`, ignoring case — a
 /// storage name that differs only in case from one in use is the same
 /// storage to the OLE directory, and creating it fails.
-fn ole_name_taken<S: BuildHasher>(used_names: &HashSet<String, S>, candidate: &str) -> bool {
+pub(crate) fn ole_name_taken<S: BuildHasher>(
+    used_names: &HashSet<String, S>,
+    candidate: &str,
+) -> bool {
     used_names.contains(candidate) || used_names.iter().any(|used| same_name(used, candidate))
 }
 
@@ -727,7 +730,7 @@ pub(crate) fn utf16_len(s: &str) -> usize {
 }
 
 /// Truncates `s` to at most `max_units` UTF-16 code units, on a char boundary.
-fn truncate_utf16(s: &str, max_units: usize) -> String {
+pub(crate) fn truncate_utf16(s: &str, max_units: usize) -> String {
     let mut out = String::new();
     let mut units = 0;
     for ch in s.chars() {
@@ -907,6 +910,43 @@ fn read_wire_string_block(data: &[u8], offset: usize) -> Option<(String, usize)>
     Some((decode_windows1252(text), next))
 }
 
+/// `value` with the pipe stand-in of `SCHDOC-FORMAT.md` §4.7 resolved, as a
+/// reader takes an untwinned ANSI value (byte `0x8E` read as `Ž`): `ŽŽ` is
+/// `Ž`, a single `Ž` is `|`.
+#[must_use]
+pub fn unescape_pipe_stand_in(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == 'Ž' {
+            if chars.peek() == Some(&'Ž') {
+                chars.next();
+                out.push('Ž');
+            } else {
+                out.push('|');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Whether a `SchLib` text value is written with a `%UTF8%` twin: it holds a
+/// character above `~` (U+007F included) or a pipe, which the record stores
+/// as a stand-in (`SCHDOC-FORMAT.md` §4.6, §4.7).
+#[must_use]
+pub fn needs_utf8_twin(value: &str) -> bool {
+    value.chars().any(|c| c > '~' || c == '|')
+}
+
+/// The `%UTF8%` twin of a `SchLib` text value in wire form: its UTF-8 bytes,
+/// a pipe as the broken bar `¦` (`SCHDOC-FORMAT.md` §4.7).
+#[must_use]
+pub fn utf8_twin_value(value: &str) -> String {
+    encode_utf8_param_value(&value.replace('|', "\u{a6}"))
+}
+
 /// The plain value Altium writes beside a `%UTF8%` twin in a `SchLib`.
 ///
 /// In wire form (one char per byte): the value in the ANSI code page in
@@ -920,7 +960,9 @@ pub fn plain_text_value(value: &str) -> String {
     let mut bytes = Vec::with_capacity(value.len());
     let mut buffer = [0u8; 4];
     for c in value.chars() {
-        if c == '\u{a6}' {
+        // A pipe, and the broken bar that stands for it, are byte 0x8E
+        // (`SCHDOC-FORMAT.md` §4.7).
+        if c == '\u{a6}' || c == '|' {
             bytes.push(0x8E);
             continue;
         }
@@ -962,15 +1004,15 @@ pub(crate) fn encode_schlib_section_keys(pairs: &[(String, String)]) -> Option<V
 
     let mut text = format!("|KeyCount={}", pairs.len());
     let field = |key: &str, value: &str, out: &mut String| {
-        if value.is_ascii() {
-            let _ = write!(out, "|{key}={value}");
-        } else {
+        if needs_utf8_twin(value) {
             let _ = write!(
                 out,
                 "|%UTF8%{key}={}|||{key}={}",
-                encode_utf8_param_value(value),
+                utf8_twin_value(value),
                 plain_text_value(value)
             );
+        } else {
+            let _ = write!(out, "|{key}={value}");
         }
     };
     for (i, (lib_ref, section_key)) in pairs.iter().enumerate() {

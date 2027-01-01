@@ -6,9 +6,8 @@ use crate::mcp::server::{McpServer, ToolCallResult};
 use crate::mcp::tools::parsing::DESCRIPTION_MAX_LEN;
 
 /// A library with skipped records cannot pass either validation pass.
-fn incomplete_read_issues(library: &crate::altium::SchLib) -> Vec<Value> {
-    library
-        .read_warnings()
+fn incomplete_read_issues(read_warnings: &[String]) -> Vec<Value> {
+    read_warnings
         .iter()
         .map(|message| {
             json!({
@@ -161,7 +160,7 @@ impl McpServer {
         use crate::altium::PcbLib;
 
         // Read the library
-        let mut library = match PcbLib::open(filepath) {
+        let mut library = match PcbLib::open_complete(filepath) {
             Ok(lib) => lib,
             Err(e) => {
                 let result = json!({
@@ -327,6 +326,10 @@ impl McpServer {
 
         // Only write if something was deleted (and not dry-run)
         if deleted_count > 0 && !dry_run {
+            if let Err(e) = library.check_pin_fields() {
+                return ToolCallResult::error(e);
+            }
+
             // Create backup before destructive operation
             if let Err(e) = Self::create_backup(filepath) {
                 let result = json!({
@@ -440,7 +443,7 @@ impl McpServer {
             }
         };
 
-        let mut issues: Vec<Value> = Vec::new();
+        let mut issues: Vec<Value> = incomplete_read_issues(library.read_warnings());
         let component_count = library.len();
 
         // Check for empty library
@@ -612,7 +615,7 @@ impl McpServer {
             }
         };
 
-        let mut issues = incomplete_read_issues(&library);
+        let mut issues = incomplete_read_issues(library.read_warnings());
         let component_count = library.len();
 
         // Check for empty library
@@ -720,7 +723,7 @@ impl McpServer {
         use crate::altium::PcbLib;
 
         let library = PcbLib::open(filepath).ok()?;
-        let mut issues: Vec<Value> = Vec::new();
+        let mut issues: Vec<Value> = incomplete_read_issues(library.read_warnings());
 
         for fp in library.iter() {
             let name = &fp.name;
@@ -822,7 +825,7 @@ impl McpServer {
         use crate::altium::SchLib;
 
         let library = SchLib::open(filepath).ok()?;
-        let mut issues: Vec<Value> = incomplete_read_issues(&library);
+        let mut issues: Vec<Value> = incomplete_read_issues(library.read_warnings());
 
         for symbol in library.iter() {
             let name = &symbol.name;
@@ -934,6 +937,11 @@ impl McpServer {
         };
 
         if format == "json" {
+            if let Err(e) = library.ensure_complete() {
+                return ToolCallResult::error(format!(
+                    "Cannot export a partial PcbLib as JSON. {e}"
+                ));
+            }
             // Full JSON export
             let footprints: Vec<Value> = library
                 .iter()
@@ -1010,7 +1018,7 @@ impl McpServer {
 
             let csv_content = csv_lines.join("\n");
 
-            let result = json!({
+            let mut result = json!({
                 "status": "success",
                 "filepath": filepath,
                 "file_type": "PcbLib",
@@ -1018,7 +1026,7 @@ impl McpServer {
                 "component_count": library.len(),
                 "csv": csv_content,
             });
-
+            super::mark_partial_pcblib(&library, &mut result);
             ToolCallResult::text(serde_json::to_string_pretty(&result).unwrap())
         }
     }
@@ -1235,7 +1243,7 @@ impl McpServer {
 
         // If append mode and file exists, read existing library; otherwise create new
         let mut library = if append && std::path::Path::new(output_path).exists() {
-            match PcbLib::open(output_path) {
+            match PcbLib::open_complete(output_path) {
                 Ok(lib) => lib,
                 Err(e) => {
                     return ToolCallResult::error(format!(
@@ -1485,7 +1493,13 @@ impl McpServer {
 
             // Parse symbol via serde
             match serde_json::from_value::<Symbol>(sym_json.clone()) {
-                Ok(symbol) => {
+                Ok(mut symbol) => {
+                    // Apply the same pin checks and storage bits as write_schlib.
+                    for pin in &mut symbol.pins {
+                        if let Err(e) = Self::normalise_schlib_pin(pin) {
+                            return ToolCallResult::error(format!("Symbol {idx} ('{name}'): {e}"));
+                        }
+                    }
                     // Range-validate fresh geometry (validate_symbol_json only
                     // checks presence; serde bypasses the create validators).
                     if let Err(e) = Self::validate_symbol_coordinates(&symbol) {
@@ -2496,6 +2510,52 @@ mod tests {
         let fp = lib.get("CHIP_0402").unwrap();
         assert_eq!(fp.pads.len(), 2);
         assert_eq!(fp.description, "0402 chip resistor");
+    }
+
+    /// `import_library` and `write_schlib` take a pin through the same
+    /// normalisation, so the same pin JSON reads back the same: a name text
+    /// margin and font set the `PinTextData` bits that store them
+    /// (`SCHLIB-FORMAT.md` §8.5), and the locked flag is bit 0x40 (§7.1).
+    #[test]
+    fn import_library_and_write_schlib_write_the_same_pin() {
+        let dir = test_temp_dir();
+        let server = create_test_server(dir.path());
+        let symbol = json!({
+            "name": "TEXTPIN",
+            "pins": [{
+                "designator": "1", "name": "CLK", "x": -20, "y": 0, "length": 10,
+                "orientation": "left", "graphically_locked": true,
+                "name_text": {"margin": 500_000, "font_id": 2},
+                "designator_text": {"color": 255},
+                "package_length": 1_000_000,
+            }],
+        });
+        let imported = dir.path().join("Imported.SchLib");
+        let result = server.call_import_library(&json!({
+            "output_path": imported.to_string_lossy(),
+            "json_data": {"file_type": "SchLib", "symbols": [&symbol]},
+        }));
+        assert!(!result.is_error, "{}", get_result_text(&result));
+        let written = dir.path().join("Written.SchLib");
+        let result = server.call_write_schlib(&json!({
+            "filepath": written.to_string_lossy(),
+            "symbols": [symbol],
+        }));
+        assert!(!result.is_error, "{}", get_result_text(&result));
+
+        let pin = |path: &std::path::Path| {
+            SchLib::open(path).unwrap().get("TEXTPIN").unwrap().pins[0].clone()
+        };
+        let (imported, written) = (pin(&imported), pin(&written));
+        assert_eq!(imported.name_text.margin, 500_000);
+        assert_eq!(imported.name_text.font_id, 2);
+        assert_eq!(imported.designator_text.color, 255);
+        assert_eq!(imported.package_length, 1_000_000);
+        assert!(imported.graphically_locked);
+        assert_eq!(imported.name_text, written.name_text);
+        assert_eq!(imported.designator_text, written.designator_text);
+        assert_eq!(imported.package_length, written.package_length);
+        assert_eq!(imported.graphically_locked, written.graphically_locked);
     }
 
     #[test]

@@ -65,7 +65,7 @@ impl McpServer {
         use crate::altium::pcblib::PcbLib;
 
         // Read the library
-        let mut library = match PcbLib::open(filepath) {
+        let mut library = match PcbLib::open_complete(filepath) {
             Ok(lib) => lib,
             Err(e) => return ToolCallResult::error(format!("Failed to read library: {e}")),
         };
@@ -452,7 +452,7 @@ impl McpServer {
                 .map(str::to_lowercase);
 
             match ext.as_deref() {
-                Some("pcblib") => match Self::search_pcblib(path, &regex) {
+                Some("pcblib") => match Self::search_pcblib(path, &regex, &mut errors) {
                     Ok((names, count)) => {
                         for name in names {
                             matches.push(json!({
@@ -524,10 +524,17 @@ impl McpServer {
     pub(crate) fn search_pcblib(
         path: &str,
         regex: &regex::Regex,
+        errors: &mut Vec<String>,
     ) -> Result<(Vec<String>, usize), String> {
         use crate::altium::PcbLib;
 
         let library = PcbLib::open(path).map_err(|e| format!("Failed to read: {e}"))?;
+        errors.extend(
+            library
+                .read_warnings()
+                .iter()
+                .map(|w| format!("{path}: {w}")),
+        );
         let total = library.len();
         let matching: Vec<String> = library
             .iter()
@@ -616,7 +623,7 @@ impl McpServer {
             "message": format!("Retrieved footprint '{}' from '{}'", component_name, filepath),
         });
         super::custom_pad::describe(footprint, &mut result["component"]);
-
+        super::mark_partial_pcblib(&library, &mut result);
         ToolCallResult::text(serde_json::to_string_pretty(&result).unwrap())
     }
 
@@ -687,6 +694,7 @@ impl McpServer {
                     Ok(lib) => lib,
                     Err(e) => return ToolCallResult::error(format!("Failed to read library: {e}")),
                 };
+                read_warnings.extend_from_slice(library.read_warnings());
                 names
                     .iter()
                     .map(|name| {

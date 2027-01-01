@@ -8,7 +8,7 @@ use altium_designer_mcp::altium::pcblib::{
     TextJustification, TextKind, Track, Vertex, Via,
 };
 use altium_designer_mcp::altium::schlib::{
-    Pin, PinOrientation, PinSymbol, Rectangle, SchLib, Symbol,
+    Pin, PinOrientation, PinSymbol, PinTextSettings, Rectangle, SchLib, Symbol,
 };
 use std::fs::File;
 use tempfile::TempDir;
@@ -1482,6 +1482,12 @@ fn test_schlib_rename_component() {
         functions: Vec::new(),
         selected_functions: Vec::new(),
         function_params: Vec::new(),
+        name_text: PinTextSettings::default(),
+        designator_text: PinTextSettings::default(),
+        package_length: 0,
+        pair_swap_id: String::new(),
+        side_entries: Vec::new(),
+        unknown_conglomerate_bits: 0,
     });
     lib.add(sym);
     lib.save(&file_path).expect("Failed to write");
@@ -1718,6 +1724,12 @@ fn test_schlib_copy_cross_library() {
         functions: Vec::new(),
         selected_functions: Vec::new(),
         function_params: Vec::new(),
+        name_text: PinTextSettings::default(),
+        designator_text: PinTextSettings::default(),
+        package_length: 0,
+        pair_swap_id: String::new(),
+        side_entries: Vec::new(),
+        unknown_conglomerate_bits: 0,
     });
     source_lib.add(sym);
     source_lib
@@ -1877,6 +1889,12 @@ fn test_schlib_json_roundtrip() {
         functions: Vec::new(),
         selected_functions: Vec::new(),
         function_params: Vec::new(),
+        name_text: PinTextSettings::default(),
+        designator_text: PinTextSettings::default(),
+        package_length: 0,
+        pair_swap_id: String::new(),
+        side_entries: Vec::new(),
+        unknown_conglomerate_bits: 0,
     });
     lib.add(sym);
     lib.save(&original_path).expect("Failed to write original");
@@ -2160,6 +2178,12 @@ fn test_schlib_merge_libraries() {
         functions: Vec::new(),
         selected_functions: Vec::new(),
         function_params: Vec::new(),
+        name_text: PinTextSettings::default(),
+        designator_text: PinTextSettings::default(),
+        package_length: 0,
+        pair_swap_id: String::new(),
+        side_entries: Vec::new(),
+        unknown_conglomerate_bits: 0,
     });
     lib2.add(sym2);
     lib2.save(&source2_path).expect("Failed to write source2");
@@ -2485,6 +2509,12 @@ fn test_schlib_get_component() {
         functions: Vec::new(),
         selected_functions: Vec::new(),
         function_params: Vec::new(),
+        name_text: PinTextSettings::default(),
+        designator_text: PinTextSettings::default(),
+        package_length: 0,
+        pair_swap_id: String::new(),
+        side_entries: Vec::new(),
+        unknown_conglomerate_bits: 0,
     });
     lib.add(sym1);
 

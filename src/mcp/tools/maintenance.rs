@@ -70,7 +70,7 @@ impl McpServer {
         }
 
         // Read the library
-        let mut library = match PcbLib::open(filepath) {
+        let mut library = match PcbLib::open_complete(filepath) {
             Ok(lib) => lib,
             Err(e) => return ToolCallResult::error(format!("Failed to read library: {e}")),
         };
@@ -184,7 +184,7 @@ impl McpServer {
     ) -> ToolCallResult {
         use crate::altium::PcbLib;
 
-        let mut library = match PcbLib::open(filepath) {
+        let mut library = match PcbLib::open_complete(filepath) {
             Ok(lib) => lib,
             Err(e) => return ToolCallResult::error(format!("Failed to read library: {e}")),
         };
@@ -346,13 +346,15 @@ impl McpServer {
 
         // Perform renames (if not dry run)
         if !dry_run && !renames.is_empty() {
+            if let Err(e) = library.check_pin_fields() {
+                return ToolCallResult::error(e);
+            }
+
             // Create backup before destructive operation
             if let Err(e) = Self::create_backup(filepath) {
                 return ToolCallResult::error(e);
             }
 
-            // Two-phase: remove EVERY source before adding ANY target. `add` is
-            // IndexMap::insert (overwrites on key collision), so a one-pass
             // Every rename resolves against the names before the call and is
             // applied in place, so a chained rename like A->B, B->C (which the
             // conflict check permits, the target being itself renamed) renames
@@ -757,7 +759,7 @@ impl McpServer {
             .unwrap_or(false);
 
         // Read library
-        let mut library = match PcbLib::open(filepath) {
+        let mut library = match PcbLib::open_complete(filepath) {
             Ok(lib) => lib,
             Err(e) => return ToolCallResult::error(format!("Failed to read library: {e}")),
         };
@@ -892,7 +894,7 @@ impl McpServer {
             .unwrap_or(false);
 
         // Read library
-        let mut library = match PcbLib::open(filepath) {
+        let mut library = match PcbLib::open_complete(filepath) {
             Ok(lib) => lib,
             Err(e) => return ToolCallResult::error(format!("Failed to read library: {e}")),
         };

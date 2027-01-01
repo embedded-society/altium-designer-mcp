@@ -20,13 +20,15 @@ _35 tools._
 Read an Altium .PcbLib file: every footprint with its description, height and primitives (pads, vias, tracks, arcs, regions, fills, text, component_bodies) as structured
 JSON, all coordinates and dimensions in millimetres. mechanical_layers lists layers that are enabled or have a declared kind. It gives the name, kind and enabled flag
 from the library's own stack. Primitive layer names follow fixed aliases. Mechanical 4 is reported as Top Courtyard even in a library that uses it for 3D bodies. Use it
-to study a library's footprint style or to fetch data for a read-modify-write. For one footprint whose name you know, get_component is cheaper; to find footprints by name
-pattern across libraries, search_components; for names alone, list_components. Each footprint is the same JSON shape get_component, export_library and write_pcblib use,
-so a footprint read here can be passed to write_pcblib or update_component as it is. Fields such as guid, unique_id, raw_tail, raw_block, raw_geometry, raw_contours,
-raw_layer_id, additional_parameters, param_key_order, primitive_order and storage_name preserve the footprint's original records and their order. Pass these fields back
-unchanged when editing a footprint and omit them when authoring one from scratch. Empty lists and optional fields with no value are omitted. compact (default true) omits
-a pad's per-layer size and shape arrays when its stack_mode is Simple, since they only repeat the top-level values; set it false to see every layer. For a large library,
-page with limit and offset: the result reports total_count, returned_count, offset and has_more. component_name fetches one footprint and turns paging off.
+to study a library's footprint style or to fetch data for a read-modify-write. If status is 'partial', the library holds records past a footprint's Header count or cut
+short (read_warnings names them): the footprints read are shown, and tools refuse to rewrite the library. For one footprint whose name you know, get_component is cheaper;
+to find footprints by name pattern across libraries, search_components; for names alone, list_components. Each footprint is the same JSON shape get_component,
+export_library and write_pcblib use, so a footprint read here can be passed to write_pcblib or update_component as it is. Fields such as guid, unique_id, raw_tail,
+raw_block, raw_geometry, raw_contours, raw_layer_id, additional_parameters, param_key_order, primitive_order and storage_name preserve the footprint's original records
+and their order. Pass these fields back unchanged when editing a footprint and omit them when authoring one from scratch. Empty lists and optional fields with no value
+are omitted. compact (default true) omits a pad's per-layer size and shape arrays when its stack_mode is Simple, since they only repeat the top-level values; set it false
+to see every layer. For a large library, page with limit and offset: the result reports total_count, returned_count, offset and has_more. component_name fetches one
+footprint and turns paging off.
 
 **Example**
 
@@ -272,8 +274,9 @@ Write schematic symbols to an Altium .SchLib file (set 'append': true to add to 
 reader skipped data. Each symbol is defined by its primitives: pins, rectangles, round_rects, lines, polylines, polygons, arcs, pies, images, text_frames, beziers,
 ellipses, elliptical_arcs, labels, and text — plus its designator, parameters (Value, Manufacturer, ...) and footprint links ('footprints', name + optional library_path).
 Multi-part symbols set 'part_count' and tag each pin with 'owner_part_id'. Coordinates must be in schematic units (10 units = 1 grid square, not mm); a pin's (x, y) is
-its body-attach end and 'orientation' is the direction it points outward — the response echoes each pin's computed body_end and tip. No text field may contain '|', the
-separator of Altium's record format; Altium's own editor stores it as '¦' (U+00A6).
+its body-attach end and 'orientation' is the direction it points outward — the response echoes each pin's computed body_end and tip. A '|' in a text field (names,
+descriptions, parameter names and values, label and text-frame text, footprint links) is stored as Altium stores it: '¦' (U+00A6) in the %UTF8% twin and byte 0x8E in the
+plain key, and reads back as '|'; an alias name may not contain one.
 
 **Example**
 
@@ -345,8 +348,10 @@ separator of Altium's record format; Altium's own editor stores it as '¦' (U+00
 **Write a LibPkg project** — writes files (a backup is taken first)
 
 Write an Altium Library Package (.LibPkg) project file that groups source library documents (.SchLib and .PcbLib) so they can be compiled into an Integrated Library
-(.IntLib). Member documents are referenced by their path relative to the .LibPkg. This generates only the project source; compiling to a binary .IntLib is a one-click
-operation inside Altium Designer (Project > Compile Integrated Library).
+(.IntLib). Member documents are referenced by their path relative to the .LibPkg, each listed once. The file is UTF-8 with a BOM and CRLF line ends, as Altium writes it.
+An existing .LibPkg is refused unless overwrite is true; then only its document list is replaced (its other sections and keys, such as the output folder, are kept) after
+a timestamped .bak is made. This generates only the project source; compiling to a binary .IntLib is a one-click operation inside Altium Designer (Project > Compile
+Integrated Library).
 
 **Example**
 
@@ -367,8 +372,9 @@ operation inside Altium Designer (Project > Compile Integrated Library).
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `documents` | array<string> | yes | Member document paths (.SchLib / .PcbLib). Each is referenced relative to the .LibPkg location; same-folder files become bare names. |
+| `documents` | array<string> | yes | Member document paths (.SchLib / .PcbLib; at least one of them). An absolute path is written relative to the .LibPkg folder (same-folder files become bare names; another drive or UNC share stays absolute); a relative path is taken as relative to that folder already. A document given twice is listed once. Each must be a non-empty string without line breaks. |
 | `filepath` | string | yes | Path to the .LibPkg file to create |
+| `overwrite` | boolean | no | Update an existing .LibPkg: its document list is replaced and every other section and key is kept (a timestamped .bak is made first). Default false: an existing file is refused. |
 
 ## `delete_component`
 

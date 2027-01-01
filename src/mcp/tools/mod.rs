@@ -22,6 +22,8 @@ pub(super) use maintenance::UPDATE_PRIMITIVE_KINDS;
 /// The accepted values of every enum-valued field, shared by the parsers
 /// that read them and the tool schemas that advertise them.
 pub(super) use parsing::accepted;
+#[cfg(test)]
+mod pcblib_integrity;
 mod query_update;
 mod read_write;
 mod render;
@@ -32,6 +34,16 @@ mod step;
 #[cfg(test)]
 pub mod test_support;
 mod validation;
+
+/// Marks a `PcbLib` result as partial when the read left records out, as
+/// [`schlib_result`] does for a `SchLib`: the footprints read stay available,
+/// and the library cannot be rewritten (`PcbLib::ensure_complete`).
+fn mark_partial_pcblib(library: &crate::altium::PcbLib, result: &mut serde_json::Value) {
+    if !library.read_warnings().is_empty() {
+        result["status"] = "partial".into();
+        result["read_warnings"] = serde_json::json!(library.read_warnings());
+    }
+}
 
 /// Keep readable symbols available, but make an incomplete result explicit
 /// even when the caller requested a single symbol or a page of names.
