@@ -1134,7 +1134,7 @@ fn write_pcblib_unique_ids_only_for_pads() {
     let re = find_by(arr(fp, "text"), "text", "REF").expect("REF text survived");
     assert_eq!(s(re, "unique_id"), "", "text unique_id");
     let pad_uid = s(&arr(fp, "pads")[0], "unique_id");
-    assert_eq!(pad_uid.len(), 8, "pad unique_id {pad_uid}");
+    assert_eq!(pad_uid.len(), 8, "unexpected pad unique ID length");
 }
 
 #[test]

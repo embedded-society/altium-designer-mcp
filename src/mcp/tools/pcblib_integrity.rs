@@ -279,11 +279,11 @@ fn a_new_custom_pad_gets_identities_like_an_ordinary_pad() {
     let streams = component_streams(&file);
     for (name, pads) in [("ORD", 1usize), ("CUS", 1), ("BOTH", 2)] {
         let fp = &streams[name];
-        let uid = String::from_utf8_lossy(&fp["UniqueIDPrimitiveInformation/Data"]).into_owned();
+        let entries = String::from_utf8_lossy(&fp["UniqueIDPrimitiveInformation/Data"]);
         assert_eq!(
-            uid.matches("PRIMITIVEOBJECTID=Pad").count(),
+            entries.matches("PRIMITIVEOBJECTID=Pad").count(),
             pads,
-            "{name}: {uid}"
+            "unexpected number of pad IDs in {name}"
         );
         // One 24-byte entry for the footprint, one per pad, one per region.
         let guids = &fp["PrimitiveGuids/Data"];
@@ -298,10 +298,10 @@ fn a_new_custom_pad_gets_identities_like_an_ordinary_pad() {
     }
     let read = parse_result_json(&server.call_read_pcblib(&json!({ "filepath": file })));
     for fp in read["footprints"].as_array().unwrap() {
-        for p in fp["pads"].as_array().unwrap() {
+        for (index, p) in fp["pads"].as_array().unwrap().iter().enumerate() {
             assert!(
                 p["guid"].is_string() && p["unique_id"].is_string(),
-                "{}: {p}",
+                "expected a GUID and a unique ID for pad at index {index} in {}",
                 fp["name"]
             );
         }
